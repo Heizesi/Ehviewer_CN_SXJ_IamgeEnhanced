@@ -29,9 +29,9 @@ import kotlin.properties.Delegates
 
 class UpdateDialog(private val activity: Activity) {
     companion object {
-        const val GITHUB_RELEASE_URL = "https://github.com/xiaojieonly/Ehviewer_CN_SXJ/releases"
+        const val GITHUB_RELEASE_URL = "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases"
         const val GITHUB_README_URL =
-            "https://github.com/xiaojieonly/Ehviewer_CN_SXJ/blob/BiLi_PC_Gamer/README.md"
+            "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases"
         const val GITHUB_SUPPORT_URL =
             "https://github.com/xiaojieonly/Ehviewer_CN_SXJ/blob/BiLi_PC_Gamer/feedauthor/support.md"
         const val INSTALL_PERMISSION_CODE = 1002
@@ -127,11 +127,13 @@ class UpdateDialog(private val activity: Activity) {
     private fun downloadApk(
         dialog: DialogInterface?,
         id: Int,
-        downloadUrl: String,
-        version: String
+        downloadUrl: String?,
+        version: String?
     ) {
-        val uri = GITHUB_README_URL.toUri()
-        val intent = Intent(Intent.ACTION_VIEW, uri)
+        val targetUrl = downloadUrl?.takeIf {
+            it.startsWith("https://") || it.startsWith("http://")
+        } ?: GITHUB_RELEASE_URL
+        val intent = Intent(Intent.ACTION_VIEW, targetUrl.toUri())
         activity.startActivity(intent)
         dialog?.dismiss()
 //        val title = "Ehviewer$version.apk"

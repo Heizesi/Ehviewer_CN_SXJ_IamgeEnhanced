@@ -138,13 +138,23 @@ class AppUpdater(private val name: String, source: BufferedSource) {
                         return@execute
                     }
 
-                    val needUpdate: Boolean
                     // 使用FastJSON的parseObject方法解析JSON内容
-                    val tempUpdateData =
+                    val tempUpdateData = try {
                         JSON.parseObject(FileUtils.read(tempDataFile))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to parse update json", e)
+                        null
+                    }
+                    if (tempUpdateData == null) {
+                        FileUtils.delete(tempDataFile)
+                        if (manualChecking) {
+                            UpdateDialog(activity).showCheckFailDialog()
+                        }
+                        return@execute
+                    }
 
                     // Check new data
-                    needUpdate = if (instance != null) {
+                    val needUpdate = if (instance != null) {
                         checkData(
                             instance!!.updateData,
                             tempUpdateData,
@@ -201,7 +211,7 @@ class AppUpdater(private val name: String, source: BufferedSource) {
                     if (updateResult < 0) {
                         return true
                     } else if (updateResult == 0) {
-                        if (updateData.getInteger(VERSION_CODE) < tempUpdateData.getInteger(
+                        if (updateData.getIntValue(VERSION_CODE) < tempUpdateData.getIntValue(
                                 VERSION_CODE
                             )
                         ) {
@@ -212,11 +222,12 @@ class AppUpdater(private val name: String, source: BufferedSource) {
                         return false
                     }
                 }
-                updateResult = compareVersion(currentVersion, tempUpdateData.getString(VERSION))
+                val remoteVersion = tempUpdateData.getString(VERSION) ?: "0.0.0"
+                updateResult = compareVersion(currentVersion, remoteVersion)
                 return if (updateResult < 0) {
                     true
-                } else currentVersionCode < tempUpdateData.getInteger(VERSION_CODE)
-            } catch (e: JSONException) {
+                } else currentVersionCode < tempUpdateData.getIntValue(VERSION_CODE)
+            } catch (e: Exception) {
                 Log.e(TAG, e.message, e)
                 Analytics.recordException(e)
                 return false

@@ -147,21 +147,65 @@ class AppHelper {
             return !result
         }
 
-        @JvmStatic
-        fun compareVersion(version1: String, version2: String): Int {
-            val parts1 = version1.split("\\.".toRegex()).toTypedArray()
-            val parts2 = version2.split("\\.".toRegex()).toTypedArray()
-            val length = parts1.size.coerceAtLeast(parts2.size)
-            for (i in 0 until length) {
-                val part1 = if (i < parts1.size) parts1[i].toInt() else 0
-                val part2 = if (i < parts2.size) parts2[i].toInt() else 0
-                if (part1 < part2) {
-                    return -1
-                } else if (part1 > part2) {
-                    return 1
+        private val SUFFIX_SPLIT_REGEX = Regex("[._-]+")
+        private val PRERELEASE_PREFIXES = listOf("alpha", "beta", "rc", "pre", "dev", "snapshot")
+
+        private data class ParsedVersion(val core: List<Long>, val suffixTokens: List<String>, val suffixRank: Int)
+
+        private fun parseVersion(raw: String?): ParsedVersion {
+            val cleaned = raw.orEmpty().trim().let {
+                if (it.startsWith('v', ignoreCase = true)) it.substring(1) else it
+            }.substringBefore('+').trim()
+            if (cleaned.isEmpty()) return ParsedVersion(listOf(0L), emptyList(), 0)
+            val dashIndex = cleaned.indexOf('-')
+            val coreStr = if (dashIndex >= 0) cleaned.substring(0, dashIndex) else cleaned
+            val suffixStr = if (dashIndex >= 0) cleaned.substring(dashIndex + 1).trim() else ""
+            val core = coreStr.split('.').map { it.takeWhile(Char::isDigit).toLongOrNull() ?: 0L }
+            val tokens = if (suffixStr.isEmpty()) emptyList() else {
+                suffixStr.split(SUFFIX_SPLIT_REGEX).filter { it.isNotEmpty() }
+            }
+            val rank = when {
+                tokens.isEmpty() -> 0
+                PRERELEASE_PREFIXES.any { tokens[0].lowercase().startsWith(it) } -> -1
+                else -> 1
+            }
+            return ParsedVersion(core, tokens, rank)
+        }
+
+        private fun compareSuffixTokens(tokens1: List<String>, tokens2: List<String>): Int {
+            val len = maxOf(tokens1.size, tokens2.size)
+            for (i in 0 until len) {
+                val t1 = tokens1.getOrNull(i)
+                val t2 = tokens2.getOrNull(i)
+                if (t1 == null) {
+                    return if (tokens2.drop(i).all { it.toLongOrNull() == 0L }) 0 else -1
                 }
+                if (t2 == null) {
+                    return if (tokens1.drop(i).all { it.toLongOrNull() == 0L }) 0 else 1
+                }
+                val n1 = t1.toLongOrNull()
+                val n2 = t2.toLongOrNull()
+                val cmp = if (n1 != null && n2 != null) n1.compareTo(n2) else t1.compareTo(t2, ignoreCase = true)
+                if (cmp != 0) return if (cmp < 0) -1 else 1
             }
             return 0
+        }
+
+        /** Compares version strings including suffixed tags such as "2.0.2.10-enhance.2". */
+        @JvmStatic
+        fun compareVersion(version1: String?, version2: String?): Int {
+            val v1 = parseVersion(version1)
+            val v2 = parseVersion(version2)
+            val coreLen = maxOf(v1.core.size, v2.core.size)
+            for (i in 0 until coreLen) {
+                val p1 = v1.core.getOrElse(i) { 0L }
+                val p2 = v2.core.getOrElse(i) { 0L }
+                if (p1 != p2) return if (p1 < p2) -1 else 1
+            }
+            if (v1.suffixRank != v2.suffixRank) {
+                return if (v1.suffixRank < v2.suffixRank) -1 else 1
+            }
+            return compareSuffixTokens(v1.suffixTokens, v2.suffixTokens)
         }
     }
 }

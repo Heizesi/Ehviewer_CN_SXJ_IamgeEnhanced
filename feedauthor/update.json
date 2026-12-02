@@ -1,17 +1,14 @@
 {
-  "version": "2.0.2.9",
-  "versionCode": 111,
+  "version": "2.0.2.10-enhance.2",
+  "versionCode": 113,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "",
-    "title": "新版发布2.0.2.9",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.2/EhViewer-Enhanced-v2.0.2.10-enhance.2-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.2",
     "content": [
-      "紧急修复2.0.2.8版本列表异常刷新的问题",
-      "改进 GLRootView 与 GalleryActivity 中的 EGL 显示初始化与错误处理",
-      "为目录获取方法增加 sContext 空值检查",
-      "增加分页分割检查与复制方法，改进状态管理",
-      "更新下载超时设置并改进相关界面处理",
-      "重构 DownloadsScene 与 DownloadPaginationController 的分页处理"
+      "修复 AppHelper.compareVersion 解析带后缀版本号（如 2.0.2.10-enhance.1）导致的 NumberFormatException 崩溃",
+      "增强 AppUpdater 异常容错并将更新检查切换至 Ehviewer_CN_SXJ_IamgeEnhanced 仓库",
+      "修复 UpdateDialog 下载链接与 GitHub Release 页面指向"
     ]
   }
 }
