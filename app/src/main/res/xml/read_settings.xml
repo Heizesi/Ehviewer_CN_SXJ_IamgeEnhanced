@@ -130,4 +130,61 @@
         android:title="@string/settings_read_screen_lightness"
         app:max="200" />
 
+    <androidx.preference.PreferenceCategory
+        android:key="image_enhance_category"
+        android:title="@string/settings_read_image_enhance_category">
+
+        <com.hippo.preference.SwitchPreference
+            android:defaultValue="false"
+            android:key="image_enhance_enabled"
+            android:summary="@string/settings_read_image_enhance_enable_summary"
+            android:title="@string/settings_read_image_enhance_enable" />
+
+        <com.hippo.preference.ListPreference
+            android:defaultValue="animevideo_v3_x2"
+            android:key="image_enhance_model_id"
+            android:summary="%s"
+            android:title="@string/settings_read_image_enhance_model"
+            app:allowDividerAbove="true" />
+
+        <Preference
+            android:key="image_enhance_import_model"
+            android:summary="@string/settings_read_image_enhance_import_summary"
+            android:title="@string/settings_read_image_enhance_import"
+            app:allowDividerAbove="true" />
+
+        <com.hippo.preference.ListPreference
+            android:defaultValue="burst"
+            android:key="image_enhance_perf_mode"
+            android:summary="%s"
+            android:title="@string/settings_read_image_enhance_perf_mode"
+            app:allowDividerAbove="true"
+            app:entries="@array/image_enhance_perf_mode_entries"
+            app:entryValues="@array/image_enhance_perf_mode_entry_values" />
+
+        <com.hippo.preference.ListPreference
+            android:defaultValue="0"
+            android:key="image_enhance_skip_high_res_threshold"
+            android:summary="%s"
+            android:title="@string/settings_read_image_enhance_skip_threshold"
+            app:allowDividerAbove="true"
+            app:entries="@array/image_enhance_skip_high_res_entries"
+            app:entryValues="@array/image_enhance_skip_high_res_entry_values" />
+
+        <com.hippo.preference.ListPreference
+            android:defaultValue="5"
+            android:key="image_enhance_preload_count"
+            android:summary="%s"
+            android:title="@string/settings_read_image_enhance_preload_count"
+            app:allowDividerAbove="true"
+            app:entries="@array/image_enhance_preload_count_entries"
+            app:entryValues="@array/image_enhance_preload_count_entry_values" />
+
+        <Preference
+            android:key="image_enhance_status_manage"
+            android:title="@string/settings_read_image_enhance_status_manage"
+            app:allowDividerAbove="true" />
+
+    </androidx.preference.PreferenceCategory>
+
 </PreferenceScreen>

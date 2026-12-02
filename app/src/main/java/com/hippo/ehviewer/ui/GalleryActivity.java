@@ -48,6 +48,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.MimeTypeMap;
+import android.widget.ArrayAdapter;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -71,6 +72,10 @@ import com.hippo.ehviewer.AppConfig;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.data.GalleryInfo;
+import com.hippo.ehviewer.enhance.EnhanceConfig;
+import com.hippo.ehviewer.enhance.EnhanceModelSpec;
+import com.hippo.ehviewer.enhance.ImageEnhanceManager;
+import com.hippo.ehviewer.enhance.QnnRuntimeEnv;
 import com.hippo.ehviewer.event.GalleryActivityEvent;
 import com.hippo.ehviewer.gallery.ArchiveGalleryProvider;
 import com.hippo.ehviewer.gallery.DirGalleryProvider;
@@ -106,6 +111,8 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -177,6 +184,8 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
     private int mLayoutMode;
     private int mSize;
     private int mCurrentIndex;
+    @Nullable
+    private EnhanceConfig mLastEnhanceConfig;
 
     private boolean canFinish = false;
     private boolean autoTransferring = false;
@@ -369,6 +378,10 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             return;
         }
 
+        ImageEnhanceManager enhanceManager = ImageEnhanceManager.getInstance(this);
+        mLastEnhanceConfig = enhanceManager.getConfig();
+        mGalleryProvider.setCurrentReadingIndex(startPage);
+
         setContentView(R.layout.activity_gallery);
         mGLRootView = (GLRootView) ViewUtils.$$(this, R.id.gl_root_view);
         mGalleryAdapter = new GalleryAdapter(mGLRootView, mGalleryProvider);
@@ -546,6 +559,13 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         applyReadingRefreshRate();
         if (mGLRootView != null) {
             mGLRootView.onResume();
+        }
+        if (mGalleryProvider != null) {
+            EnhanceConfig latestConfig = ImageEnhanceManager.getInstance(this).getConfig();
+            if (!latestConfig.equals(mLastEnhanceConfig)) {
+                mLastEnhanceConfig = latestConfig;
+                mGalleryProvider.onEnhanceConfigChanged();
+            }
         }
     }
 
@@ -777,6 +797,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
     public void onUpdateCurrentIndex(int index) {
         if (null != mGalleryProvider) {
             mGalleryProvider.putStartPage(index);
+            mGalleryProvider.onUpdateCurrentIndex(index);
         }
 
         NotifyTask task = mNotifyTaskPool.pop();
@@ -1176,6 +1197,10 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         private final SwitchCompat mReadingFullscreen;
         private final SwitchCompat mCustomScreenLightness;
         private final SeekBar mScreenLightness;
+        private final SwitchCompat mImageEnhanceEnabled;
+        private final View mImageEnhanceModelRow;
+        private final Spinner mImageEnhanceModel;
+        private final List<EnhanceModelSpec> mEnhanceModels;
 
         @SuppressLint("InflateParams")
         public GalleryMenuHelper(Context context) {
@@ -1195,6 +1220,9 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             mReadingFullscreen = mView.findViewById(R.id.reading_fullscreen);
             mCustomScreenLightness = mView.findViewById(R.id.custom_screen_lightness);
             mScreenLightness = mView.findViewById(R.id.screen_lightness);
+            mImageEnhanceEnabled = mView.findViewById(R.id.image_enhance_enabled);
+            mImageEnhanceModelRow = mView.findViewById(R.id.image_enhance_model_row);
+            mImageEnhanceModel = mView.findViewById(R.id.image_enhance_model);
 
             mScreenRotation.setSelection(Settings.getScreenRotation());
             mReadingDirection.setSelection(Settings.getReadingDirection());
@@ -1212,6 +1240,45 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             mCustomScreenLightness.setChecked(Settings.getCustomScreenLightness());
             mScreenLightness.setProgress(Settings.getScreenLightness());
             mScreenLightness.setEnabled(Settings.getCustomScreenLightness());
+
+            if (!QnnRuntimeEnv.isRuntimeSupportedSdk()) {
+                mEnhanceModels = Collections.emptyList();
+                mImageEnhanceEnabled.setVisibility(View.GONE);
+                mImageEnhanceModelRow.setVisibility(View.GONE);
+            } else {
+                List<EnhanceModelSpec> available = ImageEnhanceManager.getInstance(context).getAvailableModels();
+                if (available.isEmpty()) {
+                    mEnhanceModels = Collections.emptyList();
+                    mImageEnhanceEnabled.setVisibility(View.GONE);
+                    mImageEnhanceModelRow.setVisibility(View.GONE);
+                } else {
+                    mEnhanceModels = available;
+                    CharSequence[] entries = new CharSequence[available.size()];
+                    String currentModelId = Settings.getImageEnhanceModelId();
+                    int selectedIndex = 0;
+                    for (int i = 0; i < available.size(); i++) {
+                        EnhanceModelSpec spec = available.get(i);
+                        entries[i] = spec.localizedNameForLocale();
+                        if (TextUtils.equals(spec.getId(), currentModelId)) {
+                            selectedIndex = i;
+                        }
+                    }
+                    ArrayAdapter<CharSequence> adapter = new ArrayAdapter<>(
+                            context,
+                            R.layout.item_cute_spinner_item,
+                            entries
+                    );
+                    adapter.setDropDownViewResource(androidx.appcompat.R.layout.support_simple_spinner_dropdown_item);
+                    mImageEnhanceModel.setAdapter(adapter);
+                    mImageEnhanceModel.setSelection(selectedIndex);
+
+                    boolean enhanceEnabled = Settings.getImageEnhanceEnabled();
+                    mImageEnhanceEnabled.setChecked(enhanceEnabled);
+                    mImageEnhanceModel.setEnabled(enhanceEnabled);
+                    mImageEnhanceEnabled.setOnCheckedChangeListener((buttonView, isChecked) ->
+                            mImageEnhanceModel.setEnabled(isChecked));
+                }
+            }
 
             mVolumePage.setOnCheckedChangeListener(this::onVolumePageChange);
 
@@ -1261,6 +1328,21 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             int transferTime = mStartTransferTime.getProgress();
 
             boolean oldReadingFullscreen = Settings.getReadingFullscreen();
+            boolean oldEnhanceEnabled = Settings.getImageEnhanceEnabled();
+            String oldEnhanceModelId = Settings.getImageEnhanceModelId();
+            boolean newEnhanceEnabled = oldEnhanceEnabled;
+            String newEnhanceModelId = oldEnhanceModelId;
+
+            if (QnnRuntimeEnv.isRuntimeSupportedSdk() && !mEnhanceModels.isEmpty()) {
+                newEnhanceEnabled = mImageEnhanceEnabled.isChecked();
+                int modelPos = mImageEnhanceModel.getSelectedItemPosition();
+                if (modelPos >= 0 && modelPos < mEnhanceModels.size()) {
+                    newEnhanceModelId = mEnhanceModels.get(modelPos).getId();
+                }
+                Settings.putImageEnhanceEnabled(newEnhanceEnabled);
+                Settings.putImageEnhanceModelId(newEnhanceModelId);
+                mLastEnhanceConfig = ImageEnhanceManager.getInstance(GalleryActivity.this).getConfig();
+            }
 
             Settings.putScreenRotation(screenRotation);
             Settings.putReadingDirection(layoutMode);
@@ -1327,6 +1409,14 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
 
             if (oldReadingFullscreen != readingFullscreen) {
                 recreate();
+            } else if (QnnRuntimeEnv.isRuntimeSupportedSdk()
+                    && mGalleryProvider != null
+                    && !mEnhanceModels.isEmpty()) {
+                boolean enhanceChanged = oldEnhanceEnabled != newEnhanceEnabled
+                        || (newEnhanceEnabled && !TextUtils.equals(oldEnhanceModelId, newEnhanceModelId));
+                if (enhanceChanged) {
+                    mGalleryProvider.onEnhanceConfigChanged();
+                }
             }
         }
     }

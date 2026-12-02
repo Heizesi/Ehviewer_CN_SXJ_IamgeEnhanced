@@ -16,6 +16,9 @@
 
 package com.hippo.lib.glgallery;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
 import com.hippo.lib.glview.glrenderer.BasicTexture;
 import com.hippo.lib.glview.glrenderer.Texture;
 import com.hippo.lib.glview.image.GLImageMovableTextView;
@@ -43,6 +46,10 @@ public class GalleryPageView extends GLFrameLayout {
     private final int mMinHeight;
 
     private int mIndex = INVALID_INDEX;
+    @Nullable
+    private ImageTexture mPendingEnhancedTexture;
+    @Nullable
+    private ImageTexture.Uploader mPendingUploader;
 
     public GalleryPageView(ImageMovableTextTexture pageTextTexture,
             int progressColor, int progressBgColor, int progressSize,
@@ -123,11 +130,61 @@ public class GalleryPageView extends GLFrameLayout {
     }
 
     private void unbindImage() {
+        clearPendingEnhancedTexture();
         ImageTexture texture = mImage.getImageTexture();
         if (texture != null) {
             mImage.setImageTexture(null);
             texture.recycle();
         }
+    }
+
+    public void setPendingEnhancedTexture(
+            @NonNull ImageTexture texture,
+            @NonNull ImageTexture.Uploader uploader) {
+        clearPendingEnhancedTexture();
+        mPendingEnhancedTexture = texture;
+        mPendingUploader = uploader;
+    }
+
+    public boolean consumePendingEnhancedTexture(@NonNull ImageTexture texture) {
+        if (mPendingEnhancedTexture == texture) {
+            mPendingEnhancedTexture = null;
+            mPendingUploader = null;
+            return true;
+        }
+        return false;
+    }
+
+    public void clearPendingEnhancedTextureIfMatch(@NonNull ImageTexture texture) {
+        if (mPendingEnhancedTexture == texture) {
+            mPendingEnhancedTexture = null;
+            mPendingUploader = null;
+        }
+    }
+
+    public void clearPendingEnhancedTexture() {
+        ImageTexture pending = mPendingEnhancedTexture;
+        ImageTexture.Uploader uploader = mPendingUploader;
+        mPendingEnhancedTexture = null;
+        mPendingUploader = null;
+        if (pending != null) {
+            if (uploader != null) {
+                uploader.removeTexture(pending);
+            }
+            pending.recycle();
+        }
+    }
+
+    public float replaceImageInPlace(@NonNull ImageTexture newTexture) {
+        ImageTexture oldTexture = mImage.getImageTexture();
+        if (oldTexture == newTexture) {
+            return 1.0f;
+        }
+        float scaleFactor = mImage.replaceImageTextureInPlace(newTexture);
+        if (oldTexture != null) {
+            oldTexture.recycle();
+        }
+        return scaleFactor;
     }
 
     public void setImage(ImageTexture imageTexture) {

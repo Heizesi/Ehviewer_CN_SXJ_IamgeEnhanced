@@ -360,6 +360,14 @@ public final class SpiderDen {
         }
     }
 
+    /**
+     * Checks cache and download directory in strictly read-only fashion without triggering
+     * cache-to-download copy even while a download session is active.
+     */
+    public boolean containReadOnly(int index) {
+        return containInCache(index) || containInDownloadDir(index);
+    }
+
     private boolean removeFromCache(int index) {
         if (sCache == null) {
             return false;
@@ -480,6 +488,21 @@ public final class SpiderDen {
         }
         UniFile file = findImageFile(dir, index);
         return file != null ? new UniFileInputStreamPipe(file) : null;
+    }
+
+    @Nullable
+    public InputStreamPipe openInputStreamPipeReadOnly(int index) {
+        if (shouldSyncDownloadWhileReading()) {
+            InputStreamPipe pipe = openDownloadInputStreamPipeReadOnly(index);
+            if (pipe != null) {
+                return pipe;
+            }
+        }
+        InputStreamPipe pipe = openCacheInputStreamPipe(index);
+        if (pipe == null) {
+            pipe = openDownloadInputStreamPipeReadOnly(index);
+        }
+        return pipe;
     }
 
     @Nullable

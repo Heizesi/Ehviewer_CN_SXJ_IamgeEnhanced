@@ -35,6 +35,7 @@ import com.hippo.lib.yorozuya.AssertUtils;
 import com.hippo.lib.yorozuya.MathUtils;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.util.List;
 
 class PagerLayoutManager extends GalleryView.LayoutManager {
 
@@ -797,6 +798,30 @@ class PagerLayoutManager extends GalleryView.LayoutManager {
     }
 
     @Override
+    public void onPageTextureReplaced(@NonNull GalleryPageView page, float scaleFactor) {
+        if (page == mCurrent && scaleFactor > 0.0f && scaleFactor != 1.0f) {
+            mScaleValue = MathUtils.clamp(mScaleValue * scaleFactor,
+                    ImageView.MIN_SCALE_VALUE, ImageView.MAX_SCALE_VALUE);
+            if (mSmoothScaler.isRunning()) {
+                mSmoothScaler.rescaleByFactor(scaleFactor);
+            }
+        }
+    }
+
+    @Override
+    public void collectBoundPageIndices(@NonNull List<Integer> outIndices) {
+        if (mCurrent != null && mCurrent.getIndex() != GalleryPageView.INVALID_INDEX) {
+            outIndices.add(mCurrent.getIndex());
+        }
+        if (mNext != null && mNext.getIndex() != GalleryPageView.INVALID_INDEX) {
+            outIndices.add(mNext.getIndex());
+        }
+        if (mPrevious != null && mPrevious.getIndex() != GalleryPageView.INVALID_INDEX) {
+            outIndices.add(mPrevious.getIndex());
+        }
+    }
+
+    @Override
     public int getCurrentIndex() {
         if (mCurrent != null) {
             return mCurrent.getIndex();
@@ -1047,6 +1072,15 @@ class PagerLayoutManager extends GalleryView.LayoutManager {
             mCurrent.getImageView().scale(mFocusX, mFocusY, scale / mLastScale);
             mLastScale = scale;
             mScaleValue = scale;
+        }
+
+        void rescaleByFactor(float scaleFactor) {
+            mStartScale = MathUtils.clamp(mStartScale * scaleFactor,
+                    ImageView.MIN_SCALE_VALUE, ImageView.MAX_SCALE_VALUE);
+            mEndScale = MathUtils.clamp(mEndScale * scaleFactor,
+                    ImageView.MIN_SCALE_VALUE, ImageView.MAX_SCALE_VALUE);
+            mLastScale = MathUtils.clamp(mLastScale * scaleFactor,
+                    ImageView.MIN_SCALE_VALUE, ImageView.MAX_SCALE_VALUE);
         }
     }
 

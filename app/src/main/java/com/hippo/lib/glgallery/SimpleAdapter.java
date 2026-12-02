@@ -21,6 +21,9 @@ import com.hippo.lib.glview.image.ImageTexture;
 import com.hippo.lib.glview.image.ImageWrapper;
 import com.hippo.lib.glview.view.GLRootView;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvider.Listener {
 
     private final GalleryProvider mProvider;
@@ -80,6 +83,9 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
     public void onPageWait(int index) {
         GalleryPageView page = findPageByIndex(index);
         if (page != null) {
+            if (mProvider.isSilentReload(index) && page.isLoaded()) {
+                return;
+            }
             page.showInfo();
             page.setImage(null);
             if (mShowIndex) {
@@ -96,6 +102,9 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
     public void onPagePercent(int index, float percent) {
         GalleryPageView page = findPageByIndex(index);
         if (page != null) {
+            if (mProvider.isSilentReload(index) && page.isLoaded()) {
+                return;
+            }
             page.showInfo();
             page.setImage(null);
             if (mShowIndex) {
@@ -129,6 +138,59 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
                 // TODO request loop ?
                 mProvider.request(index);
             }
+        }
+    }
+
+    @Override
+    public void onPageEnhanced(int index, ImageWrapper image) {
+        GalleryPageView page = findPageByIndex(index);
+        if (page == null) {
+            return;
+        }
+        if (!page.isLoaded()) {
+            onPageSucceed(index, image);
+            return;
+        }
+        if (!image.obtain()) {
+            mProvider.request(index);
+            return;
+        }
+
+        ImageTexture enhancedTexture = new ImageTexture(image);
+        page.setPendingEnhancedTexture(enhancedTexture, mUploader);
+        mUploader.addTexture(enhancedTexture, new ImageTexture.Uploader.UploadCallback() {
+            @Override
+            public void onTextureReady(@NonNull ImageTexture texture) {
+                if (page.consumePendingEnhancedTexture(texture)
+                        && page.getIndex() == index
+                        && page.isLoaded()) {
+                    float scaleFactor = page.replaceImageInPlace(texture);
+                    if (mGalleryView != null) {
+                        mGalleryView.onPageTextureReplaced(page, scaleFactor);
+                    }
+                } else {
+                    page.clearPendingEnhancedTextureIfMatch(texture);
+                    texture.recycle();
+                }
+            }
+
+            @Override
+            public void onTextureCancelled(@NonNull ImageTexture texture) {
+                page.clearPendingEnhancedTextureIfMatch(texture);
+                texture.recycle();
+            }
+        });
+    }
+
+    @Override
+    public void onRefreshBoundPages() {
+        if (mGalleryView == null) {
+            return;
+        }
+        List<Integer> boundIndices = new ArrayList<>(8);
+        mGalleryView.collectBoundPageIndices(boundIndices);
+        for (int i = 0, n = boundIndices.size(); i < n; i++) {
+            mProvider.refreshBoundPageForEnhanceChange(boundIndices.get(i));
         }
     }
 

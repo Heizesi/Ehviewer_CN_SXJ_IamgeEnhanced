@@ -19,22 +19,30 @@ package com.hippo.ehviewer.gallery;
 import android.content.Context;
 import android.graphics.drawable.BitmapDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Process;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.hippo.a7zip.ArchiveException;
 import com.hippo.ehviewer.GetText;
 import com.hippo.ehviewer.R;
+import com.hippo.ehviewer.enhance.AnimatedImageDetector;
 import com.hippo.lib.glgallery.GalleryPageView;
 import com.hippo.lib.image.Image;
 //import com.hippo.lib.image.Image1;
 import com.hippo.unifile.UniFile;
 import com.hippo.unifile.UniRandomAccessFile;
+import com.hippo.util.IoThreadPoolExecutor;
 import com.hippo.util.NaturalComparator;
+import com.hippo.lib.yorozuya.IOUtils;
 import com.hippo.lib.yorozuya.thread.PriorityThread;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -60,6 +68,13 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
   private final AtomicInteger extractingIndex = new AtomicInteger(GalleryPageView.INVALID_INDEX);
   private final LinkedHashMap<Integer, InputStream> streams = new LinkedHashMap<>();
   private final AtomicInteger decodingIndex = new AtomicInteger(GalleryPageView.INVALID_INDEX);
+  private final Object mPreEnhanceArchiveLock = new Object();
+  @Nullable
+  private UniRandomAccessFile mPreEnhanceUraf;
+  @Nullable
+  private A7ZipArchive mPreEnhanceArchive;
+  @Nullable
+  private List<A7ZipArchive.A7ZipArchiveEntry> mPreEnhanceEntries;
 
   public ArchiveGalleryProvider(Context context, Uri uri) {
     file = UniFile.fromUri(context, uri);
@@ -91,6 +106,88 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
     if (decodeThread != null) {
       decodeThread.interrupt();
       decodeThread = null;
+    }
+    IoThreadPoolExecutor.Companion.getInstance().execute(this::closePreEnhanceArchive);
+  }
+
+  private static void closeUrafQuietly(@Nullable UniRandomAccessFile uraf) {
+    if (uraf != null) {
+      try {
+        uraf.close();
+      } catch (IOException ignored) {
+      }
+    }
+  }
+
+  private void closePreEnhanceArchive() {
+    synchronized (mPreEnhanceArchiveLock) {
+      mPreEnhanceEntries = null;
+      IOUtils.closeQuietly(mPreEnhanceArchive);
+      mPreEnhanceArchive = null;
+      closeUrafQuietly(mPreEnhanceUraf);
+      mPreEnhanceUraf = null;
+    }
+  }
+
+  @Nullable
+  @Override
+  protected String getGalleryCacheKey() {
+    return file != null ? "archive:" + file.getUri().toString() : null;
+  }
+
+  @Override
+  protected boolean isPageAvailableOnDisk(int index) {
+    int currentSize = size;
+    return currentSize > 0 && index >= 0 && index < currentSize;
+  }
+
+  @Nullable
+  @Override
+  protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
+    if (file == null || isStopped() || index < 0) {
+      return null;
+    }
+    synchronized (mPreEnhanceArchiveLock) {
+      if (isStopped()) {
+        return null;
+      }
+      if (mPreEnhanceArchive == null || mPreEnhanceEntries == null) {
+        UniRandomAccessFile uraf = null;
+        A7ZipArchive archive = null;
+        try {
+          uraf = file.createRandomAccessFile("r");
+          if (uraf == null) {
+            return null;
+          }
+          archive = A7ZipArchive.create(uraf);
+          List<A7ZipArchive.A7ZipArchiveEntry> entries = archive.getArchiveEntries();
+          Collections.sort(entries, naturalComparator);
+          mPreEnhanceUraf = uraf;
+          mPreEnhanceArchive = archive;
+          mPreEnhanceEntries = entries;
+        } catch (Throwable e) {
+          IOUtils.closeQuietly(archive);
+          closeUrafQuietly(uraf);
+          return null;
+        }
+      }
+
+      if (mPreEnhanceEntries == null || index >= mPreEnhanceEntries.size()) {
+        return null;
+      }
+      BoundedByteArrayOutputStream boundedOut = new BoundedByteArrayOutputStream(maxBytes);
+      try {
+        mPreEnhanceEntries.get(index).extract(boundedOut);
+        if (boundedOut.exceeded) {
+          return EXCEEDED_MAX_SOURCE_BYTES;
+        }
+        return boundedOut.toByteArray();
+      } catch (ArchiveException e) {
+        if (boundedOut.exceeded) {
+          return EXCEEDED_MAX_SOURCE_BYTES;
+        }
+        return null;
+      }
     }
   }
 
@@ -190,6 +287,7 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
       // Update size and notify changed
       size = entries.size();
       notifyDataChanged();
+      onGalleryDataReady();
 
       while (!Thread.currentThread().isInterrupted()) {
         int index;
@@ -267,15 +365,49 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
         }
 
         try {
-//          BitmapFactory.Options option = new BitmapFactory.Options();
-//          if (stream.available()>40960){
-//            option.inSampleSize = 4;
-//          }
-//          Bitmap bitmap = BitmapFactory.decodeStream(stream,null,option);
-//          BitmapDrawable drawable = new BitmapDrawable(EhApplication.getInstance().getResources(),bitmap);
-//          Image image = Image.decode(drawable, false);
-          Image image = Image.decode(BitmapDrawable.createFromStream(stream,null), false);
-//            Image imag = Image1.decode(stream, true);
+          Image image = null;
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            BufferedInputStream bis = new BufferedInputStream(stream, 16 * 1024);
+            try {
+              bis.mark(32);
+              byte[] hdr = new byte[12];
+              int filled = 0;
+              while (filled < hdr.length) {
+                int r = bis.read(hdr, filled, hdr.length - filled);
+                if (r < 0) {
+                  break;
+                }
+                filled += r;
+              }
+              bis.reset();
+
+              boolean maybeGifOrWebp = filled >= 4 && (
+                  (hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8')
+                      || (filled >= 12
+                          && hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F'
+                          && hdr[8] == 'W' && hdr[9] == 'E' && hdr[10] == 'B' && hdr[11] == 'P')
+              );
+              if (maybeGifOrWebp) {
+                byte[] entryBytes = readStreamAll(bis);
+                if (AnimatedImageDetector.isAnimatedGifOrWebp(entryBytes)) {
+                  image = Image.decodeAnimatedSourceBytes(entryBytes);
+                }
+                if (image == null) {
+                  image = Image.decode(
+                      BitmapDrawable.createFromStream(new ByteArrayInputStream(entryBytes), null),
+                      false
+                  );
+                }
+              } else {
+                image = Image.decode(BitmapDrawable.createFromStream(bis, null), false);
+              }
+            } catch (IOException ignored) {
+            } finally {
+              IOUtils.closeQuietly(bis);
+            }
+          } else {
+            image = Image.decode(BitmapDrawable.createFromStream(stream, null), false);
+          }
           if (image != null) {
             notifyPageSucceed(index, image);
           } else {
@@ -295,4 +427,53 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
       return comparator.compare(o1.getPath(), o2.getPath());
     }
   };
+
+  private static byte[] readStreamAll(@NonNull InputStream is) throws IOException {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream(32 * 1024);
+    byte[] buffer = new byte[8192];
+    int read;
+    while ((read = is.read(buffer)) != -1) {
+      baos.write(buffer, 0, read);
+    }
+    return baos.toByteArray();
+  }
+
+  private static final class BoundedByteArrayOutputStream extends OutputStream {
+
+    private final int maxBytes;
+    private final ByteArrayOutputStream delegate = new ByteArrayOutputStream(32 * 1024);
+    private int count = 0;
+    private boolean exceeded = false;
+
+    BoundedByteArrayOutputStream(int maxBytes) {
+      this.maxBytes = maxBytes;
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      if (count + 1 > maxBytes) {
+        exceeded = true;
+        throw new IOException("Max bytes exceeded");
+      }
+      delegate.write(b);
+      count++;
+    }
+
+    @Override
+    public void write(@NonNull byte[] b, int off, int len) throws IOException {
+      if (len <= 0) {
+        return;
+      }
+      if (count + len > maxBytes) {
+        exceeded = true;
+        throw new IOException("Max bytes exceeded");
+      }
+      delegate.write(b, off, len);
+      count += len;
+    }
+
+    byte[] toByteArray() {
+      return delegate.toByteArray();
+    }
+  }
 }

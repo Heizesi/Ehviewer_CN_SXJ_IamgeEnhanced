@@ -21,6 +21,7 @@ import android.graphics.Rect;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.hippo.lib.image.Image;
 import com.hippo.lib.image.Image1;
@@ -216,6 +217,8 @@ public class ImageWrapper {
     private static final String LOG_TAG = "ImageWrapper";
 
     private final Image mImage;
+    @Nullable
+    private final String mEnhancedModelId;
     private final Rect mCut;
     private int mReferences;
 
@@ -225,8 +228,37 @@ public class ImageWrapper {
      * @param image the image should not be obtained or recycled.
      */
     public ImageWrapper(@NonNull Image image) {
+        this(image, null);
+    }
+
+    /**
+     * Create ImageWrapper with optional 2x enhancement provenance metadata.
+     *
+     * @param image the image should not be obtained or recycled.
+     * @param enhancedModelId ID of the model that produced this image, or {@code null} for original.
+     */
+    public ImageWrapper(@NonNull Image image, @Nullable String enhancedModelId) {
         mImage = image;
+        mEnhancedModelId = enhancedModelId;
         mCut = new Rect(0, 0, image.getWidth(), image.getHeight());
+    }
+
+    @Nullable
+    public String getEnhancedModelId() {
+        return mEnhancedModelId;
+    }
+
+    public boolean isEnhanced() {
+        return mEnhancedModelId != null;
+    }
+
+    public boolean wasDownsampled() {
+        return mImage.getWasDownsampled();
+    }
+
+    @Nullable
+    public <T> T withSoftwareBitmap(@NonNull Image.BitmapAccessor<T> accessor) {
+        return mImage.withSoftwareBitmap(accessor);
     }
 
     /**

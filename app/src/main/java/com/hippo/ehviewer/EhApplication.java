@@ -54,6 +54,7 @@ import com.hippo.ehviewer.client.data.GalleryDetail;
 import com.hippo.ehviewer.client.data.userTag.UserTagList;
 import com.hippo.ehviewer.download.ArchiverDownloader;
 import com.hippo.ehviewer.download.DownloadManager;
+import com.hippo.ehviewer.enhance.ImageEnhanceManager;
 import com.hippo.ehviewer.spider.SpiderDen;
 import com.hippo.ehviewer.ui.CommonOperations;
 import com.hippo.lib.image.Image;
@@ -188,6 +189,7 @@ public class EhApplication extends RecordingApplication {
 //        Image1.initialize(this);
         Image.initialize(this);
         Native.initialize();
+        ImageEnhanceManager.getInstance(this).preloadCatalogAsync();
         // 实际作用不确定，但是与64位应用有冲突
 //        A7Zip.loadLibrary(A7ZipExtractLite.LIBRARY, libname -> ReLinker.loadLibrary(EhApplication.this, libname));
         // 64位适配
@@ -293,6 +295,7 @@ public class EhApplication extends RecordingApplication {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             clearMemoryCache();
         }
+        ImageEnhanceManager.getInstance(this).onTrimMemory(level);
     }
 
     private void debugPrint() {

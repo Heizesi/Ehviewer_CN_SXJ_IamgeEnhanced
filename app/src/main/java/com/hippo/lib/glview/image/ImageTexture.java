@@ -23,6 +23,7 @@ import android.os.SystemClock;
 
 import androidx.annotation.IntDef;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.hippo.lib.glview.annotation.RenderThread;
 import com.hippo.lib.glview.glrenderer.GLCanvas;
@@ -733,6 +734,7 @@ public class ImageTexture implements Texture, Animatable {
     private final AtomicBoolean mFrameDirty = new AtomicBoolean();
     private final AtomicBoolean mNeedRelease = new AtomicBoolean();
     private final AtomicBoolean mReleased = new AtomicBoolean();
+    private final AtomicBoolean mRecycled = new AtomicBoolean(false);
     private int mUploadIndex = 0;
     private boolean mImageBusy = false;
     private Runnable mAnimateRunnable = null;
@@ -918,9 +920,10 @@ public class ImageTexture implements Texture, Animatable {
     }
 
     private boolean uploadNextTile(GLCanvas canvas) {
-        if (mUploadIndex == mTiles.length) return true;
+        if (mRecycled.get() || mUploadIndex == mTiles.length) return true;
 
         synchronized (mTiles) {
+            if (mRecycled.get() || mUploadIndex == mTiles.length) return true;
             Tile next = mTiles[mUploadIndex++];
 
             // Make sure tile has not already been recycled by the time
@@ -1056,14 +1059,23 @@ public class ImageTexture implements Texture, Animatable {
     }
 
     public boolean isReady() {
-        return mUploadIndex == mTiles.length;
+        return !mRecycled.get() && mUploadIndex == mTiles.length;
+    }
+
+    public boolean isRecycled() {
+        return mRecycled.get();
     }
 
     public void recycle() {
+        if (!mRecycled.compareAndSet(false, true)) {
+            return;
+        }
         mRunning.lazySet(false);
 
-        for (Tile mTile : mTiles) {
-            mTile.free();
+        synchronized (mTiles) {
+            for (Tile mTile : mTiles) {
+                mTile.free();
+            }
         }
 
         boolean releaseNow;
@@ -1099,7 +1111,25 @@ public class ImageTexture implements Texture, Animatable {
     }
 
     public static class Uploader implements GLRoot.OnGLIdleListener {
-        private final ArrayDeque<ImageTexture> mTextures =
+
+        public interface UploadCallback {
+            void onTextureReady(@NonNull ImageTexture texture);
+
+            void onTextureCancelled(@NonNull ImageTexture texture);
+        }
+
+        private static final class Entry {
+            final ImageTexture texture;
+            @Nullable
+            final UploadCallback callback;
+
+            Entry(@NonNull ImageTexture texture, @Nullable UploadCallback callback) {
+                this.texture = texture;
+                this.callback = callback;
+            }
+        }
+
+        private final ArrayDeque<Entry> mTextures =
                 new ArrayDeque<>(INIT_CAPACITY);
 
         private final GLRoot mGlRoot;
@@ -1109,38 +1139,120 @@ public class ImageTexture implements Texture, Animatable {
             mGlRoot = glRoot;
         }
 
-        public synchronized void clear() {
-            mTextures.clear();
+        public void clear() {
+            ArrayList<Entry> cancelled = null;
+            synchronized (this) {
+                if (!mTextures.isEmpty()) {
+                    cancelled = new ArrayList<>(mTextures.size());
+                    while (!mTextures.isEmpty()) {
+                        cancelled.add(mTextures.removeFirst());
+                    }
+                }
+                mIsQueued = false;
+            }
+            if (cancelled != null) {
+                for (Entry entry : cancelled) {
+                    if (entry.callback != null) {
+                        entry.callback.onTextureCancelled(entry.texture);
+                    }
+                }
+            }
         }
 
-        public synchronized void addTexture(ImageTexture t) {
-            if (t.isReady()) return;
-            mTextures.addLast(t);
+        public void addTexture(ImageTexture t) {
+            addTexture(t, null);
+        }
+
+        public synchronized void addTexture(@NonNull ImageTexture t, @Nullable UploadCallback callback) {
+            if (t.isRecycled()) {
+                if (callback != null) {
+                    callback.onTextureCancelled(t);
+                }
+                return;
+            }
+            if (t.isReady() && callback == null) {
+                return;
+            }
+            mTextures.addLast(new Entry(t, callback));
 
             if (mIsQueued) return;
             mIsQueued = true;
             mGlRoot.addOnGLIdleListener(this);
         }
 
+        public void removeTexture(@NonNull ImageTexture t) {
+            ArrayList<Entry> removed = null;
+            synchronized (this) {
+                if (mTextures.isEmpty()) {
+                    return;
+                }
+                int count = mTextures.size();
+                for (int i = 0; i < count; i++) {
+                    Entry entry = mTextures.removeFirst();
+                    if (entry.texture == t) {
+                        if (removed == null) {
+                            removed = new ArrayList<>(2);
+                        }
+                        removed.add(entry);
+                    } else {
+                        mTextures.addLast(entry);
+                    }
+                }
+            }
+            if (removed != null) {
+                for (Entry entry : removed) {
+                    if (entry.callback != null) {
+                        entry.callback.onTextureCancelled(entry.texture);
+                    }
+                }
+            }
+        }
+
         @Override
         public boolean onGLIdle(GLCanvas canvas, boolean renderRequested) {
-            ArrayDeque<ImageTexture> deque = mTextures;
+            ArrayDeque<Entry> deque = mTextures;
+            ArrayList<Entry> readyList = null;
+            ArrayList<Entry> cancelledList = null;
+            boolean keepInQueue;
             synchronized (this) {
                 long now = SystemClock.uptimeMillis();
                 long dueTime = now + UPLOAD_TILE_LIMIT;
                 while (now < dueTime && !deque.isEmpty()) {
-                    ImageTexture t = deque.peekFirst();
-                    if (t.uploadNextTile(canvas)) {
+                    Entry entry = deque.peekFirst();
+                    ImageTexture t = entry.texture;
+                    if (t.isRecycled()) {
+                        deque.removeFirst();
+                        if (entry.callback != null) {
+                            if (cancelledList == null) cancelledList = new ArrayList<>(2);
+                            cancelledList.add(entry);
+                        }
+                    } else if (t.uploadNextTile(canvas)) {
                         deque.removeFirst();
                         mGlRoot.requestRender();
+                        if (entry.callback != null) {
+                            if (readyList == null) readyList = new ArrayList<>(2);
+                            readyList.add(entry);
+                        }
                     }
                     now = SystemClock.uptimeMillis();
                 }
                 mIsQueued = !mTextures.isEmpty();
-
-                // return true to keep this listener in the queue
-                return mIsQueued;
+                keepInQueue = mIsQueued;
             }
+
+            if (cancelledList != null) {
+                for (Entry entry : cancelledList) {
+                    entry.callback.onTextureCancelled(entry.texture);
+                }
+            }
+            if (readyList != null) {
+                for (Entry entry : readyList) {
+                    entry.callback.onTextureReady(entry.texture);
+                }
+            }
+
+            // return true to keep this listener in the queue
+            return keepInQueue;
         }
     }
 

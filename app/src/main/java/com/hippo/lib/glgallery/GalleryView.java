@@ -1135,6 +1135,18 @@ public final class GalleryView extends GLView implements GestureRecognizer.Liste
         mListener.onAutoTransferDone();
     }
 
+    void onPageTextureReplaced(@NonNull GalleryPageView page, float scaleFactor) {
+        if (mLayoutManager != null) {
+            mLayoutManager.onPageTextureReplaced(page, scaleFactor);
+        }
+    }
+
+    void collectBoundPageIndices(@NonNull List<Integer> outIndices) {
+        if (mLayoutManager != null) {
+            mLayoutManager.collectBoundPageIndices(outIndices);
+        }
+    }
+
     public static abstract class Adapter {
 
         protected GalleryView mGalleryView;
@@ -1217,6 +1229,10 @@ public final class GalleryView extends GLView implements GestureRecognizer.Liste
         public abstract int getIndexUnder(float x, float y);
 
         abstract int getInternalCurrentIndex();
+
+        public void onPageTextureReplaced(@NonNull GalleryPageView page, float scaleFactor) {}
+
+        public void collectBoundPageIndices(@NonNull List<Integer> outIndices) {}
 
         protected void placeCenter(GLView view) {
             int spec = GLView.MeasureSpec.makeMeasureSpec(GLView.LayoutParams.WRAP_CONTENT,

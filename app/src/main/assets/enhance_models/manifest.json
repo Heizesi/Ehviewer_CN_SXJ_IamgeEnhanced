@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "models": [
+    {
+      "id": "animevideo_v3_x2",
+      "displayName": "AnimeVideo v3 (Balanced Speed)",
+      "displayNameZh": "AnimeVideo v3 (极速均衡)",
+      "description": "SRVGGNetCompact derived from realesr-animevideov3 with exact 2x2 average downsampling; fast and stable for general manga lines and text.",
+      "descriptionZh": "基于 realesr-animevideov3 导出 2× 模型，推理快、常规线条与对话稳健。",
+      "assetPath": "enhance_models/realesr_animevideov3_x2_256.onnx",
+      "architecture": "RealESRGAN Compact",
+      "scale": 2,
+      "tileSize": 256,
+      "overlap": 16,
+      "sizeBytes": 2498231,
+      "sha256": "9d1b1d97cd1ceff73f1089f26701ecf3ff6f075cc1260027dcec447e3469b1f8",
+      "opsetVersion": 17,
+      "irVersion": 8,
+      "author": "Xintao Wang (xinntao/Real-ESRGAN)",
+      "license": "BSD-3-Clause",
+      "sourceUrl": "https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0",
+      "isDefault": true
+    },
+    {
+      "id": "animejanai_compact_x2",
+      "displayName": "AnimeJaNai HD V3 Compact (Fine Text)",
+      "displayNameZh": "AnimeJaNai Compact (文字/线条保真)",
+      "description": "Native 2x AnimeJaNai HD V3 Compact model; conservative on fine CJK strokes and screentones.",
+      "descriptionZh": "原生 2× AnimeJaNai HD V3 Compact，对细小文字笔画与网点更保守。",
+      "assetPath": "enhance_models/animejanai_compact_x2_256.onnx",
+      "architecture": "RealESRGAN Compact",
+      "scale": 2,
+      "tileSize": 256,
+      "overlap": 16,
+      "sizeBytes": 2412415,
+      "sha256": "52cf3b11d7ce844b0321906d94a08f97d769e668f035fe36dd5b38a50a3bc9d4",
+      "opsetVersion": 17,
+      "irVersion": 8,
+      "author": "the-database (mpv-AnimeJaNai)",
+      "license": "CC-BY-NC-SA-4.0",
+      "sourceUrl": "https://github.com/the-database/mpv-AnimeJaNai",
+      "isDefault": false
+    }
+  ]
+}

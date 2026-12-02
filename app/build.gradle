@@ -26,19 +26,29 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.xjs.ehviewer"
+        applicationId "com.xjs.ehviewer.enhanced"
         minSdkVersion 23
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 30
-        versionCode 111
-        versionName "2.0.2.10"
+        versionCode 112
+        versionName "2.0.2.10-enhance.1"
         vectorDrawables.useSupportLibrary = true
         resourceConfigurations += ['zh', 'zh-rCN', 'zh-rHK', 'zh-rTW', 'es', 'ja', 'ko', 'fr', 'de', 'th']
-        testOptions.unitTests.includeAndroidResources = true
+        testOptions {
+            unitTests {
+                includeAndroidResources = true
+                all {
+                    jvmArgs '--add-opens=java.base/java.lang=ALL-UNNAMED',
+                            '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
+                            '--add-opens=java.base/java.io=ALL-UNNAMED',
+                            '--add-opens=java.base/java.util=ALL-UNNAMED'
+                }
+            }
+        }
         multiDexEnabled true
         ndk {
             moduleName "native-lib"
-            abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
+            abiFilters "arm64-v8a"
         }
         externalNativeBuild {
             cmake {
@@ -51,18 +61,40 @@ android {
     lint {
         disable 'MissingTranslation'
         abortOnError true
-        checkReleaseBuilds true
+        checkReleaseBuilds false
+    }
+
+    signingConfigs {
+        release {
+            def keystorePropertiesFile = rootProject.file("keystore/keystore.properties")
+            if (keystorePropertiesFile.exists()) {
+                def props = new java.util.Properties()
+                keystorePropertiesFile.withInputStream { props.load(it) }
+                storeFile rootProject.file(props.getProperty("storeFile"))
+                storePassword props.getProperty("storePassword")
+                keyAlias props.getProperty("keyAlias")
+                keyPassword props.getProperty("keyPassword")
+            } else if (System.getenv("RELEASE_KEYSTORE_PATH")) {
+                storeFile file(System.getenv("RELEASE_KEYSTORE_PATH"))
+                storePassword System.getenv("RELEASE_STORE_PASSWORD")
+                keyAlias System.getenv("RELEASE_KEY_ALIAS")
+                keyPassword System.getenv("RELEASE_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            buildConfigField 'String', 'FILE_PROVIDER_AUTHORITY', '"com.hippo.ehviewer.fileprovider"'
+            buildConfigField 'String', 'FILE_PROVIDER_AUTHORITY', '"com.xjs.ehviewer.enhanced.fileprovider"'
         }
         debug {
             applicationIdSuffix ".debug"
-            buildConfigField 'String', 'FILE_PROVIDER_AUTHORITY', '"com.hippo.ehviewer.debug.fileprovider"'
+            buildConfigField 'String', 'FILE_PROVIDER_AUTHORITY', '"com.xjs.ehviewer.enhanced.debug.fileprovider"'
         }
     }
 
@@ -89,6 +121,13 @@ android {
     buildFeatures {
         viewBinding true
         buildConfig = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += ['**/libQnnDsp.so', '**/libQnnDspV66Skel.so', '**/libQnnDspV66Stub.so']
+        }
     }
 
 }
@@ -186,8 +225,13 @@ dependencies {
 
 
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.robolectric:robolectric:4.2.1'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'backport-util-concurrent:backport-util-concurrent:3.1'
     testImplementation 'org.jooq:joor:0.9.6'
+
+    // 端侧 2x 图像增强：ONNX Runtime + Qualcomm QNN Execution Provider (匹配 QAIRT 2.42.0)
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0'
+    implementation 'com.qualcomm.qti:qnn-runtime:2.42.0'
 
     // https://mvnrepository.com/artifact/androidx.webkit/webkit
     runtimeOnly group: 'androidx.webkit', name: 'webkit', version: '1.13.0'

@@ -24,6 +24,8 @@ add_library( # Sets the name of the library.
         gifutils.c
         fdutils.c
         image.c
+        sr_tile.cpp
+        sr_anim.cpp
         gif/native-lib.cpp
         gif/dgif_lib.c
         gif/gifalloc.c)
@@ -63,4 +65,5 @@ target_link_libraries( # Specifies the target library.
         # included in the NDK.
         ${log-lib}
         ${jnigraphics-lib}
-        ${glesv2-lib})
+        ${glesv2-lib}
+        libwebp)

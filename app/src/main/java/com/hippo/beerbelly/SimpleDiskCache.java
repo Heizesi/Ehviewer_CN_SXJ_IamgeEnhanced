@@ -297,6 +297,8 @@ public class SimpleDiskCache {
             os = editor.newOutputStream(0);
             if (os != null) {
                 Util.copy(is, os);
+                os.close();
+                os = null;
                 completeEdit = true;
                 editor.commit();
                 return true;

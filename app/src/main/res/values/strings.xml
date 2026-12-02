@@ -58,7 +58,7 @@
     <string name="settings_eh_system_theme">系统主题</string>
 
 
-    <string name="app_name">EhViewer</string>
+    <string name="app_name">EhViewer Enhanced</string>
 
     <string name="site_e" translatable="false">e-hentai</string>
     <string name="site_ex" translatable="false">exhentai</string>
@@ -1096,4 +1096,51 @@
     <string name="import_album_success">Imported %d images successfully</string>
     <!-- TagSelectActivity -->
     <string name="tag_search_entrance">Tag Selector</string>
+
+    <!-- Image Enhance (2x AI Super-Resolution) -->
+    <string name="image_enhance_compiling_toast">Initializing NPU model cache for this device, first run takes a few seconds…</string>
+    <string name="settings_read_image_enhance_category">2× AI Image Enhancement</string>
+    <string name="settings_read_image_enhance_enable">Enable 2× enhancement</string>
+    <string name="settings_read_image_enhance_enable_summary">Upscale reader pages 2× via NPU (display original first, enhance smoothly in place)</string>
+    <string name="settings_read_image_enhance_model">Enhancement model</string>
+    <string name="settings_read_image_enhance_import">Import external .onnx model</string>
+    <string name="settings_read_image_enhance_import_summary">Supports standard fixed-2× FP32 static-shape ONNX models (≤ 100 MB)</string>
+    <string name="settings_read_image_enhance_importing">Importing and validating ONNX model…</string>
+    <string name="settings_read_image_enhance_import_success">Imported and selected model: %1$s</string>
+    <string name="settings_read_image_enhance_import_failed_title">Failed to import model</string>
+    <string name="settings_read_image_enhance_import_failed_message">This model does not meet the fixed-2× ONNX contract:\n\n%1$s</string>
+    <string name="settings_read_image_enhance_perf_mode">NPU performance mode</string>
+    <string name="settings_read_image_enhance_perf_burst">Burst (Fastest)</string>
+    <string name="settings_read_image_enhance_perf_balanced">Balanced (Cooler)</string>
+    <string name="settings_read_image_enhance_skip_threshold">Skip high-resolution images</string>
+    <string name="settings_read_image_enhance_skip_none">No limit (Enhance all eligible)</string>
+    <string name="settings_read_image_enhance_skip_1080">Short side ≥ 1080 px</string>
+    <string name="settings_read_image_enhance_skip_1440">Short side ≥ 1440 px</string>
+    <string name="settings_read_image_enhance_preload_count">Lookahead pre-enhancement (disk only)</string>
+    <string name="settings_read_image_enhance_preload_0">0 pages (Disabled)</string>
+    <string name="settings_read_image_enhance_preload_3">Next 3 pages</string>
+    <string name="settings_read_image_enhance_preload_5">Next 5 pages (Default)</string>
+    <string name="settings_read_image_enhance_preload_10">Next 10 pages</string>
+    <string name="settings_read_image_enhance_preload_20">Next 20 pages</string>
+    <string name="settings_read_image_enhance_preload_50">Next 50 pages</string>
+    <string name="settings_read_image_enhance_status_manage">Runtime status &amp; model management</string>
+    <string name="settings_read_image_enhance_status_summary">Backend: %1$s | NPU: %2$s | Disk: %3$s | Last: %4$s</string>
+    <string name="settings_read_image_enhance_backend_standby">Standby</string>
+    <string name="settings_read_image_enhance_last_cost_ms">%1$d ms</string>
+    <string name="settings_read_image_enhance_none">None</string>
+    <string name="settings_read_image_enhance_yes">Yes</string>
+    <string name="settings_read_image_enhance_no">No</string>
+    <string name="settings_read_image_enhance_action_diagnostics">View runtime diagnostics</string>
+    <string name="settings_read_image_enhance_action_clear_cache">Clear NPU compilation cache (%1$s)</string>
+    <string name="settings_read_image_enhance_action_clear_image_cache">Clear enhanced image disk cache (%1$s)</string>
+    <string name="settings_read_image_enhance_action_delete_custom">Delete imported custom model (%1$d)</string>
+    <string name="settings_read_image_enhance_cache_cleared">Cleared %1$d NPU cache file(s)</string>
+    <string name="settings_read_image_enhance_image_cache_cleared">Cleared enhanced image disk cache</string>
+    <string name="settings_read_image_enhance_no_custom_models">No imported custom models found</string>
+    <string name="settings_read_image_enhance_delete_title">Delete custom model</string>
+    <string name="settings_read_image_enhance_delete_confirm">Delete custom model \"%1$s\" and its compiled NPU cache?</string>
+    <string name="settings_read_image_enhance_deleted">Deleted custom model: %1$s</string>
+    <string name="settings_read_image_enhance_diag_init_info">%1$d ms (cache hit: %2$s)</string>
+    <string name="settings_read_image_enhance_diag_page_info">%1$d ms (tiles: %2$d)</string>
+    <string name="settings_read_image_enhance_diag_body">SoC: %1$s\nActive backend: %2$s\nSelected model: %3$s\nSession init: %4$s\nLast page: %5$s\nNPU cache size: %6$s\nEnhanced disk cache: %12$s\nCompleted / Skipped / Failed: %7$d / %8$d / %9$d\nLast skip reason: %10$s\nFallback / error note: %11$s</string>
 </resources>

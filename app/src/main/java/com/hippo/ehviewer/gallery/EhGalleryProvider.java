@@ -19,13 +19,17 @@ package com.hippo.ehviewer.gallery;
 import android.content.Context;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.spider.SpiderQueen;
 import com.hippo.lib.glgallery.GalleryProvider;
 import com.hippo.lib.image.Image;
+import com.hippo.streampipe.InputStreamPipe;
 //import com.hippo.lib.image.Image1;
 import com.hippo.unifile.UniFile;
 import com.hippo.lib.yorozuya.SimpleHandler;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.Locale;
 
 public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.OnSpiderListener {
@@ -154,9 +158,60 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
         }
     }
 
+    @Nullable
+    @Override
+    protected String getGalleryCacheKey() {
+        return "eh:" + mGalleryInfo.gid
+                + ":res=" + Settings.getImageResolution()
+                + ":orig=" + (Settings.getDownloadOriginImage() ? 1 : 0);
+    }
+
+    @Override
+    protected void onPreloadNeighbors(int index) {
+        if (mSpiderQueen != null) {
+            mSpiderQueen.preloadNeighborsOnly(index);
+        }
+    }
+
+    @Override
+    protected boolean isPageAvailableOnDisk(int index) {
+        return mSpiderQueen != null && mSpiderQueen.isPageOnDiskReadOnly(index);
+    }
+
+    @Nullable
+    @Override
+    protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
+        SpiderQueen queen = mSpiderQueen;
+        if (queen == null || isStopped()) {
+            return null;
+        }
+        InputStreamPipe pipe = queen.openDiskInputStreamPipeReadOnly(index);
+        if (pipe == null) {
+            return null;
+        }
+        try {
+            pipe.obtain();
+            try (InputStream is = pipe.open()) {
+                return readStreamUpTo(is, maxBytes);
+            }
+        } catch (IOException e) {
+            return null;
+        } finally {
+            try {
+                pipe.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                pipe.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     @Override
     public void onGetPages(int pages) {
         notifyDataChanged();
+        onGalleryDataReady();
     }
 
     @Override
@@ -174,6 +229,7 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
     @Override
     public void onPageSuccess(int index, int finished, int downloaded, int total) {
         notifyDataChanged(index);
+        onPageAvailableOnDisk(index);
     }
 
     @Override

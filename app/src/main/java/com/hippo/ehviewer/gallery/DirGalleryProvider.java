@@ -172,6 +172,32 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         }
     }
 
+    @Nullable
+    @Override
+    protected String getGalleryCacheKey() {
+        return "dir:" + mDir.getUri().toString();
+    }
+
+    @Override
+    protected boolean isPageAvailableOnDisk(int index) {
+        UniFile[] files = mFileList.get();
+        return files != null && index >= 0 && index < files.length && files[index] != null;
+    }
+
+    @Nullable
+    @Override
+    protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
+        UniFile[] files = mFileList.get();
+        if (files == null || index < 0 || index >= files.length || files[index] == null || isStopped()) {
+            return null;
+        }
+        try (InputStream is = files[index].openInputStream()) {
+            return readStreamUpTo(is, maxBytes);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     @Override
     public void run() {
         // It may take a long time, so run it in new thread
@@ -191,12 +217,13 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         // Sort it
         Arrays.sort(files, naturalComparator);
 
-        // Put file list
-        mFileList.lazySet(files);
+        // Put file list with volatile-write visibility for disk-only lookahead scans
+        mFileList.set(files);
 
         // Set state normal and notify
         mSize = files.length;
         notifyDataChanged();
+        onGalleryDataReady();
 
         while (!Thread.currentThread().isInterrupted()) {
             int index;
@@ -243,7 +270,7 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         }
 
         // Clear file list
-        mFileList.lazySet(null);
+        mFileList.set(null);
 
         Log.i(TAG, "ImageDecoder end");
     }

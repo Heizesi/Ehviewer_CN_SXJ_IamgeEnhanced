@@ -30,8 +30,10 @@ import java.util.Arrays;
 class ImageView extends GLView implements ImageTexture.Callback {
 
     // TODO adjust scale max and min according to image size and screen size
-    private static final float SCALE_MIN = 1 / 10.0f;
+    private static final float SCALE_MIN = 0.02f;
     private static final float SCALE_MAX = 10.0f;
+    static final float MIN_SCALE_VALUE = SCALE_MIN;
+    static final float MAX_SCALE_VALUE = SCALE_MAX;
 
     public static final int SCALE_ORIGIN = 0;
     public static final int SCALE_FIT_WIDTH = 1;
@@ -227,6 +229,61 @@ class ImageView extends GLView implements ImageTexture.Callback {
         if (oldTextureWidth != mTextureWidth || oldTextureHeight != mTextureHeight) {
             requestLayout();
         }
+    }
+
+    /**
+     * Replaces the bound texture in-place without interrupting initial fade-in animation,
+     * resetting pan/zoom offsets (`mDst`), or triggering unnecessary layout passes when
+     * aspect ratios match (e.g. fixed 2x super-resolution swap or 2x->1x revert).
+     *
+     * @return multiplicative factor applied to `mScale` (`(float) oldWidth / newWidth`).
+     */
+    public float replaceImageTextureInPlace(ImageTexture newTexture) {
+        if (newTexture == null || mImageTexture == null) {
+            setImageTexture(newTexture);
+            return 1.0f;
+        }
+
+        mImageTexture.setCallback(null);
+        mImageTexture.stop();
+
+        int oldWidth = Math.max(1, mTextureWidth);
+        int oldHeight = Math.max(1, mTextureHeight);
+        float oldRatio = (float) oldWidth / (float) oldHeight;
+
+        mImageTexture = newTexture;
+        newTexture.setCallback(this);
+        mTextureWidth = Math.max(1, newTexture.getWidth());
+        mTextureHeight = Math.max(1, newTexture.getHeight());
+        float newRatio = (float) mTextureWidth / (float) mTextureHeight;
+        float scaleFactor = (float) oldWidth / (float) mTextureWidth;
+
+        getValidRect(mValidRect);
+        if (!mValidRect.isEmpty()) {
+            mImageTexture.start();
+        }
+
+        boolean sameAspect = Math.abs(newRatio - oldRatio) < 0.01f;
+        if (!mScaleOffsetDirty && sameAspect && getWidth() > 0 && getHeight() > 0) {
+            mScale = MathUtils.clamp(mScale * scaleFactor, SCALE_MIN, SCALE_MAX);
+            mScaleValue = MathUtils.clamp(mScaleValue * scaleFactor, SCALE_MIN, SCALE_MAX);
+            mPositionInRootDirty = true;
+            invalidate();
+        } else {
+            mScaleValue = MathUtils.clamp(mScaleValue * scaleFactor, SCALE_MIN, SCALE_MAX);
+            mScaleOffsetDirty = true;
+            mPositionInRootDirty = true;
+            if (!sameAspect) {
+                requestLayout();
+            } else {
+                invalidate();
+            }
+        }
+        return scaleFactor;
+    }
+
+    RectF copyDstBounds() {
+        return new RectF(mDst);
     }
 
     public ImageTexture getImageTexture() {

@@ -11,6 +11,7 @@ import android.graphics.ImageDecoder.DecodeException
 import android.graphics.ImageDecoder.ImageInfo
 import android.graphics.ImageDecoder.Source
 import android.graphics.PixelFormat
+import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.AnimationDrawable
 import android.graphics.drawable.BitmapDrawable
@@ -18,7 +19,10 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import androidx.core.graphics.drawable.toDrawable
 import com.hippo.ehviewer.EhApplication
+import com.hippo.ehviewer.enhance.NativeAnimBridge
+import java.io.ByteArrayInputStream
 import java.io.FileInputStream
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.max
 import kotlin.math.min
@@ -30,11 +34,15 @@ class Image private constructor(
     source: FileInputStream?,
     drawable: Drawable? = null,
     val hardware: Boolean = false,
-    val release: () -> Unit? = {},
+    private val onRelease: () -> Unit? = {},
+    initialWasDownsampled: Boolean = false,
 ) {
+    @Volatile
     private var mObtainedDrawable: Drawable?
     private var mBitmap: Bitmap? = null
+    private var mCanvas: Canvas? = null
     private var mReferences = 0
+    private var mWasDownsampled = initialWasDownsampled
 
     init {
         mObtainedDrawable = null
@@ -57,13 +65,19 @@ class Image private constructor(
                                 if (hardware) ALLOCATOR_DEFAULT else ALLOCATOR_SOFTWARE
                             // Sadly we must use software memory since we need copy it to tile buffer, fuck glgallery
                             // Idk it will cause how much performance regression
-                            val screenSize = min(
-                                info.size.width / screenWidth,
-                                info.size.height / screenHeight
-                            ).coerceAtLeast(1)
-                            decoder.setTargetSampleSize(
-                                max(screenSize, simpleSize ?: 1)
-                            )
+                            val screenSize = if (screenWidth > 0 && screenHeight > 0) {
+                                min(
+                                    info.size.width / screenWidth,
+                                    info.size.height / screenHeight
+                                ).coerceAtLeast(1)
+                            } else {
+                                1
+                            }
+                            val targetSampleSize = max(screenSize, simpleSize ?: 1)
+                            if (targetSampleSize > 1) {
+                                mWasDownsampled = true
+                            }
+                            decoder.setTargetSampleSize(targetSampleSize)
                             // Don't
                         }
                 } catch (e: DecodeException) {
@@ -72,6 +86,9 @@ class Image private constructor(
                         // 重置流位置以便重新读取
                         source.channel.position(0)
                         if (simpleSize != null) {
+                            if (simpleSize > 1) {
+                                mWasDownsampled = true
+                            }
                             val option = BitmapFactory.Options().apply {
                                 inSampleSize = simpleSize
                             }
@@ -93,6 +110,9 @@ class Image private constructor(
                 // Should we lazy decode it?
             } else {
                 if (simpleSize != null) {
+                    if (simpleSize > 1) {
+                        mWasDownsampled = true
+                    }
                     val option = BitmapFactory.Options().apply {
                         inSampleSize = simpleSize
                     }
@@ -114,45 +134,69 @@ class Image private constructor(
         }
     }
 
-    val animated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        mObtainedDrawable is AnimatedImageDrawable
-    } else {
+    val animated = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mObtainedDrawable is AnimatedImageDrawable) ||
         mObtainedDrawable is AnimationDrawable
-    }
+    val wasDownsampled: Boolean
+        get() = mWasDownsampled
     val width =
         (mObtainedDrawable as? BitmapDrawable)?.bitmap?.width ?: mObtainedDrawable!!.intrinsicWidth
     val height = (mObtainedDrawable as? BitmapDrawable)?.bitmap?.height
         ?: mObtainedDrawable!!.intrinsicHeight
-    val isRecycled = mObtainedDrawable == null
+    val isRecycled: Boolean
+        get() = mObtainedDrawable == null
 
     private var started = false
 
+    fun interface BitmapAccessor<T> {
+        fun use(bitmap: Bitmap): T
+    }
+
+    @Synchronized
+    fun <T> withSoftwareBitmap(accessor: BitmapAccessor<T>): T? {
+        if (animated || hardware) {
+            return null
+        }
+        val drawable = mObtainedDrawable
+        if (drawable !is BitmapDrawable) {
+            return null
+        }
+        val bitmap = drawable.bitmap
+        if (bitmap == null || bitmap.isRecycled) {
+            return null
+        }
+        return accessor.use(bitmap)
+    }
+
     @Synchronized
     fun recycle() {
-        if (mObtainedDrawable == null) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            if (mObtainedDrawable is AnimatedImageDrawable) {
-                (mObtainedDrawable as AnimatedImageDrawable?)?.stop()
-            }
+        val drawable = mObtainedDrawable ?: return
+        (drawable as? Animatable)?.stop()
+        if (drawable is BitmapDrawable) {
+            drawable.bitmap?.recycle()
         }
-        if (mObtainedDrawable is BitmapDrawable) {
-            (mObtainedDrawable as BitmapDrawable?)?.bitmap?.recycle()
-        }
-        mObtainedDrawable?.callback = null
+        drawable.callback = null
         mObtainedDrawable = null
+        mCanvas = null
         mBitmap?.recycle()
         mBitmap = null
-        release()
+        onRelease()
     }
 
     private fun prepareBitmap() {
         if (mBitmap != null) return
-        mBitmap = createBitmap(width, height)
+        val bmp = createBitmap(width, height)
+        mBitmap = bmp
+        mCanvas = Canvas(bmp)
     }
 
     private fun updateBitmap() {
         prepareBitmap()
-        mObtainedDrawable!!.draw(Canvas(mBitmap!!))
+        val drawable = mObtainedDrawable ?: return
+        drawable.setBounds(0, 0, width, height)
+        if (!isOpaque) {
+            mBitmap!!.eraseColor(0)
+        }
+        drawable.draw(mCanvas!!)
     }
 
     @Synchronized
@@ -168,7 +212,7 @@ class Image private constructor(
     @Synchronized
     fun release() {
         --mReferences
-        if (mReferences <= 0 && isRecycled) {
+        if (mReferences <= 0 && !isRecycled) {
             recycle()
         }
     }
@@ -185,19 +229,17 @@ class Image private constructor(
                 updateBitmap()
                 mBitmap!!
             } else {
-                if (mObtainedDrawable == null) {
-                    return
-                }
-                if (mObtainedDrawable is BitmapDrawable) {
-                    (mObtainedDrawable as BitmapDrawable).bitmap
+                val drawable = mObtainedDrawable ?: return
+                if (drawable is BitmapDrawable) {
+                    drawable.bitmap ?: return
                 } else {
                     val stickerBitmap = createBitmap(
-                        mObtainedDrawable!!.intrinsicWidth,
-                        mObtainedDrawable!!.intrinsicHeight
+                        drawable.intrinsicWidth,
+                        drawable.intrinsicHeight
                     )
                     val canvas = Canvas(stickerBitmap)
-                    mObtainedDrawable!!.setBounds(0, 0, stickerBitmap.width, stickerBitmap.height)
-                    mObtainedDrawable!!.draw(canvas)
+                    drawable.setBounds(0, 0, stickerBitmap.width, stickerBitmap.height)
+                    drawable.draw(canvas)
                     stickerBitmap
                 }
             }
@@ -217,9 +259,8 @@ class Image private constructor(
 
     fun start() {
         if (!started) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                (mObtainedDrawable as AnimatedImageDrawable?)?.start()
-            }
+            started = true
+            (mObtainedDrawable as? Animatable)?.start()
         }
     }
 
@@ -277,13 +318,124 @@ class Image private constructor(
 //        }
 
         @JvmStatic
-        fun create(bitmap: Bitmap): Image? {
+        @JvmOverloads
+        fun create(bitmap: Bitmap, onRelease: () -> Unit? = {}): Image? {
             try {
-                return Image(null, bitmap.toDrawable(Resources.getSystem()), false)
+                return Image(null, bitmap.toDrawable(Resources.getSystem()), false, onRelease = onRelease)
             } catch (e: Exception) {
                 e.printStackTrace()
                 return null
             }
+        }
+
+        /**
+         * Decodes an already 2x-upscaled multi-frame animated WebP/test payload without applying
+         * screen-size downsampling so 2x frames upload directly into GL textures.
+         */
+        @JvmStatic
+        fun decodeAnimatedPreScaled(bytes: ByteArray): Image? {
+            if (bytes.isEmpty()) {
+                return null
+            }
+            if (com.hippo.ehviewer.enhance.AnimatedImageDetector.isJvmAnimPayload(bytes)) {
+                val animDrawable = NativeAnimBridge.decodeJvmAnimDrawable(bytes) ?: return null
+                return Image(null, animDrawable, hardware = false)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                var directBuf: ByteBuffer? = ByteBuffer.allocateDirect(bytes.size).apply {
+                    put(bytes)
+                    flip()
+                }
+                return try {
+                    val src = ImageDecoder.createSource(directBuf!!)
+                    val drawable = ImageDecoder.decodeDrawable(src) { decoder, _, _ ->
+                        decoder.allocator = ALLOCATOR_SOFTWARE
+                    }
+                    if (drawable !is AnimatedImageDrawable) {
+                        (drawable as? BitmapDrawable)?.bitmap?.recycle()
+                        directBuf = null
+                        return null
+                    }
+                    Image(
+                        source = null,
+                        drawable = drawable,
+                        hardware = false,
+                        onRelease = {
+                            directBuf = null
+                            Unit
+                        },
+                    )
+                } catch (e: Throwable) {
+                    directBuf = null
+                    Analytics.recordException(e)
+                    null
+                }
+            }
+            return null
+        }
+
+        /**
+         * Decodes a raw original-source byte payload (`ArchiveGalleryProvider`) using the same
+         * screen-size / 10 MiB downsampling threshold as `Image(FileInputStream)` while preserving
+         * multi-frame `AnimatedImageDrawable` playback.
+         */
+        @JvmStatic
+        fun decodeAnimatedSourceBytes(bytes: ByteArray): Image? {
+            if (bytes.isEmpty()) {
+                return null
+            }
+            if (com.hippo.ehviewer.enhance.AnimatedImageDetector.isJvmAnimPayload(bytes)) {
+                val animDrawable = NativeAnimBridge.decodeJvmAnimDrawable(bytes) ?: return null
+                return Image(null, animDrawable, hardware = false)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                var directBuf: ByteBuffer? = ByteBuffer.allocateDirect(bytes.size).apply {
+                    put(bytes)
+                    flip()
+                }
+                var wasDownsampled = false
+                val simpleSize = if (bytes.size > 10_485_760) {
+                    bytes.size / 10_485_760 + 1
+                } else {
+                    1
+                }
+                return try {
+                    val src = ImageDecoder.createSource(directBuf!!)
+                    val drawable = ImageDecoder.decodeDrawable(src) { decoder, info, _ ->
+                        decoder.allocator = ALLOCATOR_SOFTWARE
+                        val screenSize = if (screenWidth > 0 && screenHeight > 0) {
+                            min(
+                                info.size.width / screenWidth,
+                                info.size.height / screenHeight,
+                            ).coerceAtLeast(1)
+                        } else {
+                            1
+                        }
+                        val targetSampleSize = max(screenSize, simpleSize)
+                        if (targetSampleSize > 1) {
+                            wasDownsampled = true
+                        }
+                        decoder.setTargetSampleSize(targetSampleSize)
+                    }
+                    Image(
+                        source = null,
+                        drawable = drawable,
+                        hardware = false,
+                        onRelease = {
+                            directBuf = null
+                            Unit
+                        },
+                        initialWasDownsampled = wasDownsampled,
+                    )
+                } catch (e: Throwable) {
+                    directBuf = null
+                    Analytics.recordException(e)
+                    null
+                }
+            }
+            val drawable = BitmapDrawable.createFromStream(ByteArrayInputStream(bytes), null)
+                ?: return null
+            return Image(null, drawable, hardware = false)
         }
 
         @JvmStatic

@@ -1,0 +1,276 @@
+/*
+ * Copyright 2026 EhViewer Image Enhanced Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.hippo.ehviewer.enhance
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+
+class EnhanceModelRegistryTest {
+
+    @Rule
+    @JvmField
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun manifestAssetsMatchRealOnnxFilesAndVerifySha256() {
+        val assetsRoot = locateAssetsEnhanceDir()
+        val manifestFile = File(assetsRoot, "manifest.json")
+        assertTrue("Expected manifest at ${manifestFile.absolutePath}", manifestFile.isFile)
+
+        val sandbox = tempFolder.newFolder("registry_assets")
+        val builtinDir = File(sandbox, "builtin")
+        val customDir = File(sandbox, "custom")
+        val cacheDir = File(sandbox, "ep_cache")
+
+        val registry = EnhanceModelRegistry(
+            builtinDir = builtinDir,
+            customDir = customDir,
+            epCacheDir = cacheDir,
+            assetOpener = { assetPath ->
+                val rel = assetPath.removePrefix("enhance_models/")
+                FileInputStream(File(assetsRoot, rel))
+            },
+            headerInspector = { valid2xHeader() },
+        )
+
+        val models = registry.getAllModels()
+        assertEquals(2, models.size)
+        assertEquals("animevideo_v3_x2", models[0].id)
+        assertEquals("animejanai_compact_x2", models[1].id)
+
+        for (spec in models) {
+            assertEquals(2, spec.scale)
+            assertEquals(256, spec.tileSize)
+            assertEquals(ModelSource.BUILTIN, spec.source)
+            val unpacked = registry.ensureModelFileReady(spec)
+            assertTrue(unpacked.isFile)
+            assertEquals(spec.sizeBytes, unpacked.length())
+            assertEquals(spec.sha256.lowercase(), EnhanceModelRegistry.computeSha256(unpacked).lowercase())
+        }
+    }
+
+    @Test
+    fun tensorContractValidationEnforcesFixed2xStaticFloat4D() {
+        // Valid: 256 -> 512 and 512 -> 1024
+        val valid256 = EnhanceModelRegistry.validateTensorContract(valid2xHeader(256))
+        assertTrue(valid256 is ModelValidationResult.Valid)
+        assertEquals(256, (valid256 as ModelValidationResult.Valid).tileSize)
+
+        val valid512 = EnhanceModelRegistry.validateTensorContract(valid2xHeader(512))
+        assertTrue(valid512 is ModelValidationResult.Valid)
+
+        // Reject 4x model
+        val r4x = EnhanceModelRegistry.validateTensorContract(
+            valid2xHeader(256).copy(outputShape = longArrayOf(1, 3, 1024, 1024))
+        )
+        assertTrue(r4x is ModelValidationResult.Invalid)
+        assertTrue((r4x as ModelValidationResult.Invalid).reason.contains("4x"))
+
+        // Reject dynamic shape (-1)
+        val rDyn = EnhanceModelRegistry.validateTensorContract(
+            valid2xHeader(256).copy(
+                inputShape = longArrayOf(1, 3, -1, -1),
+                outputShape = longArrayOf(1, 3, -1, -1),
+            )
+        )
+        assertTrue(rDyn is ModelValidationResult.Invalid)
+        assertTrue((rDyn as ModelValidationResult.Invalid).reason.contains("Dynamic"))
+
+        // Reject non-square
+        val rNonSquare = EnhanceModelRegistry.validateTensorContract(
+            valid2xHeader(256).copy(
+                inputShape = longArrayOf(1, 3, 256, 192),
+                outputShape = longArrayOf(1, 3, 512, 384),
+            )
+        )
+        assertTrue(rNonSquare is ModelValidationResult.Invalid)
+
+        // Reject non-float dtype
+        val rInt = EnhanceModelRegistry.validateTensorContract(
+            valid2xHeader(256).copy(inputIsFloat = false)
+        )
+        assertTrue(rInt is ModelValidationResult.Invalid)
+
+        // Reject multi-input/output
+        val rIo = EnhanceModelRegistry.validateTensorContract(
+            valid2xHeader(256).copy(inputCount = 2)
+        )
+        assertTrue(rIo is ModelValidationResult.Invalid)
+    }
+
+    @Test
+    fun customModelImportLifecycleEnforcesSizeLimitContractAndCleanup() {
+        val sandbox = tempFolder.newFolder("registry_custom")
+        val builtinDir = File(sandbox, "builtin")
+        val customDir = File(sandbox, "custom")
+        val cacheDir = File(sandbox, "ep_cache")
+
+        var inspectedHeader = valid2xHeader(256)
+        val newRegistry = {
+            EnhanceModelRegistry(
+                builtinDir = builtinDir,
+                customDir = customDir,
+                epCacheDir = cacheDir,
+                assetOpener = { ByteArrayInputStream("""{"schemaVersion":1,"models":[]}""".toByteArray()) },
+                headerInspector = { inspectedHeader },
+            )
+        }
+        val registry = newRegistry()
+
+        // 1) Reject declared size > 100 MB immediately
+        val oversizedDeclared = registry.importCustomModelStream(
+            inputStream = ByteArrayInputStream(byteArrayOf(1, 2, 3)),
+            displayName = "too_big.onnx",
+            declaredSizeBytes = EnhanceModelRegistry.MAX_CUSTOM_MODEL_BYTES + 1L,
+        )
+        assertTrue(oversizedDeclared is ModelImportResult.Failure)
+
+        // 2) Reject streamed bytes exceeding limit and remove temp file
+        val chunkedZeroStream = object : InputStream() {
+            var remaining = EnhanceModelRegistry.MAX_CUSTOM_MODEL_BYTES + 4096L
+            override fun read(): Int = if (remaining-- > 0) 0 else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (remaining <= 0) return -1
+                val count = minOf(remaining, len.toLong()).toInt()
+                remaining -= count
+                return count
+            }
+        }
+        val oversizedStream = registry.importCustomModelStream(
+            inputStream = chunkedZeroStream,
+            displayName = "stream_overflow.onnx",
+            declaredSizeBytes = -1L,
+        )
+        assertTrue(oversizedStream is ModelImportResult.Failure)
+        assertEquals(0, customDir.listFiles { f -> f.name.endsWith(".tmp") }?.size ?: 0)
+
+        // 3) Reject 4x model cleanly without keeping artifact
+        inspectedHeader = valid2xHeader(256).copy(outputShape = longArrayOf(1, 3, 1024, 1024))
+        val badContract = registry.importCustomModelStream(
+            inputStream = ByteArrayInputStream("fake_4x_onnx".toByteArray()),
+            displayName = "realcugan_4x.onnx",
+        )
+        assertTrue(badContract is ModelImportResult.Failure)
+        assertTrue(registry.getCustomModels().isEmpty())
+
+        // 4) Accept valid 2x model, reload registry, and delete cleanly with EP cache cleanup
+        inspectedHeader = valid2xHeader(512)
+        val ok = registry.importCustomModelStream(
+            inputStream = ByteArrayInputStream("valid_2x_onnx_payload".toByteArray()),
+            displayName = "Real-CUGAN Conservative.onnx",
+        )
+        assertTrue(ok is ModelImportResult.Success)
+        val importedSpec = (ok as ModelImportResult.Success).spec
+        assertEquals(512, importedSpec.tileSize)
+        assertTrue(importedSpec.localFile.isFile)
+
+        val reloaded = newRegistry()
+        val found = reloaded.findModel(importedSpec.id)
+        assertNotNull(found)
+        assertEquals(ModelSource.CUSTOM, found!!.source)
+
+        // Create fake EPContext files belonging to this custom model + another model
+        val cacheKey = EnhanceModelRegistry.computeEpContextCacheKey(found, "SM8750", "1.29.0")
+        File(cacheDir, "${cacheKey}_ctx.onnx").writeText("ctx")
+        File(cacheDir, "${cacheKey}_ctx_qnn.bin").writeText("bin")
+        val unrelatedCache = File(cacheDir, "animevideo_v3_x2_abcd1234_sm8750_1.29.0_fp16_v1_ctx.onnx").apply {
+            writeText("keep")
+        }
+
+        assertTrue(reloaded.deleteCustomModel(found.id))
+        assertFalse(importedSpec.localFile.exists())
+        assertFalse(File(cacheDir, "${cacheKey}_ctx.onnx").exists())
+        assertFalse(File(cacheDir, "${cacheKey}_ctx_qnn.bin").exists())
+        assertTrue("Unrelated model cache must not be deleted", unrelatedCache.isFile)
+    }
+
+    @Test
+    fun epCacheKeyDistinguishesShaSocOrtAndPrunesStaleEntries() {
+        val sandbox = tempFolder.newFolder("registry_cache")
+        val cacheDir = File(sandbox, "ep_cache").apply { mkdirs() }
+        val registry = EnhanceModelRegistry(
+            builtinDir = File(sandbox, "builtin"),
+            customDir = File(sandbox, "custom"),
+            epCacheDir = cacheDir,
+            assetOpener = { ByteArrayInputStream("""{"schemaVersion":1,"models":[]}""".toByteArray()) },
+            headerInspector = { valid2xHeader() },
+        )
+
+        val specV1 = EnhanceModelSpec(
+            id = "animevideo_v3_x2",
+            displayName = "AnimeVideo",
+            displayNameZh = "AnimeVideo",
+            description = "",
+            descriptionZh = "",
+            source = ModelSource.BUILTIN,
+            assetPath = "a.onnx",
+            localFile = File(sandbox, "a.onnx"),
+            architecture = "SRVGG",
+            sha256 = "9d1b1d97abcdef",
+        )
+        val specV2 = specV1.copy(sha256 = "ffffffff11112222")
+
+        val k1 = EnhanceModelRegistry.computeEpContextCacheKey(specV1, "SM8750", "1.29.0")
+        val k2 = EnhanceModelRegistry.computeEpContextCacheKey(specV2, "SM8750", "1.29.0")
+        val kSoc = EnhanceModelRegistry.computeEpContextCacheKey(specV1, "SM8650", "1.29.0")
+        val kOrt = EnhanceModelRegistry.computeEpContextCacheKey(specV1, "SM8750", "1.30.0")
+
+        assertNotEquals(k1, k2)
+        assertNotEquals(k1, kSoc)
+        assertNotEquals(k1, kOrt)
+
+        File(cacheDir, "${k1}_ctx.onnx").writeText("old")
+        File(cacheDir, "${k1}_ctx_qnn.bin").writeText("oldbin")
+        File(cacheDir, "${k2}_ctx.onnx").writeText("new")
+
+        registry.pruneStaleEpCacheForModel(specV1.id, k2)
+        assertFalse(File(cacheDir, "${k1}_ctx.onnx").exists())
+        assertFalse(File(cacheDir, "${k1}_ctx_qnn.bin").exists())
+        assertTrue(File(cacheDir, "${k2}_ctx.onnx").isFile)
+    }
+
+    private fun valid2xHeader(tileSize: Int = 256): ParsedModelHeader {
+        val out = tileSize * 2L
+        return ParsedModelHeader(
+            inputCount = 1,
+            outputCount = 1,
+            inputIsFloat = true,
+            outputIsFloat = true,
+            inputShape = longArrayOf(1L, 3L, tileSize.toLong(), tileSize.toLong()),
+            outputShape = longArrayOf(1L, 3L, out, out),
+        )
+    }
+
+    private fun locateAssetsEnhanceDir(): File {
+        val candidates = listOf(
+            File("src/main/assets/enhance_models"),
+            File("app/src/main/assets/enhance_models"),
+        )
+        return candidates.firstOrNull { File(it, "manifest.json").isFile }
+            ?: error("Could not locate src/main/assets/enhance_models from cwd=${File(".").absolutePath}")
+    }
+}

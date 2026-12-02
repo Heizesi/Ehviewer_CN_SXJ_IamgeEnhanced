@@ -992,6 +992,21 @@ class ScrollLayoutManager extends GalleryView.LayoutManager {
     }
 
     @Override
+    public void collectBoundPageIndices(@NonNull List<Integer> outIndices) {
+        for (GalleryPageView page : mPages) {
+            if (page.getIndex() != GalleryPageView.INVALID_INDEX && isInScreen(page)) {
+                outIndices.add(page.getIndex());
+            }
+        }
+        for (GalleryPageView page : mPages) {
+            int idx = page.getIndex();
+            if (idx != GalleryPageView.INVALID_INDEX && !isInScreen(page)) {
+                outIndices.add(idx);
+            }
+        }
+    }
+
+    @Override
     public int getCurrentIndex() {
         for (GalleryPageView page : mPages) {
             if (isInScreen(page)) {

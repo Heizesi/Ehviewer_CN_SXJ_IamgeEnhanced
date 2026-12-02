@@ -35,6 +35,8 @@ import com.hippo.ehviewer.client.EhConfig;
 import com.hippo.ehviewer.client.EhUtils;
 import com.hippo.ehviewer.client.data.FavListUrlBuilder;
 import com.hippo.ehviewer.client.data.GalleryInfo;
+import com.hippo.ehviewer.enhance.EnhanceConfig;
+import com.hippo.ehviewer.enhance.ImageEnhanceManager;
 import com.hippo.ehviewer.ui.CommonOperations;
 import com.hippo.ehviewer.ui.scene.gallery.list.GalleryListScene;
 import com.hippo.lib.glgallery.GalleryView;
@@ -71,6 +73,7 @@ public class Settings {
         }
 
         fixDefaultValue();
+        syncImageEnhanceConfig();
     }
 
     private static void fixDefaultValue() {
@@ -263,6 +266,9 @@ public class Settings {
     }
 
     public static int getIntFromStr(String key, int defValue) {
+        if (sSettingsPre == null) {
+            return defValue;
+        }
         try {
             return NumberUtils.parseIntSafely(sSettingsPre.getString(key, Integer.toString(defValue)), defValue);
         } catch (ClassCastException e) {
@@ -754,6 +760,128 @@ public class Settings {
 
     public static void putScreenLightness(int value) {
         putInt(KEY_SCREEN_LIGHTNESS, value);
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_ENABLED = "image_enhance_enabled";
+    private static final boolean DEFAULT_IMAGE_ENHANCE_ENABLED = false;
+
+    public static boolean getImageEnhanceEnabled() {
+        return getBoolean(KEY_IMAGE_ENHANCE_ENABLED, DEFAULT_IMAGE_ENHANCE_ENABLED);
+    }
+
+    public static void putImageEnhanceEnabled(boolean value) {
+        putBoolean(KEY_IMAGE_ENHANCE_ENABLED, value);
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_MODEL_ID = "image_enhance_model_id";
+    public static final String DEFAULT_IMAGE_ENHANCE_MODEL_ID = EnhanceConfig.DEFAULT_MODEL_ID;
+
+    @NonNull
+    public static String getImageEnhanceModelId() {
+        String raw = getString(KEY_IMAGE_ENHANCE_MODEL_ID, DEFAULT_IMAGE_ENHANCE_MODEL_ID);
+        if (raw == null) {
+            return DEFAULT_IMAGE_ENHANCE_MODEL_ID;
+        }
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? DEFAULT_IMAGE_ENHANCE_MODEL_ID : trimmed;
+    }
+
+    public static void putImageEnhanceModelId(@Nullable String value) {
+        String clean = value == null ? DEFAULT_IMAGE_ENHANCE_MODEL_ID : value.trim();
+        if (clean.isEmpty()) {
+            clean = DEFAULT_IMAGE_ENHANCE_MODEL_ID;
+        }
+        putString(KEY_IMAGE_ENHANCE_MODEL_ID, clean);
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_PERF_MODE = "image_enhance_perf_mode";
+    public static final String DEFAULT_IMAGE_ENHANCE_PERF_MODE = EnhanceConfig.PERF_MODE_BURST;
+
+    @NonNull
+    public static String getImageEnhancePerfMode() {
+        String raw = getString(KEY_IMAGE_ENHANCE_PERF_MODE, DEFAULT_IMAGE_ENHANCE_PERF_MODE);
+        if (raw != null && EnhanceConfig.PERF_MODE_BALANCED.equalsIgnoreCase(raw.trim())) {
+            return EnhanceConfig.PERF_MODE_BALANCED;
+        }
+        return EnhanceConfig.PERF_MODE_BURST;
+    }
+
+    public static void putImageEnhancePerfMode(@Nullable String value) {
+        String clean = (value != null && EnhanceConfig.PERF_MODE_BALANCED.equalsIgnoreCase(value.trim()))
+                ? EnhanceConfig.PERF_MODE_BALANCED
+                : EnhanceConfig.PERF_MODE_BURST;
+        putString(KEY_IMAGE_ENHANCE_PERF_MODE, clean);
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_SKIP_HIGH_RES_THRESHOLD = "image_enhance_skip_high_res_threshold";
+    public static final int DEFAULT_IMAGE_ENHANCE_SKIP_HIGH_RES_THRESHOLD = 0;
+
+    public static int getImageEnhanceSkipHighResThreshold() {
+        return Math.max(0, getIntFromStr(
+                KEY_IMAGE_ENHANCE_SKIP_HIGH_RES_THRESHOLD,
+                DEFAULT_IMAGE_ENHANCE_SKIP_HIGH_RES_THRESHOLD
+        ));
+    }
+
+    public static void putImageEnhanceSkipHighResThreshold(int value) {
+        putIntToStr(KEY_IMAGE_ENHANCE_SKIP_HIGH_RES_THRESHOLD, Math.max(0, value));
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_PRELOAD_COUNT = "image_enhance_preload_count";
+    public static final int DEFAULT_IMAGE_ENHANCE_PRELOAD_COUNT = EnhanceConfig.DEFAULT_PRELOAD_COUNT;
+
+    public static int getImageEnhancePreloadCount() {
+        return MathUtils.clamp(
+                getIntFromStr(KEY_IMAGE_ENHANCE_PRELOAD_COUNT, DEFAULT_IMAGE_ENHANCE_PRELOAD_COUNT),
+                0,
+                EnhanceConfig.MAX_PRELOAD_COUNT
+        );
+    }
+
+    public static void putImageEnhancePreloadCount(int value) {
+        putIntToStr(
+                KEY_IMAGE_ENHANCE_PRELOAD_COUNT,
+                MathUtils.clamp(value, 0, EnhanceConfig.MAX_PRELOAD_COUNT)
+        );
+        syncImageEnhanceConfig();
+    }
+
+    @NonNull
+    public static EnhanceConfig getImageEnhanceConfig() {
+        return new EnhanceConfig(
+                getImageEnhanceEnabled(),
+                getImageEnhanceModelId(),
+                getImageEnhancePerfMode(),
+                getImageEnhanceSkipHighResThreshold(),
+                EnhanceConfig.DEFAULT_MAX_OUTPUT_PIXELS,
+                EnhanceConfig.DEFAULT_MAX_OUTPUT_SIDE,
+                getImageEnhancePreloadCount()
+        ).normalized();
+    }
+
+    public static void syncImageEnhanceConfig() {
+        if (sContext != null) {
+            ImageEnhanceManager.getInstance(sContext).updateConfig(getImageEnhanceConfig());
+        }
+    }
+
+    public static boolean deleteCustomImageEnhanceModel(@NonNull String modelId) {
+        if (sContext == null) {
+            return false;
+        }
+        boolean deleted = ImageEnhanceManager.getInstance(sContext).deleteCustomModel(modelId);
+        if (deleted) {
+            if (modelId.equals(getImageEnhanceModelId())) {
+                putImageEnhanceModelId(DEFAULT_IMAGE_ENHANCE_MODEL_ID);
+            } else {
+                syncImageEnhanceConfig();
+            }
+        }
+        return deleted;
     }
 
     /********************

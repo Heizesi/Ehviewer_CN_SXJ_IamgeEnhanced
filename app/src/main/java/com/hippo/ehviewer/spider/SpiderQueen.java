@@ -536,6 +536,58 @@ public final class SpiderQueen implements Runnable {
         return request(index, true, false, true);
     }
 
+    /**
+     * Enqueues neighboring download-only preload pages cleanly when a page read hits an in-memory
+     * or enhanced disk cache and therefore bypasses {@link #request(int)}.
+     */
+    public void preloadNeighborsOnly(int index) {
+        if (mQueenThread == null) {
+            return;
+        }
+        synchronized (mRequestPageQueue) {
+            mRequestPageQueue2.clear();
+            int[] pageStateArray = mPageStateArray;
+            int size = pageStateArray != null ? pageStateArray.length : Integer.MAX_VALUE;
+            for (int i = index + 1, n = index + 1 + mPreloadNumber; i < n && i < size; i++) {
+                if (STATE_NONE == getPageState(i)) {
+                    mRequestPageQueue2.add(i);
+                }
+            }
+        }
+        tryToEnsureWorkers();
+    }
+
+    public boolean isPageOnDiskReadOnly(int index) {
+        if (mQueenThread == null) {
+            return false;
+        }
+        int[] pageStateArray = mPageStateArray;
+        if (pageStateArray == null || index < 0 || index >= pageStateArray.length) {
+            return false;
+        }
+        int state = getPageState(index);
+        if (state == STATE_DOWNLOADING || state == STATE_FAILED) {
+            return false;
+        }
+        return mSpiderDen.containReadOnly(index);
+    }
+
+    @Nullable
+    public InputStreamPipe openDiskInputStreamPipeReadOnly(int index) {
+        if (mQueenThread == null) {
+            return null;
+        }
+        int[] pageStateArray = mPageStateArray;
+        if (pageStateArray == null || index < 0 || index >= pageStateArray.length) {
+            return null;
+        }
+        int state = getPageState(index);
+        if (state == STATE_DOWNLOADING || state == STATE_FAILED) {
+            return null;
+        }
+        return mSpiderDen.openInputStreamPipeReadOnly(index);
+    }
+
     private int getPageState(int index) {
         synchronized (mPageStateLock) {
             if (mPageStateArray != null && index >= 0 && index < mPageStateArray.length) {

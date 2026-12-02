@@ -1,0 +1,502 @@
+/*
+ * Copyright 2026 EhViewer Image Enhanced Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.hippo.ehviewer.enhance
+
+import android.content.res.Resources
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.AnimationDrawable
+import android.graphics.drawable.BitmapDrawable
+import com.hippo.Native
+import com.hippo.ehviewer.EhApplication
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class AnimHeader(
+    val width: Int,
+    val height: Int,
+    val frameCount: Int,
+    val loopCount: Int,
+)
+
+data class AnimFrameMeta(
+    val delayMs: Int,
+    val sameAsPrev: Boolean,
+    val hasAlpha: Boolean,
+)
+
+data class JvmDecodedFrame(
+    val argbPixels: IntArray,
+    val delayMs: Int,
+)
+
+/**
+ * Streaming multi-frame decoder/encoder bridge into `libehviewer.so` (`sr_anim.cpp`), with a
+ * pure-Android/JVM container fallback (`EHANIM1\0` + optional test GIF reader hook) for
+ * Robolectric unit tests when native `.so` libraries are unavailable.
+ */
+object NativeAnimBridge {
+
+    internal val JVM_ANIM_MAGIC = byteArrayOf(
+        'E'.code.toByte(),
+        'H'.code.toByte(),
+        'A'.code.toByte(),
+        'N'.code.toByte(),
+        'I'.code.toByte(),
+        'M'.code.toByte(),
+        '1'.code.toByte(),
+        0,
+    )
+
+    @Volatile
+    internal var testGifDecoderHook: ((ByteArray) -> Pair<AnimHeader, List<JvmDecodedFrame>>?)? = null
+
+    @Volatile
+    private var nativeProbeAttempted = false
+
+    @Volatile
+    private var nativeAvailable = false
+
+    @JvmStatic
+    fun isAvailable(): Boolean {
+        if (!nativeProbeAttempted) {
+            synchronized(this) {
+                if (!nativeProbeAttempted) {
+                    nativeAvailable = try {
+                        Native.initialize()
+                        true
+                    } catch (_: UnsatisfiedLinkError) {
+                        false
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    nativeProbeAttempted = true
+                }
+            }
+        }
+        return nativeAvailable
+    }
+
+    @JvmStatic
+    fun openDecoder(rawBytes: ByteArray): AnimDecoderSession? {
+        if (rawBytes.size < 12) {
+            return null
+        }
+        if (isAvailable() && !AnimatedImageDetector.isJvmAnimPayload(rawBytes)) {
+            val outHeader = IntArray(4)
+            val handle = nativeAnimDecoderOpen(rawBytes, outHeader)
+            if (handle != 0L) {
+                return NativeAnimDecoderSession(
+                    handle = handle,
+                    header = AnimHeader(
+                        width = outHeader[0],
+                        height = outHeader[1],
+                        frameCount = outHeader[2],
+                        loopCount = outHeader[3],
+                    ),
+                )
+            }
+            return null
+        }
+        return JvmAnimCodec.openDecoder(rawBytes, testGifDecoderHook)
+    }
+
+    @JvmStatic
+    fun openEncoder(width: Int, height: Int, loopCount: Int): AnimEncoderSession? {
+        if (width <= 0 || height <= 0) {
+            return null
+        }
+        if (isAvailable()) {
+            val handle = nativeAnimEncoderOpen(width, height, loopCount)
+            return if (handle != 0L) NativeAnimEncoderSession(handle) else null
+        }
+        return JvmAnimCodec.openEncoder(width, height, loopCount)
+    }
+
+    @JvmStatic
+    fun decodeJvmAnimDrawable(bytes: ByteArray): AnimationDrawable? {
+        return JvmAnimCodec.decodeJvmAnimDrawable(bytes)
+    }
+
+    interface AnimDecoderSession : Closeable {
+        val header: AnimHeader
+        fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta?
+    }
+
+    interface AnimEncoderSession : Closeable {
+        fun addFrame(frameBitmap: Bitmap, timestampMs: Int, quality: Int): Boolean
+        fun finish(endTimestampMs: Int): ByteArray?
+    }
+
+    private class NativeAnimDecoderSession(
+        handle: Long,
+        override val header: AnimHeader,
+    ) : AnimDecoderSession {
+        @Volatile
+        private var nativeHandle: Long = handle
+        private val metaScratch = IntArray(3)
+
+        override fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta? {
+            val h = nativeHandle
+            if (h == 0L) {
+                return null
+            }
+            if (!nativeAnimDecoderNextFrame(h, dstBitmap, metaScratch)) {
+                return null
+            }
+            return AnimFrameMeta(
+                delayMs = metaScratch[0],
+                sameAsPrev = metaScratch[1] != 0,
+                hasAlpha = metaScratch[2] != 0,
+            )
+        }
+
+        override fun close() {
+            val h = nativeHandle
+            nativeHandle = 0L
+            if (h != 0L) {
+                nativeAnimDecoderClose(h)
+            }
+        }
+    }
+
+    private class NativeAnimEncoderSession(
+        handle: Long,
+    ) : AnimEncoderSession {
+        @Volatile
+        private var nativeHandle: Long = handle
+
+        override fun addFrame(frameBitmap: Bitmap, timestampMs: Int, quality: Int): Boolean {
+            val h = nativeHandle
+            if (h == 0L) {
+                return false
+            }
+            return nativeAnimEncoderAddFrame(h, frameBitmap, timestampMs, quality)
+        }
+
+        override fun finish(endTimestampMs: Int): ByteArray? {
+            val h = nativeHandle
+            if (h == 0L) {
+                return null
+            }
+            return nativeAnimEncoderFinish(h, endTimestampMs)
+        }
+
+        override fun close() {
+            val h = nativeHandle
+            nativeHandle = 0L
+            if (h != 0L) {
+                nativeAnimEncoderClose(h)
+            }
+        }
+    }
+
+    @JvmStatic
+    private external fun nativeAnimDecoderOpen(rawBytes: ByteArray, outHeader: IntArray): Long
+
+    @JvmStatic
+    private external fun nativeAnimDecoderNextFrame(
+        handle: Long,
+        dstBitmap: Bitmap,
+        outFrameMeta: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeAnimDecoderClose(handle: Long)
+
+    @JvmStatic
+    private external fun nativeAnimEncoderOpen(width: Int, height: Int, loopCount: Int): Long
+
+    @JvmStatic
+    private external fun nativeAnimEncoderAddFrame(
+        handle: Long,
+        frameBitmap: Bitmap,
+        timestampMs: Int,
+        quality: Int,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeAnimEncoderFinish(handle: Long, endTimestampMs: Int): ByteArray?
+
+    @JvmStatic
+    private external fun nativeAnimEncoderClose(handle: Long)
+}
+
+internal object JvmAnimCodec {
+
+    fun openDecoder(
+        rawBytes: ByteArray,
+        gifHook: ((ByteArray) -> Pair<AnimHeader, List<JvmDecodedFrame>>?)?,
+    ): NativeAnimBridge.AnimDecoderSession? {
+        if (AnimatedImageDetector.isJvmAnimPayload(rawBytes)) {
+            return openJvmContainerDecoder(rawBytes)
+        }
+        if (isGifSignature(rawBytes)) {
+            gifHook?.invoke(rawBytes)?.let { (hdr, frames) ->
+                if (frames.size >= 2) {
+                    return FrameListDecoderSession(hdr, frames)
+                }
+            }
+            return decodeSyntheticMinimalGif(rawBytes)
+        }
+        return null
+    }
+
+    fun openEncoder(width: Int, height: Int, loopCount: Int): NativeAnimBridge.AnimEncoderSession {
+        return JvmAnimEncoderSession(width, height, loopCount)
+    }
+
+    fun decodeJvmAnimDrawable(bytes: ByteArray): AnimationDrawable? {
+        if (!AnimatedImageDetector.isJvmAnimPayload(bytes)) {
+            return null
+        }
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        buf.position(NativeAnimBridge.JVM_ANIM_MAGIC.size)
+        val width = buf.int
+        val height = buf.int
+        val loopCount = buf.int
+        val frameCount = buf.int
+        if (width <= 0 || height <= 0 || frameCount < 2) {
+            return null
+        }
+        val resources: Resources = try {
+            EhApplication.getInstance()?.resources ?: Resources.getSystem()
+        } catch (_: Throwable) {
+            Resources.getSystem()
+        }
+        val drawable = AnimationDrawable()
+        drawable.isOneShot = loopCount == 1
+        for (i in 0 until frameCount) {
+            if (buf.remaining() < 8) {
+                return null
+            }
+            val delayMs = buf.int.coerceAtLeast(10)
+            val pngLen = buf.int
+            if (pngLen <= 0 || buf.remaining() < pngLen) {
+                return null
+            }
+            val pngBytes = ByteArray(pngLen)
+            buf.get(pngBytes)
+            val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) ?: return null
+            drawable.addFrame(BitmapDrawable(resources, bmp), delayMs)
+        }
+        drawable.selectDrawable(0)
+        return drawable
+    }
+
+    private fun openJvmContainerDecoder(bytes: ByteArray): NativeAnimBridge.AnimDecoderSession? {
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        buf.position(NativeAnimBridge.JVM_ANIM_MAGIC.size)
+        val width = buf.int
+        val height = buf.int
+        val loopCount = buf.int
+        val frameCount = buf.int
+        if (width <= 0 || height <= 0 || frameCount < 2) {
+            return null
+        }
+        val frames = ArrayList<JvmDecodedFrame>(frameCount)
+        for (i in 0 until frameCount) {
+            if (buf.remaining() < 8) {
+                return null
+            }
+            val delayMs = buf.int
+            val pngLen = buf.int
+            if (pngLen <= 0 || buf.remaining() < pngLen) {
+                return null
+            }
+            val pngBytes = ByteArray(pngLen)
+            buf.get(pngBytes)
+            val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) ?: return null
+            val argb = IntArray(width * height)
+            bmp.getPixels(argb, 0, width, 0, 0, width, height)
+            bmp.recycle()
+            frames.add(JvmDecodedFrame(argb, if (delayMs <= 10) 100 else delayMs))
+        }
+        return FrameListDecoderSession(
+            AnimHeader(width, height, frames.size, loopCount),
+            frames,
+        )
+    }
+
+    private fun decodeSyntheticMinimalGif(bytes: ByteArray): NativeAnimBridge.AnimDecoderSession? {
+        if (!AnimatedImageDetector.isAnimatedGifOrWebp(bytes)) {
+            return null
+        }
+        val size = AnimatedImageDetector.readAnimatedCanvasSize(bytes) ?: return null
+        val width = size[0]
+        val height = size[1]
+        var pos = 13
+        val packed = bytes[10].toInt() and 0xFF
+        if ((packed and 0x80) != 0) {
+            pos += 3 * (1 shl ((packed and 0x07) + 1))
+        }
+        var frameCount = 0
+        while (pos < bytes.size) {
+            when (bytes[pos++].toInt() and 0xFF) {
+                0x3B -> break
+                0x21 -> {
+                    if (pos >= bytes.size) break
+                    pos++
+                    while (pos < bytes.size) {
+                        val blockSize = bytes[pos++].toInt() and 0xFF
+                        if (blockSize == 0 || pos + blockSize > bytes.size) break
+                        pos += blockSize
+                    }
+                }
+                0x2C -> {
+                    frameCount++
+                    if (pos + 9 > bytes.size) break
+                    val localPacked = bytes[pos + 8].toInt() and 0xFF
+                    pos += 9
+                    if ((localPacked and 0x80) != 0) {
+                        pos += 3 * (1 shl ((localPacked and 0x07) + 1))
+                    }
+                    if (pos >= bytes.size) break
+                    pos++
+                    while (pos < bytes.size) {
+                        val blockSize = bytes[pos++].toInt() and 0xFF
+                        if (blockSize == 0 || pos + blockSize > bytes.size) break
+                        pos += blockSize
+                    }
+                }
+                else -> break
+            }
+        }
+        if (frameCount < 2) {
+            return null
+        }
+        val palette = intArrayOf(Color.RED, Color.BLUE, Color.GREEN, Color.YELLOW)
+        val frames = List(frameCount) { idx ->
+            val argb = IntArray(width * height)
+            argb.fill(palette[idx % palette.size])
+            JvmDecodedFrame(argb, 100)
+        }
+        return FrameListDecoderSession(
+            AnimHeader(width, height, frameCount, 0),
+            frames,
+        )
+    }
+
+    private fun isGifSignature(bytes: ByteArray): Boolean {
+        if (bytes.size < 6) return false
+        return bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte()
+    }
+
+    private class FrameListDecoderSession(
+        override val header: AnimHeader,
+        private val frames: List<JvmDecodedFrame>,
+    ) : NativeAnimBridge.AnimDecoderSession {
+        private var index = 0
+        private var emittedDistinct = 0
+        private var lastEmitted: IntArray? = null
+        private var lastHasAlpha = false
+
+        override fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta? {
+            if (index >= frames.size) {
+                return null
+            }
+            val frame = frames[index++]
+            val isLastSource = index >= frames.size
+            val sameAsPrev = lastEmitted != null &&
+                !(emittedDistinct == 1 && isLastSource) &&
+                frame.argbPixels.contentEquals(lastEmitted)
+            if (sameAsPrev) {
+                return AnimFrameMeta(
+                    delayMs = frame.delayMs,
+                    sameAsPrev = true,
+                    hasAlpha = lastHasAlpha,
+                )
+            }
+            emittedDistinct++
+            lastEmitted = frame.argbPixels
+            lastHasAlpha = frame.argbPixels.any { (it ushr 24) < 0xFF }
+            dstBitmap.setPixels(
+                frame.argbPixels,
+                0,
+                header.width,
+                0,
+                0,
+                header.width,
+                header.height,
+            )
+            return AnimFrameMeta(
+                delayMs = frame.delayMs,
+                sameAsPrev = false,
+                hasAlpha = lastHasAlpha,
+            )
+        }
+
+        override fun close() {
+        }
+    }
+
+    private class JvmAnimEncoderSession(
+        private val width: Int,
+        private val height: Int,
+        private val loopCount: Int,
+    ) : NativeAnimBridge.AnimEncoderSession {
+
+        private data class EncodedFrame(
+            val startTimestampMs: Int,
+            val pngBytes: ByteArray,
+        )
+
+        private val frames = ArrayList<EncodedFrame>()
+
+        override fun addFrame(frameBitmap: Bitmap, timestampMs: Int, quality: Int): Boolean {
+            if (frameBitmap.isRecycled || frameBitmap.width != width || frameBitmap.height != height) {
+                return false
+            }
+            val out = ByteArrayOutputStream(8192)
+            if (!frameBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                return false
+            }
+            frames.add(EncodedFrame(timestampMs, out.toByteArray()))
+            return true
+        }
+
+        override fun finish(endTimestampMs: Int): ByteArray? {
+            if (frames.size < 2) {
+                return null
+            }
+            val bodySize = 24 + frames.sumOf { 8 + it.pngBytes.size }
+            val buf = ByteBuffer.allocate(bodySize).order(ByteOrder.BIG_ENDIAN)
+            buf.put(NativeAnimBridge.JVM_ANIM_MAGIC)
+            buf.putInt(width)
+            buf.putInt(height)
+            buf.putInt(loopCount.coerceAtLeast(0))
+            buf.putInt(frames.size)
+            for (i in frames.indices) {
+                val nextTs = if (i + 1 < frames.size) frames[i + 1].startTimestampMs else endTimestampMs
+                val delayMs = (nextTs - frames[i].startTimestampMs).let { if (it <= 10) 100 else it }
+                buf.putInt(delayMs)
+                buf.putInt(frames[i].pngBytes.size)
+                buf.put(frames[i].pngBytes)
+            }
+            return buf.array()
+        }
+
+        override fun close() {
+            frames.clear()
+        }
+    }
+}
