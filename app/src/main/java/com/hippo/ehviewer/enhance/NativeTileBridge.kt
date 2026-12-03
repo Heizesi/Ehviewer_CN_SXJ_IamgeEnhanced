@@ -162,6 +162,76 @@ object NativeTileBridge {
             )
         }
 
+        fun blendRoi(
+            srcBitmap: Bitmap?,
+            dstBitmap: Bitmap,
+            roi: RoiPlan,
+            applyAlphaFromSrc: Boolean,
+        ): Boolean {
+            ensureLoaded()
+            return nativeBlendRoiToBitmap(
+                srcByteBuffer = outputByteBuffer,
+                srcBitmap = srcBitmap,
+                dstBitmap = dstBitmap,
+                tileOutSize = tileOutSize,
+                overlapOut = overlapOut,
+                dstX = roi.dstX,
+                dstY = roi.dstY,
+                validX0 = roi.validX0,
+                validY0 = roi.validY0,
+                validW = roi.validW,
+                validH = roi.validH,
+                featherLeft = roi.featherLeft,
+                featherTop = roi.featherTop,
+                featherRight = roi.featherRight,
+                featherBottom = roi.featherBottom,
+                applyAlphaFromSrc = applyAlphaFromSrc,
+            )
+        }
+
+        fun resetPartialStripPass(dstWidth: Int): Boolean {
+            ensureLoaded()
+            val handle = ensureStripHandle(dstWidth)
+            return nativeResetPartialStripPass(handle, dstWidth, tileOutSize, overlapOut)
+        }
+
+        fun blendPartialGridTile(
+            srcBitmap: Bitmap?,
+            dstBitmap: Bitmap,
+            step: TileStep,
+            isDirty: Boolean,
+            leftDirty: Boolean,
+            topDirty: Boolean,
+            isLastInRow: Boolean,
+            applyAlphaFromSrc: Boolean,
+        ): Boolean {
+            ensureLoaded()
+            val handle = ensureStripHandle(dstBitmap.width)
+            return nativeBlendPartialGridTile(
+                srcByteBuffer = if (isDirty) outputByteBuffer else null,
+                srcBitmap = srcBitmap,
+                dstBitmap = dstBitmap,
+                tileOutSize = tileOutSize,
+                overlapOut = overlapOut,
+                dstX = step.dstX,
+                dstY = step.dstY,
+                validX0 = step.validX0,
+                validY0 = step.validY0,
+                validW = step.validW,
+                validH = step.validH,
+                hasLeftOverlap = step.hasLeftOverlap,
+                hasTopOverlap = step.hasTopOverlap,
+                keepRightOverlap = step.keepRightOverlap,
+                keepBottomOverlap = step.keepBottomOverlap,
+                isDirty = isDirty,
+                leftDirty = leftDirty,
+                topDirty = topDirty,
+                isLastInRow = isLastInRow,
+                applyAlphaFromSrc = applyAlphaFromSrc,
+                stripHandle = handle,
+            )
+        }
+
         override fun close() {
             if (!closed) {
                 closed = true
@@ -217,6 +287,59 @@ object NativeTileBridge {
         hasTopOverlap: Boolean,
         keepRightOverlap: Boolean,
         keepBottomOverlap: Boolean,
+        applyAlphaFromSrc: Boolean,
+        stripHandle: Long,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeBlendRoiToBitmap(
+        srcByteBuffer: ByteBuffer,
+        srcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        tileOutSize: Int,
+        overlapOut: Int,
+        dstX: Int,
+        dstY: Int,
+        validX0: Int,
+        validY0: Int,
+        validW: Int,
+        validH: Int,
+        featherLeft: Boolean,
+        featherTop: Boolean,
+        featherRight: Boolean,
+        featherBottom: Boolean,
+        applyAlphaFromSrc: Boolean,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeResetPartialStripPass(
+        stripHandle: Long,
+        dstWidth: Int,
+        tileOutSize: Int,
+        overlapOut: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeBlendPartialGridTile(
+        srcByteBuffer: ByteBuffer?,
+        srcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        tileOutSize: Int,
+        overlapOut: Int,
+        dstX: Int,
+        dstY: Int,
+        validX0: Int,
+        validY0: Int,
+        validW: Int,
+        validH: Int,
+        hasLeftOverlap: Boolean,
+        hasTopOverlap: Boolean,
+        keepRightOverlap: Boolean,
+        keepBottomOverlap: Boolean,
+        isDirty: Boolean,
+        leftDirty: Boolean,
+        topDirty: Boolean,
+        isLastInRow: Boolean,
         applyAlphaFromSrc: Boolean,
         stripHandle: Long,
     ): Boolean

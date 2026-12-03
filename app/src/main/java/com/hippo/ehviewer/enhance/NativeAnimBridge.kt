@@ -29,12 +29,19 @@ import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-data class AnimHeader(
+data class AnimHeader @JvmOverloads constructor(
     val width: Int,
     val height: Int,
     val frameCount: Int,
     val loopCount: Int,
-)
+    val format: Int = FORMAT_UNKNOWN,
+) {
+    companion object {
+        const val FORMAT_UNKNOWN = 0
+        const val FORMAT_GIF = 1
+        const val FORMAT_WEBP = 2
+    }
+}
 
 data class AnimFrameMeta(
     val delayMs: Int,
@@ -100,7 +107,7 @@ object NativeAnimBridge {
             return null
         }
         if (isAvailable() && !AnimatedImageDetector.isJvmAnimPayload(rawBytes)) {
-            val outHeader = IntArray(4)
+            val outHeader = IntArray(5)
             val handle = nativeAnimDecoderOpen(rawBytes, outHeader)
             if (handle != 0L) {
                 return NativeAnimDecoderSession(
@@ -110,6 +117,7 @@ object NativeAnimBridge {
                         height = outHeader[1],
                         frameCount = outHeader[2],
                         loopCount = outHeader[3],
+                        format = outHeader[4],
                     ),
                 )
             }
@@ -141,7 +149,16 @@ object NativeAnimBridge {
     }
 
     interface AnimEncoderSession : Closeable {
-        fun addFrame(frameBitmap: Bitmap, timestampMs: Int, quality: Int): Boolean
+        fun addFrame(
+            frameBitmap: Bitmap,
+            timestampMs: Int,
+            quality: Int,
+            dirtyX: Int = 0,
+            dirtyY: Int = 0,
+            dirtyW: Int = frameBitmap.width,
+            dirtyH: Int = frameBitmap.height,
+        ): Boolean
+
         fun finish(endTimestampMs: Int): ByteArray?
     }
 
@@ -183,12 +200,24 @@ object NativeAnimBridge {
         @Volatile
         private var nativeHandle: Long = handle
 
-        override fun addFrame(frameBitmap: Bitmap, timestampMs: Int, quality: Int): Boolean {
+        override fun addFrame(
+            frameBitmap: Bitmap,
+            timestampMs: Int,
+            quality: Int,
+            dirtyX: Int,
+            dirtyY: Int,
+            dirtyW: Int,
+            dirtyH: Int,
+        ): Boolean {
             val h = nativeHandle
             if (h == 0L) {
                 return false
             }
-            return nativeAnimEncoderAddFrame(h, frameBitmap, timestampMs, quality)
+            return if (dirtyX <= 0 && dirtyY <= 0 && dirtyW >= frameBitmap.width && dirtyH >= frameBitmap.height) {
+                nativeAnimEncoderAddFrame(h, frameBitmap, timestampMs, quality)
+            } else {
+                nativeAnimEncoderAddFrameRegion(h, frameBitmap, timestampMs, quality, dirtyX, dirtyY, dirtyW, dirtyH)
+            }
         }
 
         override fun finish(endTimestampMs: Int): ByteArray? {
@@ -225,7 +254,7 @@ object NativeAnimBridge {
     private external fun nativeAnimEncoderOpen(width: Int, height: Int, loopCount: Int): Long
 
     @JvmStatic
-    private external fun nativeAnimEncoderAddFrame(
+    external fun nativeAnimEncoderAddFrame(
         handle: Long,
         frameBitmap: Bitmap,
         timestampMs: Int,
@@ -233,10 +262,63 @@ object NativeAnimBridge {
     ): Boolean
 
     @JvmStatic
-    private external fun nativeAnimEncoderFinish(handle: Long, endTimestampMs: Int): ByteArray?
+    external fun nativeAnimEncoderAddFrameRegion(
+        handle: Long,
+        frameBitmap: Bitmap,
+        timestampMs: Int,
+        quality: Int,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+    ): Boolean
 
     @JvmStatic
-    private external fun nativeAnimEncoderClose(handle: Long)
+    external fun nativeAnimEncoderFinish(handle: Long, endTimestampMs: Int): ByteArray?
+
+    @JvmStatic
+    external fun nativeAnimEncoderClose(handle: Long)
+
+    @JvmStatic
+    external fun nativeComputeFrameSignature(bitmap: Bitmap): Long
+
+    @JvmStatic
+    external fun nativeAnalyzeFrameDiff(
+        curBitmap: Bitmap,
+        refBitmap: Bitmap,
+        format: Int,
+        dx: Int,
+        dy: Int,
+        rfMargin: Int,
+        outDirtyBlocks: ByteArray,
+        outStats: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeEstimateGlobalMotion(
+        curBitmap: Bitmap,
+        refBitmap: Bitmap,
+        maxShift: Int,
+        outMotion: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeCopyOrShiftBitmap(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        shiftX: Int,
+        shiftY: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeCopyBitmapRegion(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        rectX: Int,
+        rectY: Int,
+        rectW: Int,
+        rectH: Int,
+    ): Boolean
 }
 
 internal object JvmAnimCodec {
@@ -389,7 +471,7 @@ internal object JvmAnimCodec {
             JvmDecodedFrame(argb, 100)
         }
         return FrameListDecoderSession(
-            AnimHeader(width, height, frameCount, 0),
+            AnimHeader(width, height, frameCount, 0, AnimHeader.FORMAT_GIF),
             frames,
         )
     }
@@ -462,7 +544,15 @@ internal object JvmAnimCodec {
 
         private val frames = ArrayList<EncodedFrame>()
 
-        override fun addFrame(frameBitmap: Bitmap, timestampMs: Int, quality: Int): Boolean {
+        override fun addFrame(
+            frameBitmap: Bitmap,
+            timestampMs: Int,
+            quality: Int,
+            dirtyX: Int,
+            dirtyY: Int,
+            dirtyW: Int,
+            dirtyH: Int,
+        ): Boolean {
             if (frameBitmap.isRecycled || frameBitmap.width != width || frameBitmap.height != height) {
                 return false
             }

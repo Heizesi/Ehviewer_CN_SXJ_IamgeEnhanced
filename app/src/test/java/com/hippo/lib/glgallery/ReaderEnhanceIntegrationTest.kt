@@ -28,6 +28,7 @@ import com.hippo.ehviewer.enhance.EnhanceDiskCache
 import com.hippo.ehviewer.enhance.EnhanceModelRegistry
 import com.hippo.ehviewer.enhance.EnhanceModelSpec
 import com.hippo.ehviewer.enhance.ImageEnhanceManager
+import com.hippo.ehviewer.enhance.ImageSizeGuard
 import com.hippo.ehviewer.enhance.NativeAnimBridge
 import com.hippo.ehviewer.enhance.PageUpscaler
 import com.hippo.ehviewer.enhance.ParsedModelHeader
@@ -616,6 +617,120 @@ class ReaderEnhanceIntegrationTest {
             lastSucceed?.release()
             lastEnhanced?.release()
             providerRef.stop()
+            manager.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun animatedPayloadAbove10MiBPassesLookaheadWhileStaticAbove10MiBIsSkipped() {
+        val over10MiBSize = ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES + 512 * 1024
+
+        // 1. Verify GalleryProvider.readStreamUpTo enforces 10 MiB on static streams and upgrades to 64 MiB for animated streams.
+        val gifRaw = buildTwoFrameGif(width = 480, height = 704)
+        val over10MiBGif = gifRaw.copyOf(over10MiBSize)
+        val readGif = GalleryProvider.readStreamUpTo(
+            ByteArrayInputStream(over10MiBGif),
+            ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES,
+            ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES,
+        )
+        assertEquals(over10MiBSize, readGif.size)
+
+        val staticPng = encodeSamplePng(200, 300).copyOf(over10MiBSize)
+        val readStatic = GalleryProvider.readStreamUpTo(
+            ByteArrayInputStream(staticPng),
+            ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES,
+            ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES,
+        )
+        assertTrue(readStatic.isEmpty())
+
+        // 2. End-to-end lookahead test on > 10 MiB animated EHANIM1 payload vs > 10 MiB static payload
+        val context: Context = RuntimeEnvironment.getApplication()
+        val sandbox = tempFolder.newFolder("lookahead_over10mb")
+        val fakeManifest = """
+            {"schemaVersion":1,"models":[
+              {"id":"animevideo_v3_x2","displayName":"ModelA","assetPath":"enhance_models/a.onnx","scale":2,"tileSize":256,"overlap":16,"sizeBytes":1,"sha256":"","isDefault":true}
+            ]}
+        """.trimIndent()
+        val registry = EnhanceModelRegistry(
+            builtinDir = File(sandbox, "builtin"),
+            customDir = File(sandbox, "custom"),
+            epCacheDir = File(sandbox, "ep"),
+            assetOpener = { ByteArrayInputStream(fakeManifest.toByteArray()) },
+            headerInspector = {
+                ParsedModelHeader(1, 1, true, true, longArrayOf(1, 3, 256, 256), longArrayOf(1, 3, 512, 512))
+            },
+        )
+        val diskCache = EnhanceDiskCache(
+            cacheDir = File(sandbox, "image_enhance"),
+            maxSizeBytes = 32 * 1024 * 1024,
+            compressFormatOverride = Bitmap.CompressFormat.PNG,
+        )
+        val upscaleCount = AtomicInteger(0)
+        val fakeUpscaler = object : PageUpscaler {
+            override fun upscale(
+                srcBitmap: Bitmap,
+                spec: EnhanceModelSpec,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+            ): UpscaleOutcome {
+                upscaleCount.incrementAndGet()
+                val out = Bitmap.createBitmap(srcBitmap.width * 2, srcBitmap.height * 2, Bitmap.Config.ARGB_8888)
+                out.eraseColor(Color.CYAN)
+                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 2L, 1, spec.id)
+            }
+            override fun releaseSession() {}
+            override fun close() {}
+        }
+        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
+        manager.updateConfig(EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2", preloadCount = 3))
+
+        val animOver10MiB = buildJvmAnimBytes(
+            width = 120,
+            height = 80,
+            frameColors = intArrayOf(Color.RED, Color.BLUE),
+        ).copyOf(over10MiBSize)
+        val staticOver10MiB = ByteArray(over10MiBSize) { idx -> if (idx < staticPng.size) staticPng[idx] else 0 }
+
+        val pendingIdle = ArrayList<GLRoot.OnGLIdleListener>()
+        val stubRoot = createStubRoot(context, pendingIdle)
+        val galleryKey = "test-over10mb-lookahead"
+        val provider = object : GalleryProvider() {
+            override fun resolveEnhanceManager(): ImageEnhanceManager = manager
+            override fun getGalleryCacheKey(): String = galleryKey
+            override fun isPageAvailableOnDisk(index: Int): Boolean = index in 0..2
+            override fun readPageBytesFromDiskForPreEnhance(
+                index: Int,
+                staticMaxBytes: Int,
+                animatedMaxBytes: Int,
+            ): ByteArray? = when (index) {
+                1 -> readStreamUpTo(ByteArrayInputStream(animOver10MiB), staticMaxBytes, animatedMaxBytes)
+                2 -> readStreamUpTo(ByteArrayInputStream(staticOver10MiB), staticMaxBytes, animatedMaxBytes)
+                else -> null
+            }
+            override fun size(): Int = 3
+            override fun onRequest(index: Int) {}
+            override fun onForceRequest(index: Int) {}
+            override fun onCancelRequest(index: Int) {}
+            override fun getError(): String? = null
+        }
+
+        provider.start()
+        provider.setGLRoot(stubRoot)
+        try {
+            provider.setCurrentReadingIndex(0)
+            val deadline = System.currentTimeMillis() + 5000L
+            while (
+                System.currentTimeMillis() < deadline &&
+                !(diskCache.contain(galleryKey, 1, "animevideo_v3_x2") && manager.scheduler.pendingCount() == 0)
+            ) {
+                Thread.sleep(20)
+            }
+            assertTrue("Animated >10 MiB container must pass lookahead", diskCache.contain(galleryKey, 1, "animevideo_v3_x2"))
+            assertFalse("Static >10 MiB image must still be skipped", diskCache.contain(galleryKey, 2, "animevideo_v3_x2"))
+            assertEquals(2, upscaleCount.get())
+        } finally {
+            provider.stop()
             manager.shutdownForTest()
         }
     }

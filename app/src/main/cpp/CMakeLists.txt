@@ -30,6 +30,8 @@ add_library( # Sets the name of the library.
         gif/dgif_lib.c
         gif/gifalloc.c)
 
+set_source_files_properties(sr_tile.cpp sr_anim.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+
 # Ensure generated binary aligns segments for 16KB page size devices.
 target_link_options(
         ehviewer

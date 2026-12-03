@@ -48,6 +48,7 @@ import com.hippo.lib.yorozuya.SimpleHandler;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.util.ArrayList;
@@ -221,20 +222,114 @@ public abstract class GalleryProvider {
         return null;
     }
 
+    @Nullable
+    protected byte[] readPageBytesFromDiskForPreEnhance(int index, int staticMaxBytes, int animatedMaxBytes) {
+        return readPageBytesFromDiskForPreEnhance(index, staticMaxBytes);
+    }
+
+    private static final class ExposedByteArrayOutputStream extends ByteArrayOutputStream {
+        ExposedByteArrayOutputStream(int initialCapacity) {
+            super(initialCapacity);
+        }
+
+        byte[] rawBuf() {
+            return buf;
+        }
+    }
+
+    protected static final class BoundedSourceOutputStream extends OutputStream {
+
+        private final int mAnimatedMaxBytes;
+        private final ExposedByteArrayOutputStream mBaos = new ExposedByteArrayOutputStream(32 * 1024);
+        private int mEffectiveMax;
+        private boolean mCheckedAnim;
+        private boolean mExceeded = false;
+
+        public BoundedSourceOutputStream(int staticMaxBytes, int animatedMaxBytes) {
+            mAnimatedMaxBytes = animatedMaxBytes;
+            mEffectiveMax = staticMaxBytes;
+            mCheckedAnim = (animatedMaxBytes <= staticMaxBytes);
+        }
+
+        public boolean isExceeded() {
+            return mExceeded;
+        }
+
+        @NonNull
+        public byte[] toByteArray() {
+            return mBaos.toByteArray();
+        }
+
+        private void maybeUpgradeLimitForAnimated(int incomingBytes) throws IOException {
+            if (!mCheckedAnim && incomingBytes <= mAnimatedMaxBytes - mBaos.size()) {
+                mCheckedAnim = true;
+                if (AnimatedImageDetector.isAnimatedGifOrWebp(mBaos.rawBuf(), mBaos.size())) {
+                    mEffectiveMax = mAnimatedMaxBytes;
+                    return;
+                }
+            }
+            mExceeded = true;
+            throw new IOException("Max bytes exceeded");
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            if (mBaos.size() >= mEffectiveMax) {
+                maybeUpgradeLimitForAnimated(1);
+            }
+            mBaos.write(b);
+        }
+
+        @Override
+        public void write(@NonNull byte[] b, int off, int len) throws IOException {
+            if (off < 0 || len < 0 || off + len > b.length) {
+                throw new IndexOutOfBoundsException();
+            }
+            if (len == 0) {
+                return;
+            }
+            if (len > mEffectiveMax - mBaos.size()) {
+                if (!mCheckedAnim && len <= mAnimatedMaxBytes - mBaos.size()) {
+                    mBaos.write(b, off, len);
+                    mCheckedAnim = true;
+                    if (AnimatedImageDetector.isAnimatedGifOrWebp(mBaos.rawBuf(), mBaos.size())) {
+                        mEffectiveMax = mAnimatedMaxBytes;
+                        return;
+                    }
+                    mExceeded = true;
+                    throw new IOException("Max bytes exceeded");
+                }
+                mExceeded = true;
+                throw new IOException("Max bytes exceeded");
+            }
+            mBaos.write(b, off, len);
+        }
+    }
+
     @NonNull
     protected static byte[] readStreamUpTo(@NonNull InputStream is, int maxBytes) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(32 * 1024);
+        return readStreamUpTo(is, maxBytes, maxBytes);
+    }
+
+    @NonNull
+    protected static byte[] readStreamUpTo(
+            @NonNull InputStream is,
+            int staticMaxBytes,
+            int animatedMaxBytes) throws IOException {
+        BoundedSourceOutputStream out = new BoundedSourceOutputStream(staticMaxBytes, animatedMaxBytes);
         byte[] buffer = new byte[8192];
-        int total = 0;
         int read;
-        while ((read = is.read(buffer)) != -1) {
-            total += read;
-            if (total > maxBytes) {
+        try {
+            while ((read = is.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            if (out.isExceeded()) {
                 return EXCEEDED_MAX_SOURCE_BYTES;
             }
-            baos.write(buffer, 0, read);
+            throw e;
         }
-        return baos.toByteArray();
     }
 
     public void setCurrentReadingIndex(int index) {
@@ -830,7 +925,11 @@ public abstract class GalleryProvider {
                         }
                     }
 
-                    byte[] raw = readPageBytesFromDiskForPreEnhance(index, ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES);
+                    byte[] raw = readPageBytesFromDiskForPreEnhance(
+                            index,
+                            ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES,
+                            ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES
+                    );
                     if (raw == null || isEnhanceJobStale(manager, submitGen, targetModelId, null, cancelToken)) {
                         return kotlin.Unit.INSTANCE;
                     }
@@ -1105,7 +1204,11 @@ public abstract class GalleryProvider {
             return;
         }
 
-        byte[] raw = readPageBytesFromDiskForPreEnhance(pageIndex, ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES);
+        byte[] raw = readPageBytesFromDiskForPreEnhance(
+                pageIndex,
+                ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES,
+                ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES
+        );
         if (raw == null || isEnhanceJobStale(manager, submitGen, targetModelId, null, cancelToken)) {
             return;
         }

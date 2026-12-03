@@ -21,7 +21,7 @@ import android.os.SystemClock
 import androidx.core.graphics.createBitmap
 
 sealed class AnimatedUpscaleOutcome {
-    data class Success(
+    data class Success @JvmOverloads constructor(
         val encodedBytes: ByteArray,
         val modelId: String,
         val backend: EnhanceBackend,
@@ -31,7 +31,21 @@ sealed class AnimatedUpscaleOutcome {
         val encodedFrames: Int,
         val skippedDuplicates: Int,
         val durationMs: Long,
-    ) : AnimatedUpscaleOutcome()
+        val reusedRefFrames: Int = 0,
+        val roiFrames: Int = 0,
+        val partialTileFrames: Int = 0,
+        val fullFrames: Int = 0,
+        val motionCompensatedFrames: Int = 0,
+        val inferredTiles: Int = 0,
+        val baselineTiles: Int = 0,
+    ) : AnimatedUpscaleOutcome() {
+        override fun toString(): String {
+            return "Success(modelId=$modelId, backend=$backend, ${width}x$height, " +
+                "frames=$encodedFrames/$frameCount, skipped=$skippedDuplicates, refHits=$reusedRefFrames, " +
+                "roi=$roiFrames, partial=$partialTileFrames, full=$fullFrames, gme=$motionCompensatedFrames, " +
+                "tiles=$inferredTiles/$baselineTiles, bytes=${encodedBytes.size}, durationMs=$durationMs)"
+        }
+    }
 
     data class Skipped(val reason: GuardSkipReason) : AnimatedUpscaleOutcome()
     object Cancelled : AnimatedUpscaleOutcome()
@@ -39,16 +53,17 @@ sealed class AnimatedUpscaleOutcome {
 }
 
 /**
- * Streaming frame-by-frame 2x super-resolution pipeline for animated GIF and animated WebP pages.
+ * Video-codec-inspired streaming 2x super-resolution pipeline for animated GIF and Animated WebP.
  *
- * Holds at most 1 source frame and 1 upscaled output frame in memory at a time, skips NPU
- * inference when consecutive composited frames are identical, checks cooperative cancellation
- * before each frame and between model tiles, and assembles a multi-frame Animated WebP bitstream.
+ * Combines format-adaptive 8x8 dither-tolerant diffing, drift-free anchor reference ring caching
+ * (Golden + recent poses), global integer pan compensation (GME), single-tile dynamic ROI fast-path,
+ * 2D Partition-of-Unity partial tile blending, and zero-allocation incremental WebP delta encoding.
  */
 object AnimatedPageUpscaler {
 
     const val ANIM_WEBP_QUALITY = 88
 
+    @JvmOverloads
     fun upscale(
         sourceBytes: ByteArray,
         defaultModelId: String,
@@ -58,9 +73,16 @@ object AnimatedPageUpscaler {
         evaluateGuard: (width: Int, height: Int, frameCount: Int, downsampled: Boolean) -> SizeGuardDecision,
         upscaleFrameSync: (Bitmap, () -> Boolean) -> UpscaleOutcome,
         isCancelled: () -> Boolean,
+        tileUpscaler: PageUpscaler? = null,
+        modelSpec: EnhanceModelSpec? = null,
+        perfMode: String = EnhanceConfig.PERF_MODE_BURST,
+        onFirstCompileNotice: (() -> Unit)? = null,
     ): AnimatedUpscaleOutcome {
         if (isCancelled()) {
             return AnimatedUpscaleOutcome.Cancelled
+        }
+        if (checkSourceDownsample && sourceBytes.size > ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES) {
+            return AnimatedUpscaleOutcome.Skipped(GuardSkipReason.ALREADY_DOWNSAMPLED)
         }
         val startMs = elapsedNowMs()
 
@@ -75,6 +97,7 @@ object AnimatedPageUpscaler {
                 sourceBytes = sourceBytes.size,
                 screenWidth = screenWidth,
                 screenHeight = screenHeight,
+                animated = true,
             )
             val guard = evaluateGuard(header.width, header.height, header.frameCount, sourceDownsampled)
             if (!guard.allowed) {
@@ -93,92 +116,322 @@ object AnimatedPageUpscaler {
                 createBitmap(header.width, header.height)
             } catch (oom: OutOfMemoryError) {
                 encoder.close()
-                return AnimatedUpscaleOutcome.Failed("OOM allocating ${header.width}x${header.height} frame buffer: ${oom.message}")
+                return AnimatedUpscaleOutcome.Failed(
+                    "OOM allocating ${header.width}x${header.height} frame buffer: ${oom.message}",
+                )
             }
+
+            val refRing = try {
+                ReferenceFrameRing.create(header.width, header.height)
+            } catch (oom: OutOfMemoryError) {
+                if (!srcBitmap.isRecycled) srcBitmap.recycle()
+                encoder.close()
+                return AnimatedUpscaleOutcome.Failed(
+                    "OOM allocating reference frame ring: ${oom.message}",
+                )
+            }
+
+            val hasTileUpscaler = tileUpscaler != null && modelSpec != null
+            val geom = if (hasTileUpscaler) {
+                tileUpscaler!!.resolveTileGeometry(modelSpec!!, perfMode, onFirstCompileNotice)
+            } else {
+                val effTile = (modelSpec?.tileSize ?: EnhanceModelSpec.DEFAULT_TILE_SIZE).coerceAtLeast(32)
+                val effOverlap = (modelSpec?.overlap ?: EnhanceModelSpec.DEFAULT_OVERLAP).coerceIn(4, effTile / 6)
+                TileGeometry(effTile, effOverlap, effOverlap * EnhanceConfig.FIXED_SCALE)
+            }
+            val gridTilePlan = TilePlan.create(header.width, header.height, geom.tileSize, geom.overlapIn)
 
             try {
                 encoder.use { enc ->
-                    var timestampMs = 0
-                    var encodedFrames = 0
-                    var skippedDuplicates = 0
-                    var resolvedModelId = defaultModelId
-                    var resolvedBackend = EnhanceBackend.ORT_CPU
+                    refRing.use { ring ->
+                        var timestampMs = 0
+                        var sourceFrameIdx = 0
+                        var encodedFrames = 0
+                        var skippedDuplicates = 0
+                        var reusedRefFrames = 0
+                        var roiFrames = 0
+                        var partialTileFrames = 0
+                        var fullFrames = 0
+                        var motionCompensatedFrames = 0
+                        var inferredTiles = 0
+                        var baselineTiles = 0
+                        var lastEncodedSlotIdx = -1
+                        var resolvedModelId = defaultModelId
+                        var resolvedBackend = EnhanceBackend.ORT_CPU
 
-                    while (true) {
-                        if (isCancelled()) {
-                            return AnimatedUpscaleOutcome.Cancelled
-                        }
-                        val meta = dec.nextFrame(srcBitmap) ?: break
-                        if (isCancelled()) {
-                            return AnimatedUpscaleOutcome.Cancelled
-                        }
-                        if (meta.sameAsPrev) {
-                            skippedDuplicates++
-                            timestampMs += meta.delayMs
-                            continue
-                        }
+                        while (true) {
+                            if (isCancelled()) {
+                                return AnimatedUpscaleOutcome.Cancelled
+                            }
+                            val meta = dec.nextFrame(srcBitmap) ?: break
+                            val curFrameIdx = sourceFrameIdx++
+                            if (isCancelled()) {
+                                return AnimatedUpscaleOutcome.Cancelled
+                            }
 
-                        try {
-                            srcBitmap.setHasAlpha(meta.hasAlpha)
-                        } catch (_: Throwable) {
-                            // Ignored in Robolectric stubs if unimplemented.
-                        }
+                            if (meta.sameAsPrev) {
+                                skippedDuplicates++
+                                timestampMs += meta.delayMs
+                                continue
+                            }
 
-                        when (val outcome = upscaleFrameSync(srcBitmap, isCancelled)) {
-                            is UpscaleOutcome.Cancelled -> return AnimatedUpscaleOutcome.Cancelled
-                            is UpscaleOutcome.Failed -> return AnimatedUpscaleOutcome.Failed(outcome.reason)
-                            is UpscaleOutcome.Success -> {
-                                val outBmp = outcome.bitmap
-                                try {
-                                    if (isCancelled()) {
-                                        return AnimatedUpscaleOutcome.Cancelled
-                                    }
-                                    if (!enc.addFrame(outBmp, timestampMs, ANIM_WEBP_QUALITY)) {
+                            try {
+                                srcBitmap.setHasAlpha(meta.hasAlpha)
+                            } catch (_: Throwable) {
+                                // Ignored in Robolectric stubs if unimplemented.
+                            }
+
+                            val curSig = TemporalFrameAnalyzer.computeSignature(srcBitmap)
+                            val isLastSourceFrame = curFrameIdx >= header.frameCount - 1
+                            val allowCoalesce = !(encodedFrames == 1 && isLastSourceFrame)
+                            val plan = TemporalFrameAnalyzer.planFrame(
+                                curSrc = srcBitmap,
+                                curSignature = curSig,
+                                ring = ring,
+                                format = header.format,
+                                tilePlan = gridTilePlan,
+                                allowCoalesce = allowCoalesce,
+                                enableGmeAndRoi = hasTileUpscaler,
+                            )
+
+                            when (plan) {
+                                is FrameExecutionPlan.CoalesceWithPrevious -> {
+                                    skippedDuplicates++
+                                    baselineTiles += gridTilePlan.tileCount
+                                    timestampMs += meta.delayMs
+                                }
+
+                                is FrameExecutionPlan.ReferenceSlotHit -> {
+                                    baselineTiles += gridTilePlan.tileCount
+                                    val hitSlot = ring.getSlot(plan.refSlotIndex)
+                                        ?: return AnimatedUpscaleOutcome.Failed("Missing reference slot ${plan.refSlotIndex}")
+                                    if (!enc.addFrame(
+                                            frameBitmap = hitSlot.refOut,
+                                            timestampMs = timestampMs,
+                                            quality = ANIM_WEBP_QUALITY,
+                                            dirtyX = 0,
+                                            dirtyY = 0,
+                                            dirtyW = outW,
+                                            dirtyH = outH,
+                                        )
+                                    ) {
                                         return AnimatedUpscaleOutcome.Failed(
-                                            "Failed encoding animated frame $encodedFrames at ts=$timestampMs",
+                                            "Failed encoding reference hit frame $encodedFrames at ts=$timestampMs",
                                         )
                                     }
+                                    ring.markLastEmitted(hitSlot.index)
+                                    lastEncodedSlotIdx = hitSlot.index
+                                    reusedRefFrames++
                                     encodedFrames++
-                                    resolvedModelId = outcome.modelId
-                                    resolvedBackend = outcome.backend
                                     timestampMs += meta.delayMs
-                                } finally {
-                                    if (!outBmp.isRecycled) {
-                                        outBmp.recycle()
+                                }
+
+                                is FrameExecutionPlan.FullKeyframe,
+                                is FrameExecutionPlan.SingleTileRoi,
+                                is FrameExecutionPlan.PartialGridTiles -> {
+                                    baselineTiles += gridTilePlan.tileCount
+                                    val targetSlot = if (plan is FrameExecutionPlan.FullKeyframe) {
+                                        ring.acquireTargetForFullKeyframe()
+                                    } else {
+                                        ring.acquireTargetFromReference(plan.refSlotIndex, plan.dx, plan.dy)
+                                    }
+
+                                    val outcome = if (hasTileUpscaler) {
+                                        tileUpscaler!!.upscaleInto(
+                                            srcBitmap = srcBitmap,
+                                            dstBitmap = targetSlot.refOut,
+                                            plan = plan,
+                                            spec = modelSpec!!,
+                                            perfMode = perfMode,
+                                            isCancelled = isCancelled,
+                                            onFirstCompileNotice = onFirstCompileNotice,
+                                        )
+                                    } else {
+                                        val legacyOutcome = upscaleFrameSync(srcBitmap, isCancelled)
+                                        if (legacyOutcome is UpscaleOutcome.Success) {
+                                            try {
+                                                TemporalFrameAnalyzer.copyOrShiftBitmap(
+                                                    legacyOutcome.bitmap,
+                                                    targetSlot.refOut,
+                                                    0,
+                                                    0,
+                                                )
+                                                targetSlot.refOut.setHasAlpha(legacyOutcome.bitmap.hasAlpha())
+                                            } finally {
+                                                if (!legacyOutcome.bitmap.isRecycled &&
+                                                    legacyOutcome.bitmap !== targetSlot.refOut
+                                                ) {
+                                                    legacyOutcome.bitmap.recycle()
+                                                }
+                                            }
+                                            legacyOutcome.copy(
+                                                bitmap = targetSlot.refOut,
+                                                tileCount = gridTilePlan.tileCount,
+                                            )
+                                        } else {
+                                            legacyOutcome
+                                        }
+                                    }
+
+                                    when (outcome) {
+                                        is UpscaleOutcome.Cancelled -> return AnimatedUpscaleOutcome.Cancelled
+                                        is UpscaleOutcome.Failed -> return AnimatedUpscaleOutcome.Failed(outcome.reason)
+                                        is UpscaleOutcome.Success -> {
+                                            if (isCancelled()) {
+                                                return AnimatedUpscaleOutcome.Cancelled
+                                            }
+                                            when (plan) {
+                                                is FrameExecutionPlan.FullKeyframe -> {
+                                                    TemporalFrameAnalyzer.copyOrShiftBitmap(
+                                                        srcBitmap,
+                                                        targetSlot.anchorSrc,
+                                                        0,
+                                                        0,
+                                                    )
+                                                    targetSlot.signature = curSig
+                                                    fullFrames++
+                                                }
+
+                                                is FrameExecutionPlan.SingleTileRoi -> {
+                                                    val r = plan.roi
+                                                    TemporalFrameAnalyzer.copyBitmapRegion(
+                                                        srcBitmap,
+                                                        targetSlot.anchorSrc,
+                                                        r.coreSrcX0,
+                                                        r.coreSrcY0,
+                                                        r.coreSrcX1 - r.coreSrcX0,
+                                                        r.coreSrcY1 - r.coreSrcY0,
+                                                    )
+                                                    targetSlot.signature = curSig
+                                                    roiFrames++
+                                                }
+
+                                                is FrameExecutionPlan.PartialGridTiles -> {
+                                                    TemporalFrameAnalyzer.updateAnchorDirtyBlocks(
+                                                        srcBitmap,
+                                                        targetSlot.anchorSrc,
+                                                        plan.diff,
+                                                    )
+                                                    targetSlot.signature = curSig
+                                                    partialTileFrames++
+                                                    if (plan.dx != 0 || plan.dy != 0) {
+                                                        motionCompensatedFrames++
+                                                    }
+                                                }
+
+                                                else -> Unit
+                                            }
+                                            targetSlot.populated = true
+
+                                            val samePicBase = plan.refSlotIndex >= 0 &&
+                                                plan.refSlotIndex == lastEncodedSlotIdx &&
+                                                plan.dx == 0 &&
+                                                plan.dy == 0
+                                            val dirtyRectX: Int
+                                            val dirtyRectY: Int
+                                            val dirtyRectW: Int
+                                            val dirtyRectH: Int
+                                            if (!samePicBase || plan is FrameExecutionPlan.FullKeyframe) {
+                                                dirtyRectX = 0
+                                                dirtyRectY = 0
+                                                dirtyRectW = outW
+                                                dirtyRectH = outH
+                                            } else if (plan is FrameExecutionPlan.SingleTileRoi) {
+                                                dirtyRectX = plan.roi.encoderDirtyX
+                                                dirtyRectY = plan.roi.encoderDirtyY
+                                                dirtyRectW = plan.roi.encoderDirtyW
+                                                dirtyRectH = plan.roi.encoderDirtyH
+                                            } else if (plan is FrameExecutionPlan.PartialGridTiles) {
+                                                dirtyRectX = plan.encoderDirtyX
+                                                dirtyRectY = plan.encoderDirtyY
+                                                dirtyRectW = plan.encoderDirtyW
+                                                dirtyRectH = plan.encoderDirtyH
+                                            } else {
+                                                dirtyRectX = 0
+                                                dirtyRectY = 0
+                                                dirtyRectW = outW
+                                                dirtyRectH = outH
+                                            }
+
+                                            if (!enc.addFrame(
+                                                    frameBitmap = targetSlot.refOut,
+                                                    timestampMs = timestampMs,
+                                                    quality = ANIM_WEBP_QUALITY,
+                                                    dirtyX = dirtyRectX,
+                                                    dirtyY = dirtyRectY,
+                                                    dirtyW = dirtyRectW,
+                                                    dirtyH = dirtyRectH,
+                                                )
+                                            ) {
+                                                return AnimatedUpscaleOutcome.Failed(
+                                                    "Failed encoding animated frame $encodedFrames at ts=$timestampMs",
+                                                )
+                                            }
+
+                                            ring.markLastEmitted(targetSlot.index)
+                                            lastEncodedSlotIdx = targetSlot.index
+                                            inferredTiles += outcome.tileCount
+                                            encodedFrames++
+                                            resolvedModelId = outcome.modelId
+                                            resolvedBackend = outcome.backend
+                                            timestampMs += meta.delayMs
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if (encodedFrames < 2) {
-                        return AnimatedUpscaleOutcome.Failed(
-                            "Animated upscale produced fewer than 2 frames ($encodedFrames)",
+                        // Ensure >= 2 encoded frames if a dithered static multi-frame source coalesced down to 1 frame.
+                        if (encodedFrames == 1 && lastEncodedSlotIdx >= 0) {
+                            val holdSlot = ring.getSlot(lastEncodedSlotIdx)
+                            if (holdSlot != null && holdSlot.populated) {
+                                val holdTs = (timestampMs - 50).coerceAtLeast(10)
+                                if (enc.addFrame(holdSlot.refOut, holdTs, ANIM_WEBP_QUALITY, 0, 0, 0, 0)) {
+                                    encodedFrames++
+                                    timestampMs = holdTs + 50
+                                }
+                            }
+                        }
+
+                        if (encodedFrames < 2) {
+                            return AnimatedUpscaleOutcome.Failed(
+                                "Animated upscale produced fewer than 2 frames ($encodedFrames)",
+                            )
+                        }
+                        if (isCancelled()) {
+                            return AnimatedUpscaleOutcome.Cancelled
+                        }
+                        val assembled = enc.finish(timestampMs)
+                            ?: return AnimatedUpscaleOutcome.Failed("Failed to assemble animated WebP output")
+
+                        val durationMs = (elapsedNowMs() - startMs).coerceAtLeast(0L)
+                        EnhanceLog.i(
+                            "Upscaled anim ${header.width}x${header.height}->${outW}x${outH}: " +
+                                "backend=$resolvedBackend, model=$resolvedModelId, frames=${header.frameCount}, " +
+                                "encoded=$encodedFrames, skippedDup=$skippedDuplicates, refHits=$reusedRefFrames, " +
+                                "roiFrames=$roiFrames, pFrames=$partialTileFrames, iFrames=$fullFrames, " +
+                                "gmeFrames=$motionCompensatedFrames, tiles=$inferredTiles/$baselineTiles, " +
+                                "slots=${ring.maxSlots}, bytes=${assembled.size}, durationMs=$durationMs",
+                        )
+                        return AnimatedUpscaleOutcome.Success(
+                            encodedBytes = assembled,
+                            modelId = resolvedModelId,
+                            backend = resolvedBackend,
+                            width = outW,
+                            height = outH,
+                            frameCount = header.frameCount,
+                            encodedFrames = encodedFrames,
+                            skippedDuplicates = skippedDuplicates,
+                            durationMs = durationMs,
+                            reusedRefFrames = reusedRefFrames,
+                            roiFrames = roiFrames,
+                            partialTileFrames = partialTileFrames,
+                            fullFrames = fullFrames,
+                            motionCompensatedFrames = motionCompensatedFrames,
+                            inferredTiles = inferredTiles,
+                            baselineTiles = baselineTiles,
                         )
                     }
-                    if (isCancelled()) {
-                        return AnimatedUpscaleOutcome.Cancelled
-                    }
-                    val assembled = enc.finish(timestampMs)
-                        ?: return AnimatedUpscaleOutcome.Failed("Failed to assemble animated WebP output")
-
-                    val durationMs = (elapsedNowMs() - startMs).coerceAtLeast(0L)
-                    EnhanceLog.i(
-                        "Upscaled anim ${header.width}x${header.height}->${outW}x${outH}: " +
-                            "backend=$resolvedBackend, model=$resolvedModelId, frames=${header.frameCount}, " +
-                            "encoded=$encodedFrames, skippedDup=$skippedDuplicates, bytes=${assembled.size}, durationMs=$durationMs",
-                    )
-                    return AnimatedUpscaleOutcome.Success(
-                        encodedBytes = assembled,
-                        modelId = resolvedModelId,
-                        backend = resolvedBackend,
-                        width = outW,
-                        height = outH,
-                        frameCount = header.frameCount,
-                        encodedFrames = encodedFrames,
-                        skippedDuplicates = skippedDuplicates,
-                        durationMs = durationMs,
-                    )
                 }
             } finally {
                 if (!srcBitmap.isRecycled) {

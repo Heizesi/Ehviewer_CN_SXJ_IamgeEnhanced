@@ -362,6 +362,25 @@ app/src/main/
    - **独立磁盘缓存目录（`cacheDir/image_enhance`，容量 `clamp(readCacheSize * 2, 320 MB, 1024 MB)`）**：静态 2× 结果以 WebP Q92 编码、动图 2× 结果以 Multi-frame Animated WebP Q88 编码落盘至 `EnhanceDiskCache`（key 为 `v1|{galleryKey}|p={index}|m={modelId}`），与原图缓存 `cache/image` 及下载目录完全隔离，不篡改原图文件；再次打开同一页时经由 `EnhanceDiskCache.decodeImage` 直接无降采样解码（静图 `inScaled = false, ARGB_8888`，动图 `Image.decodeAnimatedPreScaled`），不重复耗费 NPU 算力。
    - **仅限磁盘已有原图的向后预超分（静图与动图策略一致）**：当 `currentIndex` 推进、画廊数据就绪或 `SpiderQueen` 将后续页面下载落盘时，扫描 `(currentIndex .. currentIndex + preloadCount]` 窗口内**已在本地磁盘**（下载目录 / 原图缓存 / 本地文件夹 / 本地压缩包）的静态与多帧动图页面（经 `AnimatedImageDetector.isAnimatedGifOrWebp` 与 `ImageSizeGuard`、`wouldImageDecodeDownsample` 校验），以低优先级（`isPreload = true`，绑定其它页到达时让路并支持切片级抢占；若当前已在预超分同一页则允许其落盘完成再秒命中缓存）完成 2× 推理并写入 `EnhanceDiskCache` 后立即释放临时位图，**不向 `GalleryProvider.mImageCache` 写入视口外位图或动图对象**；内存与原图网络预载仍完全沿用 `PagerLayoutManager` / `ScrollLayoutManager` 与 `SpiderQueen` 既有机制。
 
+#### 3.4.5 动图视频编码思想时序超分优化（`TemporalFrameAnalyzer` + `sr_anim.cpp` + `sr_tile.cpp`）
+
+针对连续帧画面存在大量静态背景、循环姿态（眨眼/张嘴 ping-pong）、GIF 调色板/有序抖动以及相机整数平移的痛点，借鉴视频编码（I/P 帧、参考帧环、宏块去抖差分、全局运动估计 GME、子区域增量编码）重构动图超分管线：
+
+1. **抗抖动 `8×8` 宏块差分 & 无漂移 Anchor 基准**：
+   - 原生 C++ (`nativeAnalyzeFrameDiff`) 按 `8×8` 源码宏块结合 **2×2 四像素均差（抵消 GIF Bayer 抖动）** + **像素峰值触发（保留 `1 px` 高光/细笔画/字母变化）** + **Alpha 边缘精确触发（`|ΔA| ≥ 2`）**；按容器格式自适应阈值（`AnimHeader.FORMAT_GIF` 抗抖动，`FORMAT_WEBP` 高保真）；
+   - 对比基准始终为产生当前槽位 `2×` 输出的 `anchorSrc`，且仅在重新推理的核心脏区同步刷新 `anchorSrc`，将 P 帧累计误差严格锁在单步阈值内，无需周期性强制重刷 I 帧。
+2. **内存受限多参考帧环（`ReferenceFrameRing`，`Golden + Recent Ring`）**：
+   - 按 `MAX_REF_CACHE_BYTES = 48 MiB`（`bytesPerSlot = 20 × W × H`，槽位数 `K ∈ [1, 4]`）惰性分配，槽位 `0` 长期锁定 Golden Base 首帧，槽位 `1..K-1` 环形维护最近状态；
+   - 基于 `16×16` 加权亮度+透明度 64-bit 帧签名快速排序，对所有 `K ≤ 4` 候选槽位执行精确 `8×8` 核验并在全匹配时立即终止（解决小区域变化指纹碰撞）：连续一致走 `CoalesceWithPrevious`（`0` NPU 推理），命中历史姿态走 `ReferenceSlotHit`（`0` NPU 推理直接复用 2× 位图）。
+3. **相机整数平移全局运动估计（`GME`, `nativeEstimateGlobalMotion`）**：
+   - 当相对上一帧脏块超过 `35%` 且 `TilePlan.tileCount ≥ 4` 时，先在 `4×` 盒滤波下采样亮度图粗搜，再回全分辨率做 `[−32, +32]` 整数 `±3 px` 精搜；仅当新位移将脏 Grid Tile 数削减 `≥ 2` 且 `≥ 25%` 时采纳；
+   - 以精确整数像素 `memmove`（`nativeCopyOrShiftBitmap`）同步平移 `anchorSrc` `(dx, dy)` 与 `refOut` `(2dx, 2dy)`（零重采样模糊、严格平移等变），仅对新暴露边缘（含 `16 px` 感受野保护）与前景残差跑 NPU。
+4. **单块动态 ROI 快速路径 & 二维单位分解局部网格融合（`sr_tile.cpp`）**：
+   - **单块动态 ROI（`SingleTileRoi`）**：即使局部运动横跨静态 `256×256` 网格十字接缝，只要外扩 `16 px` 羽化与 `16 px` 感受野边界仍能装入单块 `tileSize × tileSize`，即通过 `nativeBlendRoiToBitmap` 仅跑 **1 次 NPU 切片**并按非边缘侧 `32 px` 线性斜坡羽化回贴；
+   - **2D Partition-of-Unity 局部网格融合（`PartialGridTiles`）**：多处分散脏区仅对与脏块外扩 `overlapIn` 相交的 Tile 执行 NPU，未选中 Tile 耗时 `0` 次 NPU 推理；`sr_tile.cpp` 在 `SrStripContext` 维护 4 通道 `(wR, wG, wB, W)` 行/列条带并在像素 flush 阶段混合 `(1 - V_W) * C_ref + V_RGB`，支持任意 L 形、棋盘格与 T 型接缝无缝叠加（包括透明通道预乘往返）。
+5. **零分配增量 WebP 编码与 `-O3` 原生编解码加速**：
+   - `AnimEncoderCtx` 在打开编码会话时预分配持久 `WebPPicture`，后续 P 帧经 `nativeAnimEncoderAddFrameRegion` 仅对更新子矩形做 Premultiplied RGBA → Straight ARGB 转换，同时 `libwebp`、`sr_tile.cpp`、`sr_anim.cpp` 启用 `-O3` 编译，并依据脏区域面积自动选择 `cfg.method = 0 / 1`。
+
 ---
 
 ## 4. 模型可选机制与离线导出规范
@@ -458,7 +477,7 @@ app/src/main/
 1. **`TilePlanTest`**：覆盖小图（`< 256`）、整除尺寸（`512×512`）、非整除任意尺寸（`723×1019`）、极窄长条漫（`600×3200`）的 Tile 数量、重叠区域 `32px` 覆盖完整性（四角及内部任意输出像素权重和精确为 `1.0`）、边界 Clamp 安全性。
 2. **`EnhanceSchedulerTest`**：验证 `startPage` 初始化优先级、当前页插队、同屏多条漫页不被误丢弃、`onUnbind/cancel` 取消、切换模型后 `generation` 隔离、异常不杀死工作线程。
 3. **`EnhanceModelRegistryTest`**：验证内置清单解析、`NO_OPT` 校验逻辑、外部模型 2× 静态 Shape 校验（拒绝 4×、拒绝动态维、拒绝超 `100 MB`、拒绝损坏文件）、API < 31 / ≥ 31 兼容缓存 Key 计算与失效判定。
-4. **`ImageSizeGuardTest` & `AnimatedPageUpscalerTest`**：验证动图（含帧数 `MAX_ANIMATED_FRAMES = 180` 与总输出像素 `240M` 保护）、`wasDownsampled` 跳过、`min(64MB, cacheMaxSize/2)` 与 `8192px` 防 OOM 边界、动图逐帧 2× 超分、相同帧去重跳过 NPU 推理与中断取消。
+4. **`ImageSizeGuardTest`、`AnimatedPageUpscalerTest` & `TemporalAnimatedUpscalerTest`**：验证动图（含帧数 `MAX_ANIMATED_FRAMES = 180` 与总输出像素 `240M` 保护）、`wasDownsampled` 跳过、`min(64MB, cacheMaxSize/2)` 与 `8192px` 防 OOM 边界、GIF `2×2` Bayer 抖动去重 vs 高反差/渐变腮红触发、`ReferenceFrameRing` 多槽复用、跨接缝 `SingleTileRoi`、L 形/棋盘格 `PartialGridTiles` 融合、`GME` 整数平移补偿与中断回收。
 5. **`ImageLifecycleTest`（Robolectric）**：验证 `Image.kt` 动态 `isRecycled`、`release()` 计数归零正确回收、不与 `onRelease` lambda 冲突（注意因上游 `app/build.gradle` 使用 `robolectric:4.2.1` 而 `targetSdkVersion=30`，新 Robolectric 测试须显式标注 `@Config(sdk = [28], manifest = Config.NONE)`，并使用 `--tests "com.hippo.ehviewer.enhance.*"` 验证新增增强单测）。
 
 ### 7.2 骁龙 8 Elite 真机验收指标（手动实测）
@@ -468,6 +487,15 @@ app/src/main/
 | **NPU 命中验证** | 诊断信息确认生效后端为 `QNN_HTP (FP16)`，Logcat 无频繁 CPU 回退算子告警 |
 | **首次在线编译 & 二次缓存命中** | 首次加载单个 2.5MB 模型编译 `< 10 s` 且不卡 UI；重启 App 二次加载命中 EPContext 缓存 `< 500 ms` |
 | **在线推理耗时** | 骁龙 8 Elite 上 `540×760 → 1080×1520` 单页端到端 `< 250 ms`；`720×1024 → 1440×2048` 单页 `< 450 ms`（预载页翻页时接近 0ms 感知延迟） |
+
+### 7.3 骁龙 8 Elite (`SM8750`, `QNN_HTP`, `cacheHit=true`) 时序动图实测数据（2026-12-03）
+
+| 测试动画样张 | 分辨率变化 / 帧数 | 命中路径分布 | NPU 切片数 / 基准 | 实测端到端耗时 | 输出体积 | 全帧时间戳对齐 PSNR (`min` / `avg`) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| `001_talking_dither.gif`（含 Bayer 抖动 + 跨接缝 80×80 说话循环） | `640×640 → 1280×1280` (`20` 帧) | `i=1, roi=2, refHits=10, skippedDup=7` | **`11 / 180`** (**-93.9%**) | **`330 ms`** | `51,634 B` | **`47.53 dB` / `47.63 dB`** (`13` 输出帧) |
+| `002_camera_pan.webp`（垂直平移 `dy=-4 px/帧`） | `512×640 → 1024×1280` (`12` 帧) | `i=1, p=11, gme=11` | **`42 / 108`** (**-61.1%**) | **`957 ms`** | `994,868 B` | **`40.42 dB` / `40.85 dB`** (`12` 输出帧) |
+| `003_alpha_sticker.gif`（透明通道 + 摆动徽章 + 姿态复用） | `384×384 → 768×768` (`9` 帧) | `i=1, roi=2, refHits=6` | **`6 / 36`** (**-83.3%**) | **`121 ms`** | `42,490 B` | **`43.92 dB` / `43.94 dB`**（叠白底，透明率 `68%`） |
+| `004_dual_corner.webp`（双角独立变化触发非 GME 局部网格融合） | `640×640 → 1280×1280` (`10` 帧) | `i=1, p=2, refHits=7` | **`13 / 90`** (**-85.6%**) | **`427 ms`** | `155,668 B` | **`45.37 dB` / `45.40 dB`** (`10` 输出帧) |
 | **视觉与文字质量** | 用含密集小号中日文对话的二次元漫画页对比：`2x-AnimeJaNai` / `realesr-animevideov3` 清晰度明显提升、无鬼画符乱码、渐变天空无明显色带、透明图无黑边、Tile 拼接处肉眼无接缝 |
 | **交互无感体验** | 翻页模式（左到右/右到左）与条漫模式（上到下，含单屏多矮条图）热替换无闪烁、不丢缩放比例、不跳滚动条；阅读内切模型/关开关无黑屏转圈、无 4× 叠加；连续快速翻阅 50 页无 OOM、退出阅读 60s 后 Native 内存回落 |
 | **可迁移与降级** | 关闭增强或换至无 QNN 设备（如模拟器/非高通机型）正常阅读零崩溃；外部导入合规 `.onnx` 可直接切换生效 |

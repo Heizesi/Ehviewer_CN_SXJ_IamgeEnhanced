@@ -52,7 +52,23 @@ sealed class UpscaleOutcome {
     ) : UpscaleOutcome()
 }
 
+data class TileGeometry(
+    val tileSize: Int,
+    val overlapIn: Int,
+    val overlapOut: Int,
+)
+
 interface PageUpscaler : Closeable {
+    fun resolveTileGeometry(
+        spec: EnhanceModelSpec,
+        perfMode: String,
+        onFirstCompileNotice: (() -> Unit)? = null,
+    ): TileGeometry {
+        val effTile = spec.tileSize.coerceAtLeast(32)
+        val effOverlap = spec.overlap.coerceIn(4, effTile / 6)
+        return TileGeometry(effTile, effOverlap, effOverlap * EnhanceConfig.FIXED_SCALE)
+    }
+
     fun upscale(
         srcBitmap: Bitmap,
         spec: EnhanceModelSpec,
@@ -60,6 +76,29 @@ interface PageUpscaler : Closeable {
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)? = null,
     ): UpscaleOutcome
+
+    fun upscaleInto(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        plan: FrameExecutionPlan,
+        spec: EnhanceModelSpec,
+        perfMode: String,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)? = null,
+    ): UpscaleOutcome {
+        val outcome = upscale(srcBitmap, spec, perfMode, isCancelled, onFirstCompileNotice)
+        if (outcome is UpscaleOutcome.Success) {
+            try {
+                TemporalFrameAnalyzer.copyOrShiftBitmap(outcome.bitmap, dstBitmap, 0, 0)
+            } finally {
+                if (!outcome.bitmap.isRecycled && outcome.bitmap !== dstBitmap) {
+                    outcome.bitmap.recycle()
+                }
+            }
+            return outcome.copy(bitmap = dstBitmap)
+        }
+        return outcome
+    }
 
     fun releaseSession()
 }
@@ -84,6 +123,68 @@ class OrtQnnUpscaler(
     private val appContext: Context = context.applicationContext
     private var sessionHolder: OrtSessionHolder? = null
     private var workspace: NativeTileBridge.Workspace? = null
+
+    @Synchronized
+    override fun resolveTileGeometry(
+        spec: EnhanceModelSpec,
+        perfMode: String,
+        onFirstCompileNotice: (() -> Unit)?,
+    ): TileGeometry {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                val holder = getOrCreateSessionHolder(spec, perfMode, onFirstCompileNotice)
+                val tileSize = holder.tileSize
+                val overlapIn = spec.overlap.coerceIn(4, tileSize / 6)
+                return TileGeometry(tileSize, overlapIn, overlapIn * EnhanceConfig.FIXED_SCALE)
+            } catch (_: Throwable) {
+                // Fall back cleanly to declared metadata geometry; upscaleInto surfaces errors cleanly.
+            }
+        }
+        val effTile = spec.tileSize.coerceAtLeast(32)
+        val effOverlap = spec.overlap.coerceIn(4, effTile / 6)
+        return TileGeometry(effTile, effOverlap, effOverlap * EnhanceConfig.FIXED_SCALE)
+    }
+
+    @Synchronized
+    override fun upscaleInto(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        plan: FrameExecutionPlan,
+        spec: EnhanceModelSpec,
+        perfMode: String,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)?,
+    ): UpscaleOutcome {
+        if (srcBitmap.isRecycled || dstBitmap.isRecycled) {
+            return UpscaleOutcome.Failed("Source or destination bitmap is already recycled")
+        }
+        if (isCancelled()) {
+            return UpscaleOutcome.Cancelled
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                runPlanIntoWithApi24Engine(
+                    srcBitmap = srcBitmap,
+                    dstBitmap = dstBitmap,
+                    plan = plan,
+                    spec = spec,
+                    perfMode = perfMode,
+                    isCancelled = isCancelled,
+                    onFirstCompileNotice = onFirstCompileNotice,
+                )
+            } catch (oom: OutOfMemoryError) {
+                EnhanceLog.e("OOM during temporal 2x upscale", oom)
+                diagnostics.recordPageFailure("OutOfMemoryError")
+                UpscaleOutcome.Failed("Out of memory during 2x enhance", oom)
+            } catch (t: Throwable) {
+                EnhanceLog.e("Unexpected failure during temporal 2x upscale", t)
+                diagnostics.recordPageFailure(t.message ?: t.javaClass.simpleName)
+                UpscaleOutcome.Failed(t.message ?: t.javaClass.simpleName, t)
+            }
+        } else {
+            UpscaleOutcome.Failed("ONNX Runtime requires Android 7.0 (API 24+)")
+        }
+    }
 
     @Synchronized
     override fun upscale(
@@ -226,6 +327,160 @@ class OrtQnnUpscaler(
                 backend = holder.backend,
                 durationMs = durationMs,
                 tileCount = plan.tileCount,
+                modelId = spec.id,
+            )
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    private fun runPlanIntoWithApi24Engine(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        plan: FrameExecutionPlan,
+        spec: EnhanceModelSpec,
+        perfMode: String,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)?,
+    ): UpscaleOutcome {
+        val holder = getOrCreateSessionHolder(spec, perfMode, onFirstCompileNotice)
+        if (isCancelled()) {
+            return UpscaleOutcome.Cancelled
+        }
+
+        if (plan is FrameExecutionPlan.CoalesceWithPrevious || plan is FrameExecutionPlan.ReferenceSlotHit) {
+            return UpscaleOutcome.Success(dstBitmap, holder.backend, 0L, 0, spec.id)
+        }
+
+        val startMs = try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.currentTimeMillis()
+        }
+
+        NativeTileBridge.ensureSoftwareArgb8888(srcBitmap).use { prepared ->
+            val softwareSrc = prepared.bitmap
+            val srcW = softwareSrc.width
+            val srcH = softwareSrc.height
+            val expectedW = srcW * EnhanceConfig.FIXED_SCALE
+            val expectedH = srcH * EnhanceConfig.FIXED_SCALE
+            if (srcW <= 0 || srcH <= 0 || dstBitmap.width != expectedW || dstBitmap.height != expectedH) {
+                return UpscaleOutcome.Failed(
+                    "Invalid dimensions src=${srcW}x${srcH} vs dst=${dstBitmap.width}x${dstBitmap.height}",
+                )
+            }
+
+            val tileSize = holder.tileSize
+            val overlapIn = spec.overlap.coerceIn(4, tileSize / 6)
+            val hasAlpha = softwareSrc.hasAlpha()
+            if (hasAlpha && !dstBitmap.hasAlpha()) {
+                dstBitmap.setHasAlpha(true)
+            }
+            val ws = obtainWorkspace(tileSize, overlapIn * EnhanceConfig.FIXED_SCALE, dstBitmap.width)
+            holder.bindWorkspaceBuffers(ws)
+
+            val tileCount: Int
+            when (plan) {
+                is FrameExecutionPlan.FullKeyframe -> {
+                    val gridPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn)
+                    tileCount = gridPlan.tileCount
+                    for (step in gridPlan.tiles) {
+                        if (isCancelled()) return UpscaleOutcome.Cancelled
+                        ws.inputByteBuffer.clear()
+                        if (!ws.extractTile(softwareSrc, step.srcX, step.srcY, hasAlpha)) {
+                            return UpscaleOutcome.Failed("Native extractTile failed at (${step.tx}, ${step.ty})")
+                        }
+                        holder.runSingleTile(ws)
+                        if (isCancelled()) return UpscaleOutcome.Cancelled
+                        if (!ws.blendTile(if (hasAlpha) softwareSrc else null, dstBitmap, step, gridPlan.overlapOut, hasAlpha)) {
+                            return UpscaleOutcome.Failed("Native blendTile failed at (${step.tx}, ${step.ty})")
+                        }
+                    }
+                }
+
+                is FrameExecutionPlan.SingleTileRoi -> {
+                    val roi = plan.roi
+                    tileCount = 1
+                    if (isCancelled()) return UpscaleOutcome.Cancelled
+                    ws.inputByteBuffer.clear()
+                    if (!ws.extractTile(softwareSrc, roi.roiSrcX, roi.roiSrcY, hasAlpha)) {
+                        return UpscaleOutcome.Failed("Native ROI extractTile failed")
+                    }
+                    holder.runSingleTile(ws)
+                    if (isCancelled()) return UpscaleOutcome.Cancelled
+                    if (!ws.blendRoi(if (hasAlpha) softwareSrc else null, dstBitmap, roi, hasAlpha)) {
+                        return UpscaleOutcome.Failed("Native blendRoi failed")
+                    }
+                }
+
+                is FrameExecutionPlan.PartialGridTiles -> {
+                    val gridPlan = plan.tilePlan
+                    if (gridPlan.tileSize != tileSize) {
+                        return runPlanIntoWithApi24Engine(
+                            srcBitmap = softwareSrc,
+                            dstBitmap = dstBitmap,
+                            plan = FrameExecutionPlan.FullKeyframe(plan.refSlotIndex),
+                            spec = spec,
+                            perfMode = perfMode,
+                            isCancelled = isCancelled,
+                            onFirstCompileNotice = onFirstCompileNotice,
+                        )
+                    }
+                    if (!ws.resetPartialStripPass(dstBitmap.width)) {
+                        return UpscaleOutcome.Failed("Native resetPartialStripPass failed")
+                    }
+                    val cols = gridPlan.xSlices.size
+                    var inferred = 0
+                    for (i in gridPlan.tiles.indices) {
+                        val step = gridPlan.tiles[i]
+                        val dirty = plan.dirtyTiles[i]
+                        if (dirty) {
+                            if (isCancelled()) return UpscaleOutcome.Cancelled
+                            ws.inputByteBuffer.clear()
+                            if (!ws.extractTile(softwareSrc, step.srcX, step.srcY, hasAlpha)) {
+                                return UpscaleOutcome.Failed("Native extractTile failed at (${step.tx}, ${step.ty})")
+                            }
+                            holder.runSingleTile(ws)
+                            if (isCancelled()) return UpscaleOutcome.Cancelled
+                            inferred++
+                        }
+                        val leftDirty = step.tx > 0 && plan.dirtyTiles[i - 1]
+                        val topDirty = step.ty > 0 && plan.dirtyTiles[i - cols]
+                        val isLastInRow = step.tx == cols - 1
+                        if (!ws.blendPartialGridTile(
+                                srcBitmap = if (hasAlpha) softwareSrc else null,
+                                dstBitmap = dstBitmap,
+                                step = step,
+                                isDirty = dirty,
+                                leftDirty = leftDirty,
+                                topDirty = topDirty,
+                                isLastInRow = isLastInRow,
+                                applyAlphaFromSrc = hasAlpha,
+                            )
+                        ) {
+                            return UpscaleOutcome.Failed("Native blendPartialGridTile failed at (${step.tx}, ${step.ty})")
+                        }
+                    }
+                    tileCount = inferred
+                }
+
+                is FrameExecutionPlan.CoalesceWithPrevious,
+                is FrameExecutionPlan.ReferenceSlotHit -> {
+                    tileCount = 0
+                }
+            }
+
+            val endMs = try {
+                SystemClock.elapsedRealtime()
+            } catch (_: Throwable) {
+                System.currentTimeMillis()
+            }
+            val durationMs = (endMs - startMs).coerceAtLeast(0L)
+            diagnostics.recordPageSuccess(durationMs, tileCount)
+            return UpscaleOutcome.Success(
+                bitmap = dstBitmap,
+                backend = holder.backend,
+                durationMs = durationMs,
+                tileCount = tileCount,
                 modelId = spec.id,
             )
         }

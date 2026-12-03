@@ -159,10 +159,14 @@ class ImageSizeGuardTest {
         assertEquals(EnhanceConfig.MAX_PRELOAD_COUNT, ImageSizeGuard.parsePreloadCount("200"))
 
         assertFalse(ImageSizeGuard.wouldImageDecodeDownsample(800, 1200, 500_000, 1080, 2400))
-        // Source file > 10 MiB triggers simpleSize = 2 downsample in Image.kt
+        // Static source file > 10 MiB triggers simpleSize = 2 downsample in Image.kt
         assertTrue(ImageSizeGuard.wouldImageDecodeDownsample(800, 1200, 11_000_000, 1080, 2400))
-        // Both width and height >= 2x screen triggers screen-size downsample in Image.kt
+        // Multi-frame animated container > 10 MiB (15 MiB WebP/GIF) stays unscaled up to MAX_ANIMATED_SOURCE_BYTES (64 MiB)
+        assertFalse(ImageSizeGuard.wouldImageDecodeDownsample(480, 704, 15_000_000, 1080, 2400, animated = true))
+        assertTrue(ImageSizeGuard.wouldImageDecodeDownsample(480, 704, 68_000_000, 1080, 2400, animated = true))
+        // Both width and height >= 2x screen triggers screen-size downsample even for animated sources
         assertTrue(ImageSizeGuard.wouldImageDecodeDownsample(2400, 5000, 1_000_000, 1080, 2400))
+        assertTrue(ImageSizeGuard.wouldImageDecodeDownsample(2400, 5000, 15_000_000, 1080, 2400, animated = true))
         // Tall webtoon strip narrower than 2x screen width must NOT downsample
         assertFalse(ImageSizeGuard.wouldImageDecodeDownsample(800, 8000, 1_000_000, 1080, 2400))
     }

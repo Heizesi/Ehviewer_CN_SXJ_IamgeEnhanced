@@ -348,6 +348,10 @@ class ImageEnhanceManager internal constructor(
                 )
             },
             isCancelled = isCancelled,
+            tileUpscaler = upscaler,
+            modelSpec = spec,
+            perfMode = perf,
+            onFirstCompileNotice = onFirstCompileNotice,
         )
         if (outcome is AnimatedUpscaleOutcome.Failed) {
             diagnostics.recordPageFailure(outcome.message)

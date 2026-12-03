@@ -36,6 +36,9 @@ struct SrStripContext {
     int overlapOut = 0;
     std::vector<float> colOverlap;
     std::vector<float> rowStrip;
+    std::vector<float> colOverlap4;
+    std::vector<float> prevRowStrip4;
+    std::vector<float> nextRowStrip4;
     std::vector<float> weights;
 
     bool ensureCapacity(int neededWidth, int neededTileOutSize, int neededOverlapOut) {
@@ -75,6 +78,34 @@ struct SrStripContext {
             }
         }
         return true;
+    }
+
+    bool ensurePartialCapacity(int neededWidth, int neededTileOutSize, int neededOverlapOut) {
+        if (!ensureCapacity(neededWidth, neededTileOutSize, neededOverlapOut)) {
+            return false;
+        }
+        if (overlapOut > 0) {
+            const size_t colFloats4 =
+                    static_cast<size_t>(tileOutSize) * static_cast<size_t>(overlapOut) * 4U;
+            if (colOverlap4.size() < colFloats4) {
+                colOverlap4.resize(colFloats4, 0.0f);
+            }
+            const size_t rowFloats4 =
+                    static_cast<size_t>(maxOutputWidth) * static_cast<size_t>(overlapOut) * 4U;
+            if (prevRowStrip4.size() < rowFloats4) {
+                prevRowStrip4.resize(rowFloats4, 0.0f);
+            }
+            if (nextRowStrip4.size() < rowFloats4) {
+                nextRowStrip4.resize(rowFloats4, 0.0f);
+            }
+        }
+        return true;
+    }
+
+    void resetPartialPass() {
+        std::fill(colOverlap4.begin(), colOverlap4.end(), 0.0f);
+        std::fill(prevRowStrip4.begin(), prevRowStrip4.end(), 0.0f);
+        std::fill(nextRowStrip4.begin(), nextRowStrip4.end(), 0.0f);
     }
 };
 
@@ -127,6 +158,60 @@ inline uint8_t sampleBilinearAlpha(
     const float bot = a01 + (a11 - a01) * wx;
     const int aOut = clampInt(static_cast<int>(top + (bot - top) * wy + 0.5f), 0, 255);
     return static_cast<uint8_t>(aOut);
+}
+
+inline void blendWeightedPixelToDst(
+        uint8_t *outPx,
+        float vR,
+        float vG,
+        float vB,
+        float vW,
+        bool applyAlphaFromSrc,
+        const uint8_t *srcBase,
+        uint32_t srcStride,
+        int srcImgW,
+        int srcImgH,
+        int dstXGlobal,
+        int dstYGlobal) {
+    if (vW <= 0.0f) {
+        return;
+    }
+    const float wClamped = vW > 1.0f ? 1.0f : vW;
+    const float oneMinusW = 1.0f - wClamped;
+
+    if (!applyAlphaFromSrc) {
+        const float rOut = oneMinusW * static_cast<float>(outPx[0]) + clamp01(vR) * 255.0f;
+        const float gOut = oneMinusW * static_cast<float>(outPx[1]) + clamp01(vG) * 255.0f;
+        const float bOut = oneMinusW * static_cast<float>(outPx[2]) + clamp01(vB) * 255.0f;
+        outPx[0] = static_cast<uint8_t>(clampInt(static_cast<int>(rOut + 0.5f), 0, 255));
+        outPx[1] = static_cast<uint8_t>(clampInt(static_cast<int>(gOut + 0.5f), 0, 255));
+        outPx[2] = static_cast<uint8_t>(clampInt(static_cast<int>(bOut + 0.5f), 0, 255));
+        outPx[3] = 255U;
+        return;
+    }
+
+    const uint8_t aNew = sampleBilinearAlpha(
+            srcBase, srcStride, srcImgW, srcImgH, dstXGlobal, dstYGlobal);
+    const int aOut = clampInt(
+            static_cast<int>(
+                    oneMinusW * static_cast<float>(outPx[3]) + wClamped * static_cast<float>(aNew) + 0.5f),
+            0,
+            255);
+    if (aOut == 0) {
+        outPx[0] = 0U;
+        outPx[1] = 0U;
+        outPx[2] = 0U;
+        outPx[3] = 0U;
+        return;
+    }
+    const float aNewF = static_cast<float>(aNew);
+    const float rOut = oneMinusW * static_cast<float>(outPx[0]) + clamp01(vR) * aNewF;
+    const float gOut = oneMinusW * static_cast<float>(outPx[1]) + clamp01(vG) * aNewF;
+    const float bOut = oneMinusW * static_cast<float>(outPx[2]) + clamp01(vB) * aNewF;
+    outPx[0] = static_cast<uint8_t>(clampInt(static_cast<int>(rOut + 0.5f), 0, aOut));
+    outPx[1] = static_cast<uint8_t>(clampInt(static_cast<int>(gOut + 0.5f), 0, aOut));
+    outPx[2] = static_cast<uint8_t>(clampInt(static_cast<int>(bOut + 0.5f), 0, aOut));
+    outPx[3] = static_cast<uint8_t>(aOut);
 }
 
 } // namespace
@@ -518,6 +603,489 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
                 }
             }
         }
+    }
+
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    if (srcLocked) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
+        JNIEnv *env,
+        jclass,
+        jobject srcByteBuffer,
+        jobject srcBitmap,
+        jobject dstBitmap,
+        jint tileOutSize,
+        jint overlapOut,
+        jint dstX,
+        jint dstY,
+        jint validX0,
+        jint validY0,
+        jint validW,
+        jint validH,
+        jboolean featherLeft,
+        jboolean featherTop,
+        jboolean featherRight,
+        jboolean featherBottom,
+        jboolean applyAlphaFromSrc) {
+    if (srcByteBuffer == nullptr || dstBitmap == nullptr || tileOutSize <= 0 ||
+        overlapOut < 0 || validW <= 0 || validH <= 0 ||
+        validX0 < 0 || validY0 < 0 ||
+        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        return JNI_FALSE;
+    }
+
+    const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
+    const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
+    const jlong requiredBytes =
+            static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) * 3LL * static_cast<jlong>(sizeof(float));
+    if (srcRaw == nullptr || srcCapacity < requiredBytes) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo dstInfo{};
+    if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        dstInfo.width == 0 || dstInfo.height == 0 ||
+        dstInfo.stride < dstInfo.width * 4U) {
+        return JNI_FALSE;
+    }
+    const int dstW = static_cast<int>(dstInfo.width);
+    const int dstH = static_cast<int>(dstInfo.height);
+    if (dstX < 0 || dstY < 0 || dstX + validW > dstW || dstY + validH > dstH) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo srcInfo{};
+    void *srcPixels = nullptr;
+    bool srcLocked = false;
+    if (applyAlphaFromSrc == JNI_TRUE) {
+        if (srcBitmap == nullptr ||
+            AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            srcInfo.width == 0 || srcInfo.height == 0 ||
+            srcInfo.stride < srcInfo.width * 4U ||
+            AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            srcPixels == nullptr) {
+            return JNI_FALSE;
+        }
+        srcLocked = true;
+    }
+
+    void *dstPixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstPixels == nullptr) {
+        if (srcLocked) {
+            AndroidBitmap_unlockPixels(env, srcBitmap);
+        }
+        return JNI_FALSE;
+    }
+
+    const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
+    const auto *srcR = static_cast<const float *>(srcRaw);
+    const float *srcG = srcR + planePixels;
+    const float *srcB = srcG + planePixels;
+
+    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
+    auto *dstBase = static_cast<uint8_t *>(dstPixels);
+    const int srcImgW = static_cast<int>(srcInfo.width);
+    const int srcImgH = static_cast<int>(srcInfo.height);
+    const uint32_t srcStride = srcInfo.stride;
+    const uint32_t dstStride = dstInfo.stride;
+    const float invOverlap = overlapOut > 0 ? (1.0f / static_cast<float>(overlapOut)) : 0.0f;
+
+    for (int r = 0; r < validH; ++r) {
+        float wy = 1.0f;
+        if (overlapOut > 0) {
+            if (featherTop == JNI_TRUE && r < overlapOut) {
+                wy = std::min(wy, (static_cast<float>(r) + 0.5f) * invOverlap);
+            }
+            if (featherBottom == JNI_TRUE && r >= validH - overlapOut) {
+                const int d = (validH - 1) - r;
+                wy = std::min(wy, (static_cast<float>(d) + 0.5f) * invOverlap);
+            }
+        }
+
+        const size_t srcRowBase =
+                static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
+                static_cast<size_t>(validX0);
+        uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
+
+        for (int x = 0; x < validW; ++x) {
+            float wx = 1.0f;
+            if (overlapOut > 0) {
+                if (featherLeft == JNI_TRUE && x < overlapOut) {
+                    wx = std::min(wx, (static_cast<float>(x) + 0.5f) * invOverlap);
+                }
+                if (featherRight == JNI_TRUE && x >= validW - overlapOut) {
+                    const int d = (validW - 1) - x;
+                    wx = std::min(wx, (static_cast<float>(d) + 0.5f) * invOverlap);
+                }
+            }
+
+            const float w = wx * wy;
+            const size_t sIdx = srcRowBase + static_cast<size_t>(x);
+            const float cR = clamp01(srcR[sIdx]);
+            const float cG = clamp01(srcG[sIdx]);
+            const float cB = clamp01(srcB[sIdx]);
+
+            blendWeightedPixelToDst(
+                    dstRow + static_cast<size_t>(x) * 4U,
+                    w * cR,
+                    w * cG,
+                    w * cB,
+                    w,
+                    applyAlphaFromSrc == JNI_TRUE,
+                    srcBase,
+                    srcStride,
+                    srcImgW,
+                    srcImgH,
+                    dstX + x,
+                    dstY + r);
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    if (srcLocked) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResetPartialStripPass(
+        JNIEnv *,
+        jclass,
+        jlong stripHandle,
+        jint dstWidth,
+        jint tileOutSize,
+        jint overlapOut) {
+    if (stripHandle == 0) {
+        return JNI_FALSE;
+    }
+    auto *ctx = reinterpret_cast<SrStripContext *>(stripHandle);
+    if (!ctx->ensurePartialCapacity(dstWidth, tileOutSize, overlapOut)) {
+        return JNI_FALSE;
+    }
+    ctx->resetPartialPass();
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
+        JNIEnv *env,
+        jclass,
+        jobject srcByteBuffer,
+        jobject srcBitmap,
+        jobject dstBitmap,
+        jint tileOutSize,
+        jint overlapOut,
+        jint dstX,
+        jint dstY,
+        jint validX0,
+        jint validY0,
+        jint validW,
+        jint validH,
+        jboolean hasLeftOverlap,
+        jboolean hasTopOverlap,
+        jboolean keepRightOverlap,
+        jboolean keepBottomOverlap,
+        jboolean isDirty,
+        jboolean,
+        jboolean,
+        jboolean isLastInRow,
+        jboolean applyAlphaFromSrc,
+        jlong stripHandle) {
+    if (dstBitmap == nullptr || tileOutSize <= 0 || overlapOut < 0 ||
+        validW <= 0 || validH <= 0 || validX0 < 0 || validY0 < 0 ||
+        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        return JNI_FALSE;
+    }
+
+    const bool needStrip =
+            (hasLeftOverlap == JNI_TRUE) || (hasTopOverlap == JNI_TRUE) ||
+            (keepRightOverlap == JNI_TRUE) || (keepBottomOverlap == JNI_TRUE);
+    if (needStrip && (overlapOut <= 0 || stripHandle == 0)) {
+        return JNI_FALSE;
+    }
+    if ((hasLeftOverlap == JNI_TRUE && validW < overlapOut) ||
+        (hasTopOverlap == JNI_TRUE && validH < overlapOut)) {
+        return JNI_FALSE;
+    }
+
+    const int emitW = (keepRightOverlap == JNI_TRUE) ? (validW - overlapOut) : validW;
+    const int emitH = (keepBottomOverlap == JNI_TRUE) ? (validH - overlapOut) : validH;
+    if (emitW < 0 || emitH < 0) {
+        return JNI_FALSE;
+    }
+
+    const void *srcRaw = nullptr;
+    const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
+    if (isDirty == JNI_TRUE) {
+        if (srcByteBuffer == nullptr) {
+            return JNI_FALSE;
+        }
+        srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
+        const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
+        const jlong requiredBytes =
+                static_cast<jlong>(planePixels) * 3LL * static_cast<jlong>(sizeof(float));
+        if (srcRaw == nullptr || srcCapacity < requiredBytes) {
+            return JNI_FALSE;
+        }
+    }
+
+    AndroidBitmapInfo dstInfo{};
+    if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        dstInfo.width == 0 || dstInfo.height == 0 ||
+        dstInfo.stride < dstInfo.width * 4U) {
+        return JNI_FALSE;
+    }
+    const int dstW = static_cast<int>(dstInfo.width);
+    const int dstH = static_cast<int>(dstInfo.height);
+    if (dstX < 0 || dstY < 0 || dstX + emitW > dstW || dstY + emitH > dstH) {
+        return JNI_FALSE;
+    }
+
+    SrStripContext *ctx = nullptr;
+    if (needStrip) {
+        ctx = reinterpret_cast<SrStripContext *>(stripHandle);
+        if (!ctx->ensurePartialCapacity(dstW, tileOutSize, overlapOut)) {
+            return JNI_FALSE;
+        }
+    }
+
+    AndroidBitmapInfo srcInfo{};
+    void *srcPixels = nullptr;
+    bool srcLocked = false;
+    if (applyAlphaFromSrc == JNI_TRUE) {
+        if (srcBitmap == nullptr ||
+            AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            srcInfo.width == 0 || srcInfo.height == 0 ||
+            srcInfo.stride < srcInfo.width * 4U ||
+            AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            srcPixels == nullptr) {
+            return JNI_FALSE;
+        }
+        srcLocked = true;
+    }
+
+    void *dstPixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstPixels == nullptr) {
+        if (srcLocked) {
+            AndroidBitmap_unlockPixels(env, srcBitmap);
+        }
+        return JNI_FALSE;
+    }
+
+    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
+    auto *dstBase = static_cast<uint8_t *>(dstPixels);
+    const int srcImgW = static_cast<int>(srcInfo.width);
+    const int srcImgH = static_cast<int>(srcInfo.height);
+    const uint32_t srcStride = srcInfo.stride;
+    const uint32_t dstStride = dstInfo.stride;
+    const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
+    const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
+
+    if (isDirty == JNI_TRUE) {
+        const auto *srcR = static_cast<const float *>(srcRaw);
+        const float *srcG = srcR + planePixels;
+        const float *srcB = srcG + planePixels;
+        std::vector<float> tmpRight4;
+
+        for (int r = 0; r < validH; ++r) {
+            const size_t srcRowBase =
+                    static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
+                    static_cast<size_t>(validX0);
+            const bool writingToDst = (r < emitH);
+            const bool blendTopRow = (hasTopOverlap == JNI_TRUE) && (r < overlapOut);
+            uint8_t *dstRow = writingToDst
+                    ? (dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U)
+                    : nullptr;
+            const float *prevTopRow4 = blendTopRow
+                    ? (ctx->prevRowStrip4.data() +
+                       (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
+                    : nullptr;
+            float *nextBottomRow4 = !writingToDst
+                    ? (ctx->nextRowStrip4.data() +
+                       (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
+                    : nullptr;
+            const float *leftColRow4 = (hasLeftOverlap == JNI_TRUE)
+                    ? (ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U)
+                    : nullptr;
+
+            float wy = 1.0f;
+            if (blendTopRow) {
+                wy = weights[r];
+            } else if (!writingToDst && overlapOut > 0) {
+                wy = 1.0f - weights[r - emitH];
+            }
+
+            if (keepRightOverlap == JNI_TRUE && emitW < overlapOut) {
+                tmpRight4.resize(static_cast<size_t>(overlapOut) * 4U);
+                for (int k = 0; k < overlapOut; ++k) {
+                    const float w = (1.0f - weights[k]) * wy;
+                    const size_t sIdx = srcRowBase + static_cast<size_t>(emitW + k);
+                    const size_t tIdx = static_cast<size_t>(k) * 4U;
+                    tmpRight4[tIdx + 0U] = w * clamp01(srcR[sIdx]);
+                    tmpRight4[tIdx + 1U] = w * clamp01(srcG[sIdx]);
+                    tmpRight4[tIdx + 2U] = w * clamp01(srcB[sIdx]);
+                    tmpRight4[tIdx + 3U] = w;
+                }
+            }
+
+            for (int xLocal = 0; xLocal < emitW; ++xLocal) {
+                const float wx = (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut)
+                        ? weights[xLocal]
+                        : 1.0f;
+                const float w = wx * wy;
+                const size_t sIdx = srcRowBase + static_cast<size_t>(xLocal);
+                float vR = w * clamp01(srcR[sIdx]);
+                float vG = w * clamp01(srcG[sIdx]);
+                float vB = w * clamp01(srcB[sIdx]);
+                float vW = w;
+
+                if (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut) {
+                    const size_t cIdx = static_cast<size_t>(xLocal) * 4U;
+                    vR += leftColRow4[cIdx + 0U];
+                    vG += leftColRow4[cIdx + 1U];
+                    vB += leftColRow4[cIdx + 2U];
+                    vW += leftColRow4[cIdx + 3U];
+                }
+
+                if (writingToDst) {
+                    if (blendTopRow) {
+                        const size_t tIdx = static_cast<size_t>(xLocal) * 4U;
+                        vR += prevTopRow4[tIdx + 0U];
+                        vG += prevTopRow4[tIdx + 1U];
+                        vB += prevTopRow4[tIdx + 2U];
+                        vW += prevTopRow4[tIdx + 3U];
+                    }
+                    blendWeightedPixelToDst(
+                            dstRow + static_cast<size_t>(xLocal) * 4U,
+                            vR,
+                            vG,
+                            vB,
+                            vW,
+                            applyAlphaFromSrc == JNI_TRUE,
+                            srcBase,
+                            srcStride,
+                            srcImgW,
+                            srcImgH,
+                            dstX + xLocal,
+                            dstY + r);
+                } else {
+                    const size_t bIdx = static_cast<size_t>(xLocal) * 4U;
+                    nextBottomRow4[bIdx + 0U] = vR;
+                    nextBottomRow4[bIdx + 1U] = vG;
+                    nextBottomRow4[bIdx + 2U] = vB;
+                    nextBottomRow4[bIdx + 3U] = vW;
+                }
+            }
+
+            if (keepRightOverlap == JNI_TRUE) {
+                float *dstColRow4 = ctx->colOverlap4.data() +
+                                    static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U;
+                if (!tmpRight4.empty()) {
+                    std::copy(tmpRight4.begin(), tmpRight4.end(), dstColRow4);
+                } else {
+                    for (int k = 0; k < overlapOut; ++k) {
+                        const float w = (1.0f - weights[k]) * wy;
+                        const size_t sIdx = srcRowBase + static_cast<size_t>(emitW + k);
+                        const size_t dIdx = static_cast<size_t>(k) * 4U;
+                        dstColRow4[dIdx + 0U] = w * clamp01(srcR[sIdx]);
+                        dstColRow4[dIdx + 1U] = w * clamp01(srcG[sIdx]);
+                        dstColRow4[dIdx + 2U] = w * clamp01(srcB[sIdx]);
+                        dstColRow4[dIdx + 3U] = w;
+                    }
+                }
+            }
+        }
+    } else if (needStrip) {
+        // Skipped tile: contributes 0 of its own NPU pixels, but must flush any overlapping
+        // top/left border contributions into dstBitmap and forward left bottom-corner strips.
+        for (int r = 0; r < emitH; ++r) {
+            const bool checkTop = (hasTopOverlap == JNI_TRUE) && (r < overlapOut);
+            if (!checkTop && hasLeftOverlap != JNI_TRUE) {
+                if (r >= overlapOut) {
+                    break;
+                }
+                continue;
+            }
+            const int xLimit = checkTop ? emitW : std::min(emitW, overlapOut);
+            uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
+            const float *prevTopRow4 = checkTop
+                    ? (ctx->prevRowStrip4.data() +
+                       (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
+                    : nullptr;
+            const float *leftColRow4 = (hasLeftOverlap == JNI_TRUE)
+                    ? (ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U)
+                    : nullptr;
+
+            for (int xLocal = 0; xLocal < xLimit; ++xLocal) {
+                float vR = 0.0f;
+                float vG = 0.0f;
+                float vB = 0.0f;
+                float vW = 0.0f;
+                if (checkTop) {
+                    const size_t tIdx = static_cast<size_t>(xLocal) * 4U;
+                    vR += prevTopRow4[tIdx + 0U];
+                    vG += prevTopRow4[tIdx + 1U];
+                    vB += prevTopRow4[tIdx + 2U];
+                    vW += prevTopRow4[tIdx + 3U];
+                }
+                if (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut) {
+                    const size_t cIdx = static_cast<size_t>(xLocal) * 4U;
+                    vR += leftColRow4[cIdx + 0U];
+                    vG += leftColRow4[cIdx + 1U];
+                    vB += leftColRow4[cIdx + 2U];
+                    vW += leftColRow4[cIdx + 3U];
+                }
+                if (vW > 0.0f) {
+                    blendWeightedPixelToDst(
+                            dstRow + static_cast<size_t>(xLocal) * 4U,
+                            vR,
+                            vG,
+                            vB,
+                            vW,
+                            applyAlphaFromSrc == JNI_TRUE,
+                            srcBase,
+                            srcStride,
+                            srcImgW,
+                            srcImgH,
+                            dstX + xLocal,
+                            dstY + r);
+                }
+            }
+        }
+
+        if (keepBottomOverlap == JNI_TRUE && hasLeftOverlap == JNI_TRUE) {
+            const int xCopy = std::min(emitW, overlapOut);
+            for (int r = emitH; r < validH; ++r) {
+                const float *leftColRow4 =
+                        ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U;
+                float *nextBottomRow4 =
+                        ctx->nextRowStrip4.data() +
+                        (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U;
+                std::copy(leftColRow4, leftColRow4 + static_cast<size_t>(xCopy) * 4U, nextBottomRow4);
+            }
+        }
+
+        if (keepRightOverlap == JNI_TRUE) {
+            std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
+        }
+    }
+
+    if (ctx != nullptr && isLastInRow == JNI_TRUE) {
+        ctx->prevRowStrip4.swap(ctx->nextRowStrip4);
+        std::fill(ctx->nextRowStrip4.begin(), ctx->nextRowStrip4.end(), 0.0f);
+        std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
     }
 
     AndroidBitmap_unlockPixels(env, dstBitmap);

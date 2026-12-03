@@ -181,6 +181,12 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
     @Nullable
     @Override
     protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
+        return readPageBytesFromDiskForPreEnhance(index, maxBytes, maxBytes);
+    }
+
+    @Nullable
+    @Override
+    protected byte[] readPageBytesFromDiskForPreEnhance(int index, int staticMaxBytes, int animatedMaxBytes) {
         SpiderQueen queen = mSpiderQueen;
         if (queen == null || isStopped()) {
             return null;
@@ -192,7 +198,7 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
         try {
             pipe.obtain();
             try (InputStream is = pipe.open()) {
-                return readStreamUpTo(is, maxBytes);
+                return readStreamUpTo(is, staticMaxBytes, animatedMaxBytes);
             }
         } catch (IOException e) {
             return null;

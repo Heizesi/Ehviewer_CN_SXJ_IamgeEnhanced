@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.2",
-  "versionCode": 113,
+  "version": "2.0.2.10-enhance.3",
+  "versionCode": 114,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.2/EhViewer-Enhanced-v2.0.2.10-enhance.2-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.2",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.3/EhViewer-Enhanced-v2.0.2.10-enhance.3-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.3",
     "content": [
-      "修复 AppHelper.compareVersion 解析带后缀版本号（如 2.0.2.10-enhance.1）导致的 NumberFormatException 崩溃",
-      "增强 AppUpdater 异常容错并将更新检查切换至 Ehviewer_CN_SXJ_IamgeEnhanced 仓库",
-      "修复 UpdateDialog 下载链接与 GitHub Release 页面指向"
+      "新增基于视频编码思想的动图 2× 时序超分引擎（8×8 抗抖动块差分、K≤4 黄金+近期参考环、GME 全局平移补偿、动态单 Tile ROI 与 2D 单位分解局部融合）",
+      "优化动图编码吞吐：libwebp 与原生超分桥接启用 -O3，持久复用 WebPPicture 增量脏区编码，大幅降低多帧动图超分耗时与缓存体积",
+      "修复 > 10 MiB 多帧高清动图容器（如 37+ 帧动态 WebP / GIF）被误降采样或跳过超分的问题（放宽动图容器上限至 64 MiB）"
     ]
   }
 }

@@ -19,6 +19,7 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import androidx.core.graphics.drawable.toDrawable
 import com.hippo.ehviewer.EhApplication
+import com.hippo.ehviewer.enhance.ImageSizeGuard
 import com.hippo.ehviewer.enhance.NativeAnimBridge
 import java.io.ByteArrayInputStream
 import java.io.FileInputStream
@@ -47,15 +48,14 @@ class Image private constructor(
     init {
         mObtainedDrawable = null
         source?.let {
-            var simpleSize: Int? = null
-            if (source.available() > 10485760) {
-                simpleSize = source.available() / 10485760 + 1
-            }
+            val avail = source.available()
+            val staticSampleSize = computeSimpleSampleSize(avail, isAnimated = false)
+            val simpleSize: Int? = if (staticSampleSize > 1) staticSampleSize else null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val src = ImageDecoder.createSource(
                     source.channel.map(
                         FileChannel.MapMode.READ_ONLY, 0,
-                        source.available().toLong()
+                        avail.toLong()
                     )
                 )
                 try {
@@ -73,7 +73,8 @@ class Image private constructor(
                             } else {
                                 1
                             }
-                            val targetSampleSize = max(screenSize, simpleSize ?: 1)
+                            val effectiveSimpleSize = computeSimpleSampleSize(avail, info.isAnimated)
+                            val targetSampleSize = max(screenSize, effectiveSimpleSize)
                             if (targetSampleSize > 1) {
                                 mWasDownsampled = true
                             }
@@ -394,11 +395,6 @@ class Image private constructor(
                     flip()
                 }
                 var wasDownsampled = false
-                val simpleSize = if (bytes.size > 10_485_760) {
-                    bytes.size / 10_485_760 + 1
-                } else {
-                    1
-                }
                 return try {
                     val src = ImageDecoder.createSource(directBuf!!)
                     val drawable = ImageDecoder.decodeDrawable(src) { decoder, info, _ ->
@@ -411,7 +407,8 @@ class Image private constructor(
                         } else {
                             1
                         }
-                        val targetSampleSize = max(screenSize, simpleSize)
+                        val effectiveSimpleSize = computeSimpleSampleSize(bytes.size, info.isAnimated)
+                        val targetSampleSize = max(screenSize, effectiveSimpleSize)
                         if (targetSampleSize > 1) {
                             wasDownsampled = true
                         }
@@ -436,6 +433,16 @@ class Image private constructor(
             val drawable = BitmapDrawable.createFromStream(ByteArrayInputStream(bytes), null)
                 ?: return null
             return Image(null, drawable, hardware = false)
+        }
+
+        @JvmStatic
+        private fun computeSimpleSampleSize(byteSize: Int, isAnimated: Boolean): Int {
+            val limit = if (isAnimated) {
+                ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES
+            } else {
+                ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES
+            }
+            return if (byteSize > limit) byteSize / limit + 1 else 1
         }
 
         @JvmStatic

@@ -144,6 +144,12 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
   @Nullable
   @Override
   protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
+    return readPageBytesFromDiskForPreEnhance(index, maxBytes, maxBytes);
+  }
+
+  @Nullable
+  @Override
+  protected byte[] readPageBytesFromDiskForPreEnhance(int index, int staticMaxBytes, int animatedMaxBytes) {
     if (file == null || isStopped() || index < 0) {
       return null;
     }
@@ -175,15 +181,16 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
       if (mPreEnhanceEntries == null || index >= mPreEnhanceEntries.size()) {
         return null;
       }
-      BoundedByteArrayOutputStream boundedOut = new BoundedByteArrayOutputStream(maxBytes);
+      BoundedSourceOutputStream boundedOut =
+          new BoundedSourceOutputStream(staticMaxBytes, animatedMaxBytes);
       try {
         mPreEnhanceEntries.get(index).extract(boundedOut);
-        if (boundedOut.exceeded) {
+        if (boundedOut.isExceeded()) {
           return EXCEEDED_MAX_SOURCE_BYTES;
         }
         return boundedOut.toByteArray();
       } catch (ArchiveException e) {
-        if (boundedOut.exceeded) {
+        if (boundedOut.isExceeded()) {
           return EXCEEDED_MAX_SOURCE_BYTES;
         }
         return null;
@@ -436,44 +443,5 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
       baos.write(buffer, 0, read);
     }
     return baos.toByteArray();
-  }
-
-  private static final class BoundedByteArrayOutputStream extends OutputStream {
-
-    private final int maxBytes;
-    private final ByteArrayOutputStream delegate = new ByteArrayOutputStream(32 * 1024);
-    private int count = 0;
-    private boolean exceeded = false;
-
-    BoundedByteArrayOutputStream(int maxBytes) {
-      this.maxBytes = maxBytes;
-    }
-
-    @Override
-    public void write(int b) throws IOException {
-      if (count + 1 > maxBytes) {
-        exceeded = true;
-        throw new IOException("Max bytes exceeded");
-      }
-      delegate.write(b);
-      count++;
-    }
-
-    @Override
-    public void write(@NonNull byte[] b, int off, int len) throws IOException {
-      if (len <= 0) {
-        return;
-      }
-      if (count + len > maxBytes) {
-        exceeded = true;
-        throw new IOException("Max bytes exceeded");
-      }
-      delegate.write(b, off, len);
-      count += len;
-    }
-
-    byte[] toByteArray() {
-      return delegate.toByteArray();
-    }
   }
 }

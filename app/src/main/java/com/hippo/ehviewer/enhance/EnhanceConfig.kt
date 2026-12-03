@@ -90,6 +90,7 @@ data class SizeGuardDecision(
 object ImageSizeGuard {
 
     const val MAX_UNSCALED_SOURCE_BYTES = 10_485_760
+    const val MAX_ANIMATED_SOURCE_BYTES = 64 * 1024 * 1024
     const val MAX_ANIMATED_FRAMES = 180
     const val MAX_ANIMATED_TOTAL_OUTPUT_PIXELS = 240_000_000L
 
@@ -111,18 +112,21 @@ object ImageSizeGuard {
      * the exact same huge/high-resolution sources that foreground decoding would downsample.
      */
     @JvmStatic
+    @JvmOverloads
     fun wouldImageDecodeDownsample(
         width: Int,
         height: Int,
         sourceBytes: Int,
         screenWidth: Int,
         screenHeight: Int,
+        animated: Boolean = false,
     ): Boolean {
         if (width <= 0 || height <= 0) {
             return false
         }
-        val simpleSize = if (sourceBytes > MAX_UNSCALED_SOURCE_BYTES) {
-            sourceBytes / MAX_UNSCALED_SOURCE_BYTES + 1
+        val byteLimit = if (animated) MAX_ANIMATED_SOURCE_BYTES else MAX_UNSCALED_SOURCE_BYTES
+        val simpleSize = if (sourceBytes > byteLimit) {
+            sourceBytes / byteLimit + 1
         } else {
             1
         }

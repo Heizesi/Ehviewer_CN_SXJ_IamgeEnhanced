@@ -19,7 +19,9 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -218,15 +220,88 @@ struct AnimEncoderCtx {
     int width = 0;
     int height = 0;
     WebPAnimEncoder *enc = nullptr;
-    std::vector<uint8_t> straightRgbaBuf;
+    WebPPicture pic{};
+    bool picAllocated = false;
+    bool hasPicInitialized = false;
 
     ~AnimEncoderCtx() {
+        if (picAllocated) {
+            WebPPictureFree(&pic);
+            picAllocated = false;
+        }
         if (enc != nullptr) {
             WebPAnimEncoderDelete(enc);
             enc = nullptr;
         }
     }
 };
+
+bool lockReadableRgbaBitmap(
+        JNIEnv *env,
+        jobject bitmap,
+        AndroidBitmapInfo *outInfo,
+        void **outPixels) {
+    if (bitmap == nullptr || outInfo == nullptr || outPixels == nullptr) {
+        return false;
+    }
+    if (AndroidBitmap_getInfo(env, bitmap, outInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        outInfo->format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        outInfo->width == 0 ||
+        outInfo->height == 0 ||
+        outInfo->stride < outInfo->width * 4U) {
+        return false;
+    }
+    if (AndroidBitmap_lockPixels(env, bitmap, outPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        *outPixels == nullptr) {
+        return false;
+    }
+    return true;
+}
+
+void swizzleAndroidRgbaToWebpArgbRegion(
+        const uint8_t *srcBase,
+        uint32_t srcStride,
+        WebPPicture *pic,
+        int x0,
+        int y0,
+        int x1,
+        int y1) {
+    if (pic == nullptr || pic->argb == nullptr || x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const int argbStride = pic->argb_stride;
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t *sRow = srcBase + static_cast<size_t>(y) * srcStride;
+        uint32_t *dRow = pic->argb + static_cast<size_t>(y) * static_cast<size_t>(argbStride);
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t *sp = sRow + static_cast<size_t>(x) * 4U;
+            const uint8_t a = sp[3];
+            if (a == 255U) {
+                dRow[x] = 0xFF000000U |
+                          (static_cast<uint32_t>(sp[0]) << 16U) |
+                          (static_cast<uint32_t>(sp[1]) << 8U) |
+                          static_cast<uint32_t>(sp[2]);
+            } else if (a == 0U) {
+                dRow[x] = 0U;
+            } else {
+                const uint32_t halfA = static_cast<uint32_t>(a) / 2U;
+                const uint32_t r = std::min<uint32_t>(
+                        255U, (static_cast<uint32_t>(sp[0]) * 255U + halfA) / a);
+                const uint32_t g = std::min<uint32_t>(
+                        255U, (static_cast<uint32_t>(sp[1]) * 255U + halfA) / a);
+                const uint32_t b = std::min<uint32_t>(
+                        255U, (static_cast<uint32_t>(sp[2]) * 255U + halfA) / a);
+                dRow[x] = (static_cast<uint32_t>(a) << 24U) | (r << 16U) | (g << 8U) | b;
+            }
+        }
+    }
+}
+
+inline int pixelLuma(const uint8_t *px) {
+    return (77 * static_cast<int>(px[0]) +
+            150 * static_cast<int>(px[1]) +
+            29 * static_cast<int>(px[2])) >> 8;
+}
 
 } // namespace
 
@@ -329,13 +404,15 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderOpen(
     }
     ctx->lastEmittedRgba.resize(canvasBytes);
 
-    jint header[4] = {
+    jint header[5] = {
             static_cast<jint>(ctx->width),
             static_cast<jint>(ctx->height),
             static_cast<jint>(ctx->frameCount),
             static_cast<jint>(ctx->loopCount),
+            static_cast<jint>(ctx->format == AnimFormat::GIF ? 1 : 2),
     };
-    env->SetIntArrayRegion(outHeader, 0, 4, header);
+    const jsize writeLen = headerLen >= 5 ? 5 : 4;
+    env->SetIntArrayRegion(outHeader, 0, writeLen, header);
     if (env->ExceptionCheck()) {
         return 0;
     }
@@ -563,122 +640,120 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpen(
     ctx->width = static_cast<int>(width);
     ctx->height = static_cast<int>(height);
     ctx->enc = enc;
+    if (!WebPPictureInit(&ctx->pic)) {
+        return 0;
+    }
+    ctx->pic.width = ctx->width;
+    ctx->pic.height = ctx->height;
+    ctx->pic.use_argb = 1;
+    if (!WebPPictureAlloc(&ctx->pic)) {
+        LOGW("animEncoderOpen: WebPPictureAlloc failed (%dx%d)", width, height);
+        return 0;
+    }
+    ctx->picAllocated = true;
     return reinterpret_cast<jlong>(ctx.release());
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrame(
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion(
         JNIEnv *env,
         jclass,
         jlong handle,
         jobject frameBitmap,
         jint timestampMs,
-        jint quality) {
+        jint quality,
+        jint dirtyX,
+        jint dirtyY,
+        jint dirtyW,
+        jint dirtyH) {
     if (handle == 0 || frameBitmap == nullptr) {
         return JNI_FALSE;
     }
     auto *ctx = reinterpret_cast<AnimEncoderCtx *>(handle);
+    if (!ctx->picAllocated) {
+        return JNI_FALSE;
+    }
 
     AndroidBitmapInfo srcInfo{};
-    if (AndroidBitmap_getInfo(env, frameBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+    void *srcPixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, frameBitmap, &srcInfo, &srcPixels) ||
         static_cast<int>(srcInfo.width) != ctx->width ||
-        static_cast<int>(srcInfo.height) != ctx->height ||
-        srcInfo.stride < srcInfo.width * 4U) {
-        LOGE("animEncoderAddFrame: bitmap mismatch %ux%u vs %dx%d fmt=%d",
+        static_cast<int>(srcInfo.height) != ctx->height) {
+        if (srcPixels != nullptr) {
+            AndroidBitmap_unlockPixels(env, frameBitmap);
+        }
+        LOGE("animEncoderAddFrameRegion: bitmap mismatch %ux%u vs %dx%d fmt=%d",
              srcInfo.width, srcInfo.height, ctx->width, ctx->height, srcInfo.format);
         return JNI_FALSE;
     }
+
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = ctx->width;
+    int y1 = ctx->height;
+    if (ctx->hasPicInitialized) {
+        if (dirtyW <= 0 || dirtyH <= 0) {
+            x0 = 0;
+            x1 = 0;
+            y0 = 0;
+            y1 = 0;
+        } else {
+            x0 = std::max(0, static_cast<int>(dirtyX));
+            y0 = std::max(0, static_cast<int>(dirtyY));
+            x1 = std::min(ctx->width, static_cast<int>(dirtyX) + static_cast<int>(dirtyW));
+            y1 = std::min(ctx->height, static_cast<int>(dirtyY) + static_cast<int>(dirtyH));
+            if (x0 >= x1 || y0 >= y1) {
+                x0 = 0;
+                x1 = 0;
+                y0 = 0;
+                y1 = 0;
+            }
+        }
+    }
+
+    swizzleAndroidRgbaToWebpArgbRegion(
+            static_cast<const uint8_t *>(srcPixels),
+            srcInfo.stride,
+            &ctx->pic,
+            x0,
+            y0,
+            x1,
+            y1);
+    AndroidBitmap_unlockPixels(env, frameBitmap);
+    ctx->hasPicInitialized = true;
 
     WebPConfig cfg{};
     if (!WebPConfigInit(&cfg)) {
         return JNI_FALSE;
     }
+    const int64_t dirtyArea = static_cast<int64_t>(x1 - x0) * static_cast<int64_t>(y1 - y0);
     cfg.quality = static_cast<float>(std::clamp(static_cast<int>(quality), 1, 100));
-    cfg.method = 1;
+    cfg.method = (dirtyArea > 512LL * 512LL) ? 0 : 1;
     cfg.thread_level = 1;
     cfg.alpha_quality = 90;
 
-    WebPPicture pic{};
-    if (!WebPPictureInit(&pic)) {
-        return JNI_FALSE;
-    }
-    pic.width = ctx->width;
-    pic.height = ctx->height;
-    pic.use_argb = 1;
-
-    void *srcPixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, frameBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        srcPixels == nullptr) {
-        WebPPictureFree(&pic);
-        return JNI_FALSE;
-    }
-
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-    const bool hasAlpha = scanAnyTransparentPixel(
-            srcBase, ctx->width, ctx->height, static_cast<size_t>(srcInfo.stride));
-
-    int imported = 0;
-    if (!hasAlpha) {
-        imported = WebPPictureImportRGBX(&pic, srcBase, static_cast<int>(srcInfo.stride));
-    } else {
-        const size_t straightStride = static_cast<size_t>(ctx->width) * 4U;
-        const size_t neededBytes = straightStride * static_cast<size_t>(ctx->height);
-        if (ctx->straightRgbaBuf.size() < neededBytes) {
-            ctx->straightRgbaBuf.resize(neededBytes);
-        }
-        // Android RGBA_8888 bitmaps store premultiplied RGB; convert back to straight RGBA for libwebp.
-        for (int y = 0; y < ctx->height; ++y) {
-            const uint8_t *sRow = srcBase + static_cast<size_t>(y) * srcInfo.stride;
-            uint8_t *dRow = ctx->straightRgbaBuf.data() + static_cast<size_t>(y) * straightStride;
-            for (int x = 0; x < ctx->width; ++x) {
-                const uint8_t *sp = sRow + static_cast<size_t>(x) * 4U;
-                uint8_t *dp = dRow + static_cast<size_t>(x) * 4U;
-                const uint8_t a = sp[3];
-                if (a == 0U) {
-                    dp[0] = 0U;
-                    dp[1] = 0U;
-                    dp[2] = 0U;
-                    dp[3] = 0U;
-                } else if (a == 255U) {
-                    dp[0] = sp[0];
-                    dp[1] = sp[1];
-                    dp[2] = sp[2];
-                    dp[3] = 255U;
-                } else {
-                    const uint32_t halfA = static_cast<uint32_t>(a) / 2U;
-                    dp[0] = static_cast<uint8_t>(std::min<uint32_t>(
-                            255U, (static_cast<uint32_t>(sp[0]) * 255U + halfA) / a));
-                    dp[1] = static_cast<uint8_t>(std::min<uint32_t>(
-                            255U, (static_cast<uint32_t>(sp[1]) * 255U + halfA) / a));
-                    dp[2] = static_cast<uint8_t>(std::min<uint32_t>(
-                            255U, (static_cast<uint32_t>(sp[2]) * 255U + halfA) / a));
-                    dp[3] = a;
-                }
-            }
-        }
-        imported = WebPPictureImportRGBA(
-                &pic, ctx->straightRgbaBuf.data(), static_cast<int>(straightStride));
-        if (imported) {
-            WebPCleanupTransparentArea(&pic);
-        }
-    }
-
-    AndroidBitmap_unlockPixels(env, frameBitmap);
-
-    if (!imported) {
-        LOGE("animEncoderAddFrame: WebPPictureImport failed");
-        WebPPictureFree(&pic);
-        return JNI_FALSE;
-    }
-
-    const int ok = WebPAnimEncoderAdd(ctx->enc, &pic, static_cast<int>(timestampMs), &cfg);
+    const int ok = WebPAnimEncoderAdd(ctx->enc, &ctx->pic, static_cast<int>(timestampMs), &cfg);
     if (!ok) {
-        LOGE("animEncoderAddFrame: WebPAnimEncoderAdd failed err=%d msg=%s",
-             pic.error_code, WebPAnimEncoderGetError(ctx->enc));
+        LOGE("animEncoderAddFrameRegion: WebPAnimEncoderAdd failed err=%d msg=%s",
+             ctx->pic.error_code, WebPAnimEncoderGetError(ctx->enc));
     }
-    WebPPictureFree(&pic);
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrame(
+        JNIEnv *env,
+        jclass cls,
+        jlong handle,
+        jobject frameBitmap,
+        jint timestampMs,
+        jint quality) {
+    if (handle == 0) {
+        return JNI_FALSE;
+    }
+    auto *ctx = reinterpret_cast<AnimEncoderCtx *>(handle);
+    return Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion(
+            env, cls, handle, frameBitmap, timestampMs, quality, 0, 0, ctx->width, ctx->height);
 }
 
 JNIEXPORT jbyteArray JNICALL
@@ -729,6 +804,594 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderClose(
     if (handle != 0) {
         delete reinterpret_cast<AnimEncoderCtx *>(handle);
     }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeComputeFrameSignature(
+        JNIEnv *env,
+        jclass,
+        jobject bitmap) {
+    AndroidBitmapInfo info{};
+    void *pixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, bitmap, &info, &pixels)) {
+        return 0L;
+    }
+
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    const uint32_t stride = info.stride;
+    const auto *base = static_cast<const uint8_t *>(pixels);
+
+    uint64_t cellSum[256]{};
+    uint32_t cellCount[256]{};
+    for (int y = 0; y < h; ++y) {
+        const int cy = (y * 16) / h;
+        const uint8_t *row = base + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < w; ++x) {
+            const int cx = (x * 16) / w;
+            const int idx = cy * 16 + cx;
+            const uint8_t *px = row + static_cast<size_t>(x) * 4U;
+            const int val = (pixelLuma(px) * 3 + static_cast<int>(px[3])) >> 2;
+            cellSum[idx] += static_cast<uint64_t>(val);
+            cellCount[idx]++;
+        }
+    }
+    AndroidBitmap_unlockPixels(env, bitmap);
+
+    uint32_t q16[256]{};
+    for (int i = 0; i < 256; ++i) {
+        q16[i] = cellCount[i] > 0 ? static_cast<uint32_t>(cellSum[i] / cellCount[i]) : 0U;
+    }
+
+    // Quantize 16x16 grid into 8x8 cells + horizontal/row relative comparison bits.
+    uint32_t q8[64]{};
+    uint32_t globalSum = 0U;
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int b0 = (r * 2) * 16 + (c * 2);
+            const uint32_t v = (q16[b0] + q16[b0 + 1] + q16[b0 + 16] + q16[b0 + 17]) >> 2U;
+            q8[r * 8 + c] = v;
+            globalSum += v;
+        }
+    }
+    const uint32_t globalMean = globalSum / 64U;
+
+    uint64_t sig = 0ULL;
+    for (int r = 0; r < 8; ++r) {
+        uint32_t rowMin = 255U;
+        uint32_t rowMax = 0U;
+        uint32_t rowSum = 0U;
+        for (int c = 0; c < 8; ++c) {
+            const uint32_t v = q8[r * 8 + c];
+            rowMin = std::min(rowMin, v);
+            rowMax = std::max(rowMax, v);
+            rowSum += v;
+        }
+        const uint32_t rowMean = rowSum / 8U;
+        const bool useRowMean = (rowMax - rowMin) >= 4U;
+        const uint32_t thresh = useRowMean ? rowMean : globalMean;
+        for (int c = 0; c < 8; ++c) {
+            if (q8[r * 8 + c] >= thresh) {
+                sig |= (1ULL << static_cast<unsigned>(r * 8 + c));
+            }
+        }
+    }
+    return static_cast<jlong>(sig);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnalyzeFrameDiff(
+        JNIEnv *env,
+        jclass,
+        jobject curBitmap,
+        jobject refBitmap,
+        jint format,
+        jint dx,
+        jint dy,
+        jint rfMargin,
+        jbyteArray outDirtyBlocks,
+        jintArray outStats) {
+    if (outDirtyBlocks == nullptr || outStats == nullptr) {
+        return JNI_FALSE;
+    }
+    AndroidBitmapInfo curInfo{};
+    AndroidBitmapInfo refInfo{};
+    void *curPixels = nullptr;
+    void *refPixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, curBitmap, &curInfo, &curPixels)) {
+        return JNI_FALSE;
+    }
+    if (!lockReadableRgbaBitmap(env, refBitmap, &refInfo, &refPixels)) {
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    const int w = static_cast<int>(curInfo.width);
+    const int h = static_cast<int>(curInfo.height);
+    if (static_cast<int>(refInfo.width) != w || static_cast<int>(refInfo.height) != h) {
+        AndroidBitmap_unlockPixels(env, refBitmap);
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    const int bw = (w + 7) / 8;
+    const int bh = (h + 7) / 8;
+    const int totalBlocks = bw * bh;
+    if (env->GetArrayLength(outDirtyBlocks) < totalBlocks || env->GetArrayLength(outStats) < 6) {
+        AndroidBitmap_unlockPixels(env, refBitmap);
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    const bool isGif = (format == 1);
+    const int peakHard = isGif ? 28 : 16;
+    const int peakSoft = isGif ? 18 : 10;
+    const float quadMaxThresh = isGif ? 10.0f : 6.0f;
+    const float quadMeanThresh = isGif ? 3.5f : 2.0f;
+    const int margin = std::max(0, static_cast<int>(rfMargin));
+
+    const auto *curBase = static_cast<const uint8_t *>(curPixels);
+    const auto *refBase = static_cast<const uint8_t *>(refPixels);
+    const uint32_t curStride = curInfo.stride;
+    const uint32_t refStride = refInfo.stride;
+
+    std::vector<int8_t> dirtyMask(static_cast<size_t>(totalBlocks), 0);
+    int dirtyCount = 0;
+    int minPxX = w;
+    int minPxY = h;
+    int maxPxX = 0;
+    int maxPxY = 0;
+
+    for (int by = 0; by < bh; ++by) {
+        const int y0 = by * 8;
+        const int y1 = std::min(h, y0 + 8);
+        const bool exposedY = (dy != 0) &&
+                ((dy > 0 && y0 < dy + margin) || (dy < 0 && y1 > h + dy - margin));
+
+        for (int bx = 0; bx < bw; ++bx) {
+            const int x0 = bx * 8;
+            const int x1 = std::min(w, x0 + 8);
+            const bool exposedX = (dx != 0) &&
+                    ((dx > 0 && x0 < dx + margin) || (dx < 0 && x1 > w + dx - margin));
+
+            bool blockDirty = exposedY || exposedX;
+            if (!blockDirty) {
+                const size_t rowBytes = static_cast<size_t>(x1 - x0) * 4U;
+                bool bytesIdentical = true;
+                for (int y = y0; y < y1; ++y) {
+                    const uint8_t *cRow = curBase + static_cast<size_t>(y) * curStride + static_cast<size_t>(x0) * 4U;
+                    const uint8_t *rRow = refBase + static_cast<size_t>(y - dy) * refStride + static_cast<size_t>(x0 - dx) * 4U;
+                    if (std::memcmp(cRow, rRow, rowBytes) != 0) {
+                        bytesIdentical = false;
+                        break;
+                    }
+                }
+
+                if (!bytesIdentical) {
+                    int softPeakCount = 0;
+                    int quadCount = 0;
+                    float sumQuadDiff = 0.0f;
+                    float maxQuadDiff = 0.0f;
+
+                    for (int qy = y0; qy < y1 && !blockDirty; qy += 2) {
+                        const int qy1 = std::min(y1, qy + 2);
+                        for (int qx = x0; qx < x1 && !blockDirty; qx += 2) {
+                            const int qx1 = std::min(x1, qx + 2);
+                            int sumDR = 0;
+                            int sumDG = 0;
+                            int sumDB = 0;
+                            int validCount = 0;
+
+                            for (int py = qy; py < qy1; ++py) {
+                                const uint8_t *cRow = curBase + static_cast<size_t>(py) * curStride;
+                                const uint8_t *rRow = refBase + static_cast<size_t>(py - dy) * refStride;
+                                for (int px = qx; px < qx1; ++px) {
+                                    const uint8_t *cp = cRow + static_cast<size_t>(px) * 4U;
+                                    const uint8_t *rp = rRow + static_cast<size_t>(px - dx) * 4U;
+                                    const int ca = cp[3];
+                                    const int ra = rp[3];
+                                    if (ca == 0 && ra == 0) {
+                                        continue;
+                                    }
+                                    if (std::abs(ca - ra) >= 2) {
+                                        blockDirty = true;
+                                        break;
+                                    }
+                                    const int dr = static_cast<int>(cp[0]) - static_cast<int>(rp[0]);
+                                    const int dg = static_cast<int>(cp[1]) - static_cast<int>(rp[1]);
+                                    const int db = static_cast<int>(cp[2]) - static_cast<int>(rp[2]);
+                                    const int pxMax = std::max(std::abs(dr), std::max(std::abs(dg), std::abs(db)));
+                                    if (pxMax >= peakHard) {
+                                        blockDirty = true;
+                                        break;
+                                    }
+                                    if (pxMax >= peakSoft && ++softPeakCount >= 2) {
+                                        blockDirty = true;
+                                        break;
+                                    }
+                                    sumDR += dr;
+                                    sumDG += dg;
+                                    sumDB += db;
+                                    validCount++;
+                                }
+                                if (blockDirty) break;
+                            }
+
+                            if (!blockDirty && validCount > 0) {
+                                const float invV = 1.0f / static_cast<float>(validCount);
+                                const float qR = static_cast<float>(std::abs(sumDR)) * invV;
+                                const float qG = static_cast<float>(std::abs(sumDG)) * invV;
+                                const float qB = static_cast<float>(std::abs(sumDB)) * invV;
+                                const float qDiff = std::max(qR, std::max(qG, qB));
+                                maxQuadDiff = std::max(maxQuadDiff, qDiff);
+                                sumQuadDiff += qDiff;
+                                quadCount++;
+                            }
+                        }
+                    }
+
+                    if (!blockDirty && quadCount > 0) {
+                        const float meanQuad = sumQuadDiff / static_cast<float>(quadCount);
+                        if (maxQuadDiff >= quadMaxThresh || meanQuad >= quadMeanThresh) {
+                            blockDirty = true;
+                        }
+                    }
+                }
+            }
+
+            if (blockDirty) {
+                dirtyMask[static_cast<size_t>(by * bw + bx)] = 1;
+                dirtyCount++;
+                minPxX = std::min(minPxX, x0);
+                minPxY = std::min(minPxY, y0);
+                maxPxX = std::max(maxPxX, x1);
+                maxPxY = std::max(maxPxY, y1);
+            }
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, refBitmap);
+    AndroidBitmap_unlockPixels(env, curBitmap);
+
+    env->SetByteArrayRegion(
+            outDirtyBlocks,
+            0,
+            static_cast<jsize>(totalBlocks),
+            reinterpret_cast<const jbyte *>(dirtyMask.data()));
+    jint stats[6] = {
+            static_cast<jint>(dirtyCount),
+            static_cast<jint>(dirtyCount > 0 ? minPxX : 0),
+            static_cast<jint>(dirtyCount > 0 ? minPxY : 0),
+            static_cast<jint>(dirtyCount > 0 ? maxPxX : 0),
+            static_cast<jint>(dirtyCount > 0 ? maxPxY : 0),
+            static_cast<jint>(totalBlocks),
+    };
+    env->SetIntArrayRegion(outStats, 0, 6, stats);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateGlobalMotion(
+        JNIEnv *env,
+        jclass,
+        jobject curBitmap,
+        jobject refBitmap,
+        jint maxShift,
+        jintArray outMotion) {
+    if (outMotion == nullptr || env->GetArrayLength(outMotion) < 4) {
+        return JNI_FALSE;
+    }
+    AndroidBitmapInfo curInfo{};
+    AndroidBitmapInfo refInfo{};
+    void *curPixels = nullptr;
+    void *refPixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, curBitmap, &curInfo, &curPixels)) {
+        return JNI_FALSE;
+    }
+    if (!lockReadableRgbaBitmap(env, refBitmap, &refInfo, &refPixels)) {
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    const int w = static_cast<int>(curInfo.width);
+    const int h = static_cast<int>(curInfo.height);
+    const int limitShift = std::clamp(static_cast<int>(maxShift), 4, 64);
+    if (static_cast<int>(refInfo.width) != w || static_cast<int>(refInfo.height) != h ||
+        w <= limitShift * 2 + 16 || h <= limitShift * 2 + 16) {
+        AndroidBitmap_unlockPixels(env, refBitmap);
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        jint zeroOut[4] = {0, 0, 0, 0};
+        env->SetIntArrayRegion(outMotion, 0, 4, zeroOut);
+        return JNI_TRUE;
+    }
+
+    const auto *curBase = static_cast<const uint8_t *>(curPixels);
+    const auto *refBase = static_cast<const uint8_t *>(refPixels);
+    const uint32_t curStride = curInfo.stride;
+    const uint32_t refStride = refInfo.stride;
+
+    // 4x box-downsample into compact luma+alpha buffers for rapid coarse motion search.
+    const int dw = w / 4;
+    const int dh = h / 4;
+    const size_t dsCount = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+    std::vector<uint8_t> curY(dsCount), curA(dsCount), refY(dsCount), refA(dsCount);
+
+    for (int cy = 0; cy < dh; ++cy) {
+        const int sy0 = cy * 4;
+        for (int cx = 0; cx < dw; ++cx) {
+            const int sx0 = cx * 4;
+            int cYS = 0, cAS = 0, rYS = 0, rAS = 0;
+            for (int oy = 0; oy < 4; ++oy) {
+                const uint8_t *cRow = curBase + static_cast<size_t>(sy0 + oy) * curStride + static_cast<size_t>(sx0) * 4U;
+                const uint8_t *rRow = refBase + static_cast<size_t>(sy0 + oy) * refStride + static_cast<size_t>(sx0) * 4U;
+                for (int ox = 0; ox < 4; ++ox) {
+                    const uint8_t *cp = cRow + static_cast<size_t>(ox) * 4U;
+                    const uint8_t *rp = rRow + static_cast<size_t>(ox) * 4U;
+                    cYS += pixelLuma(cp);
+                    cAS += cp[3];
+                    rYS += pixelLuma(rp);
+                    rAS += rp[3];
+                }
+            }
+            const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(dw) + static_cast<size_t>(cx);
+            curY[idx] = static_cast<uint8_t>(cYS >> 4);
+            curA[idx] = static_cast<uint8_t>(cAS >> 4);
+            refY[idx] = static_cast<uint8_t>(rYS >> 4);
+            refA[idx] = static_cast<uint8_t>(rAS >> 4);
+        }
+    }
+
+    const int coarseMax = (limitShift + 3) / 4;
+    const int cx0 = coarseMax;
+    const int cx1 = dw - coarseMax;
+    const int cy0 = coarseMax;
+    const int cy1 = dh - coarseMax;
+
+    int best1Cdx = 0, best1Cdy = 0;
+    int best2Cdx = 0, best2Cdy = 0;
+    uint64_t best1Sad = std::numeric_limits<uint64_t>::max();
+    uint64_t best2Sad = std::numeric_limits<uint64_t>::max();
+
+    for (int cdy = -coarseMax; cdy <= coarseMax; ++cdy) {
+        for (int cdx = -coarseMax; cdx <= coarseMax; ++cdx) {
+            uint64_t sad = 0ULL;
+            for (int cy = cy0; cy < cy1; ++cy) {
+                const size_t cOff = static_cast<size_t>(cy) * static_cast<size_t>(dw);
+                const size_t rOff = static_cast<size_t>(cy - cdy) * static_cast<size_t>(dw);
+                for (int cx = cx0; cx < cx1; ++cx) {
+                    const size_t ci = cOff + static_cast<size_t>(cx);
+                    const size_t ri = rOff + static_cast<size_t>(cx - cdx);
+                    sad += static_cast<uint64_t>(
+                            std::abs(static_cast<int>(curY[ci]) - static_cast<int>(refY[ri])) +
+                            std::abs(static_cast<int>(curA[ci]) - static_cast<int>(refA[ri])));
+                }
+            }
+            if (sad < best1Sad) {
+                best2Sad = best1Sad;
+                best2Cdx = best1Cdx;
+                best2Cdy = best1Cdy;
+                best1Sad = sad;
+                best1Cdx = cdx;
+                best1Cdy = cdy;
+            } else if (sad < best2Sad) {
+                best2Sad = sad;
+                best2Cdx = cdx;
+                best2Cdy = cdy;
+            }
+        }
+    }
+
+    auto evalFineSad = [&](int dx, int dy) -> uint64_t {
+        uint64_t sad = 0ULL;
+        const int xEnd = w - limitShift;
+        const int yEnd = h - limitShift;
+        for (int y = limitShift; y < yEnd; y += 2) {
+            const uint8_t *cRow = curBase + static_cast<size_t>(y) * curStride;
+            const uint8_t *rRow = refBase + static_cast<size_t>(y - dy) * refStride;
+            for (int x = limitShift; x < xEnd; x += 2) {
+                const uint8_t *cp = cRow + static_cast<size_t>(x) * 4U;
+                const uint8_t *rp = rRow + static_cast<size_t>(x - dx) * 4U;
+                sad += static_cast<uint64_t>(
+                        std::abs(pixelLuma(cp) - pixelLuma(rp)) +
+                        std::abs(static_cast<int>(cp[3]) - static_cast<int>(rp[3])));
+            }
+        }
+        return sad;
+    };
+
+    const uint64_t zeroSad = evalFineSad(0, 0);
+    int bestDx = 0;
+    int bestDy = 0;
+    uint64_t bestSad = zeroSad;
+
+    const int centersX[2] = {best1Cdx * 4, best2Cdx * 4};
+    const int centersY[2] = {best1Cdy * 4, best2Cdy * 4};
+    for (int cIdx = 0; cIdx < 2; ++cIdx) {
+        for (int oy = -3; oy <= 3; ++oy) {
+            const int dy = std::clamp(centersY[cIdx] + oy, -limitShift, limitShift);
+            for (int ox = -3; ox <= 3; ++ox) {
+                const int dx = std::clamp(centersX[cIdx] + ox, -limitShift, limitShift);
+                const uint64_t s = evalFineSad(dx, dy);
+                if (s < bestSad ||
+                    (s == bestSad && (std::abs(dx) + std::abs(dy)) < (std::abs(bestDx) + std::abs(bestDy)))) {
+                    bestSad = s;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            }
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, refBitmap);
+    AndroidBitmap_unlockPixels(env, curBitmap);
+
+    const uint64_t maxJint = static_cast<uint64_t>(std::numeric_limits<jint>::max());
+    jint out[4] = {
+            static_cast<jint>(bestDx),
+            static_cast<jint>(bestDy),
+            static_cast<jint>(std::min(zeroSad, maxJint)),
+            static_cast<jint>(std::min(bestSad, maxJint)),
+    };
+    env->SetIntArrayRegion(outMotion, 0, 4, out);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeCopyOrShiftBitmap(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jobject dstBitmap,
+        jint shiftX,
+        jint shiftY) {
+    AndroidBitmapInfo srcInfo{};
+    AndroidBitmapInfo dstInfo{};
+    void *srcPixels = nullptr;
+    void *dstPixels = nullptr;
+    const bool sameBitmap = env->IsSameObject(srcBitmap, dstBitmap) == JNI_TRUE;
+
+    if (!lockReadableRgbaBitmap(env, srcBitmap, &srcInfo, &srcPixels)) {
+        return JNI_FALSE;
+    }
+    if (!sameBitmap) {
+        if (!lockReadableRgbaBitmap(env, dstBitmap, &dstInfo, &dstPixels)) {
+            AndroidBitmap_unlockPixels(env, srcBitmap);
+            return JNI_FALSE;
+        }
+    } else {
+        dstInfo = srcInfo;
+        dstPixels = srcPixels;
+    }
+
+    const int w = static_cast<int>(srcInfo.width);
+    const int h = static_cast<int>(srcInfo.height);
+    if (static_cast<int>(dstInfo.width) != w || static_cast<int>(dstInfo.height) != h) {
+        if (!sameBitmap) AndroidBitmap_unlockPixels(env, dstBitmap);
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+
+    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
+    auto *dstBase = static_cast<uint8_t *>(dstPixels);
+    const uint32_t srcStride = srcInfo.stride;
+    const uint32_t dstStride = dstInfo.stride;
+    const int sx = static_cast<int>(shiftX);
+    const int sy = static_cast<int>(shiftY);
+
+    if (sx == 0 && sy == 0) {
+        if (!sameBitmap) {
+            const size_t rowBytes = static_cast<size_t>(w) * 4U;
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(
+                        dstBase + static_cast<size_t>(y) * dstStride,
+                        srcBase + static_cast<size_t>(y) * srcStride,
+                        rowBytes);
+            }
+        }
+    } else {
+        const int dstX0 = std::max(0, sx);
+        const int dstX1 = std::min(w, w + sx);
+        const int dstY0 = std::max(0, sy);
+        const int dstY1 = std::min(h, h + sy);
+        const int copyW = std::max(0, dstX1 - dstX0);
+        const int srcX0 = dstX0 - sx;
+        const size_t copyBytes = static_cast<size_t>(copyW) * 4U;
+
+        if (copyW > 0 && dstY0 < dstY1) {
+            if (sy > 0) {
+                for (int y = dstY1 - 1; y >= dstY0; --y) {
+                    std::memmove(
+                            dstBase + static_cast<size_t>(y) * dstStride + static_cast<size_t>(dstX0) * 4U,
+                            srcBase + static_cast<size_t>(y - sy) * srcStride + static_cast<size_t>(srcX0) * 4U,
+                            copyBytes);
+                }
+            } else {
+                for (int y = dstY0; y < dstY1; ++y) {
+                    std::memmove(
+                            dstBase + static_cast<size_t>(y) * dstStride + static_cast<size_t>(dstX0) * 4U,
+                            srcBase + static_cast<size_t>(y - sy) * srcStride + static_cast<size_t>(srcX0) * 4U,
+                            copyBytes);
+                }
+            }
+        }
+
+        // Clear exposed horizontal/vertical borders cleanly.
+        const size_t fullRowBytes = static_cast<size_t>(w) * 4U;
+        for (int y = 0; y < h; ++y) {
+            uint8_t *row = dstBase + static_cast<size_t>(y) * dstStride;
+            if (y < dstY0 || y >= dstY1 || copyW <= 0) {
+                std::memset(row, 0, fullRowBytes);
+            } else {
+                if (dstX0 > 0) {
+                    std::memset(row, 0, static_cast<size_t>(dstX0) * 4U);
+                }
+                if (dstX1 < w) {
+                    std::memset(
+                            row + static_cast<size_t>(dstX1) * 4U,
+                            0,
+                            static_cast<size_t>(w - dstX1) * 4U);
+                }
+            }
+        }
+    }
+
+    if (!sameBitmap) AndroidBitmap_unlockPixels(env, dstBitmap);
+    AndroidBitmap_unlockPixels(env, srcBitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeCopyBitmapRegion(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jobject dstBitmap,
+        jint rectX,
+        jint rectY,
+        jint rectW,
+        jint rectH) {
+    if (env->IsSameObject(srcBitmap, dstBitmap) == JNI_TRUE) {
+        return JNI_TRUE;
+    }
+    AndroidBitmapInfo srcInfo{};
+    AndroidBitmapInfo dstInfo{};
+    void *srcPixels = nullptr;
+    void *dstPixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, srcBitmap, &srcInfo, &srcPixels)) {
+        return JNI_FALSE;
+    }
+    if (!lockReadableRgbaBitmap(env, dstBitmap, &dstInfo, &dstPixels)) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+
+    const int w = static_cast<int>(srcInfo.width);
+    const int h = static_cast<int>(srcInfo.height);
+    if (static_cast<int>(dstInfo.width) != w || static_cast<int>(dstInfo.height) != h) {
+        AndroidBitmap_unlockPixels(env, dstBitmap);
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+
+    const int x0 = std::clamp(static_cast<int>(rectX), 0, w);
+    const int y0 = std::clamp(static_cast<int>(rectY), 0, h);
+    const int x1 = std::clamp(static_cast<int>(rectX) + static_cast<int>(rectW), x0, w);
+    const int y1 = std::clamp(static_cast<int>(rectY) + static_cast<int>(rectH), y0, h);
+    if (x0 < x1 && y0 < y1) {
+        const size_t rowBytes = static_cast<size_t>(x1 - x0) * 4U;
+        const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
+        auto *dstBase = static_cast<uint8_t *>(dstPixels);
+        for (int y = y0; y < y1; ++y) {
+            std::memcpy(
+                    dstBase + static_cast<size_t>(y) * dstInfo.stride + static_cast<size_t>(x0) * 4U,
+                    srcBase + static_cast<size_t>(y) * srcInfo.stride + static_cast<size_t>(x0) * 4U,
+                    rowBytes);
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    AndroidBitmap_unlockPixels(env, srcBitmap);
+    return JNI_TRUE;
 }
 
 } // extern "C"

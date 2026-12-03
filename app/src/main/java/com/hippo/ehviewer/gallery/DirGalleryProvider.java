@@ -187,12 +187,18 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
     @Nullable
     @Override
     protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
+        return readPageBytesFromDiskForPreEnhance(index, maxBytes, maxBytes);
+    }
+
+    @Nullable
+    @Override
+    protected byte[] readPageBytesFromDiskForPreEnhance(int index, int staticMaxBytes, int animatedMaxBytes) {
         UniFile[] files = mFileList.get();
         if (files == null || index < 0 || index >= files.length || files[index] == null || isStopped()) {
             return null;
         }
         try (InputStream is = files[index].openInputStream()) {
-            return readStreamUpTo(is, maxBytes);
+            return readStreamUpTo(is, staticMaxBytes, animatedMaxBytes);
         } catch (IOException e) {
             return null;
         }
