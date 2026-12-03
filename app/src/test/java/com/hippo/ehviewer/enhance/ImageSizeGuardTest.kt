@@ -23,7 +23,7 @@ import org.junit.Test
 
 class ImageSizeGuardTest {
 
-    private val enabledConfig = EnhanceConfig(enabled = true)
+    private val enabledConfig = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X)
 
     @Test
     fun rejectsDisabledInvalidTooManyFramesAndDownsampledPages() {
@@ -169,5 +169,47 @@ class ImageSizeGuardTest {
         assertTrue(ImageSizeGuard.wouldImageDecodeDownsample(2400, 5000, 15_000_000, 1080, 2400, animated = true))
         // Tall webtoon strip narrower than 2x screen width must NOT downsample
         assertFalse(ImageSizeGuard.wouldImageDecodeDownsample(800, 8000, 1_000_000, 1080, 2400))
+    }
+
+    @Test
+    fun smartAdaptiveScalePicks4x3x2xAndCascadesDownUnderOomCaps() {
+        // Smart Auto heuristics
+        assertEquals(4, ImageSizeGuard.desiredScaleFor(EnhanceConfig.SCALE_MODE_AUTO, 400, 300))
+        assertEquals(3, ImageSizeGuard.desiredScaleFor(EnhanceConfig.SCALE_MODE_AUTO, 800, 1000))
+        assertEquals(2, ImageSizeGuard.desiredScaleFor(EnhanceConfig.SCALE_MODE_AUTO, 1200, 1600))
+
+        // Manual modes
+        assertEquals(2, ImageSizeGuard.desiredScaleFor(EnhanceConfig.SCALE_MODE_2X, 400, 300))
+        assertEquals(3, ImageSizeGuard.desiredScaleFor(EnhanceConfig.SCALE_MODE_3X, 1200, 1600))
+        assertEquals(4, ImageSizeGuard.desiredScaleFor(EnhanceConfig.SCALE_MODE_4X, 1200, 1600))
+
+        // OOM cascade: 1200x1200 with desired 4x -> 4800x4800 (23.04M px > 16.77M) cascades to 3x (3600x3600 = 12.96M px)
+        val cfg4x = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_4X)
+        val cascade3x = ImageSizeGuard.evaluate(
+            config = cfg4x,
+            width = 1200,
+            height = 1200,
+            animated = false,
+            wasDownsampled = false,
+            maxCacheBytes = 256L * 1024L * 1024L,
+        )
+        assertTrue(cascade3x.allowed)
+        assertEquals(3, cascade3x.resolvedScale)
+        assertEquals(3600, cascade3x.outputWidth)
+        assertEquals(3600, cascade3x.outputHeight)
+
+        // OOM cascade: 1500x1500 with desired 4x -> 4x & 3x both > 16.77M px -> cascades to 2x (3000x3000 = 9M px)
+        val cascade2x = ImageSizeGuard.evaluate(
+            config = cfg4x,
+            width = 1500,
+            height = 1500,
+            animated = false,
+            wasDownsampled = false,
+            maxCacheBytes = 256L * 1024L * 1024L,
+        )
+        assertTrue(cascade2x.allowed)
+        assertEquals(2, cascade2x.resolvedScale)
+        assertEquals(3000, cascade2x.outputWidth)
+        assertEquals(3000, cascade2x.outputHeight)
     }
 }

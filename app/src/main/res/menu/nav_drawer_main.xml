@@ -52,6 +52,10 @@
             android:id="@+id/nav_downloads"
             android:title="@string/downloads"
             android:icon="@drawable/v_download_black_x24"/>
+        <item
+            android:id="@+id/nav_enhanced"
+            android:title="@string/enhanced_zone"
+            android:icon="@drawable/v_enhance_sr_black_x24"/>
 
 <!--        <item-->
 <!--            android:id="@+id/nav_eh_news"-->

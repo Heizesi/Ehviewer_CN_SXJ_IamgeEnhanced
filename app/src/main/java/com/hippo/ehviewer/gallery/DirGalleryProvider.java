@@ -16,15 +16,19 @@
 
 package com.hippo.ehviewer.gallery;
 
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.Process;
 import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import com.hippo.ehviewer.GetText;
 import com.hippo.ehviewer.R;
+import com.hippo.ehviewer.enhance.AnimatedImageDetector;
+import com.hippo.ehviewer.enhance.offline.OfflineEnhanceRecord;
+import com.hippo.ehviewer.enhance.offline.PageEnhanceMeta;
 import com.hippo.lib.glgallery.GalleryPageView;
 import com.hippo.lib.image.Image;
-//import com.hippo.lib.image.Image1;
 import com.hippo.unifile.FilenameFilter;
 import com.hippo.unifile.UniFile;
 import com.hippo.util.NaturalComparator;
@@ -33,12 +37,17 @@ import com.hippo.lib.yorozuya.IOUtils;
 import com.hippo.lib.yorozuya.StringUtils;
 import com.hippo.lib.yorozuya.thread.PriorityThread;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Map;
 import java.util.Stack;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -223,13 +232,25 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         // Sort it
         Arrays.sort(files, naturalComparator);
 
+        Map<String, PageEnhanceMeta> enhanceMetaMap = Collections.emptyMap();
+        UniFile metaFile = mDir.findFile(OfflineEnhanceRecord.META_FILENAME);
+        if (metaFile != null && metaFile.exists()) {
+            try (InputStream metaStream = metaFile.openInputStream()) {
+                enhanceMetaMap = OfflineEnhanceRecord.parseEnhanceMeta(metaStream);
+            } catch (IOException e) {
+                Log.w(TAG, "Failed to parse enhance_meta.json", e);
+            }
+        }
+
         // Put file list with volatile-write visibility for disk-only lookahead scans
         mFileList.set(files);
 
         // Set state normal and notify
         mSize = files.length;
         notifyDataChanged();
-        onGalleryDataReady();
+        if (enhanceMetaMap.isEmpty()) {
+            onGalleryDataReady();
+        }
 
         while (!Thread.currentThread().isInterrupted()) {
             int index;
@@ -256,17 +277,49 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
 
             InputStream is = null;
             try {
-                is = files[index].openInputStream();
-//                Image image = Image.decode(is, true);
-                Image image = Image.decode((FileInputStream) is, false);
-//                Image1 image1 = Image1.decode((FileInputStream) is, false);
-                mDecodingIndex.lazySet(GalleryPageView.INVALID_INDEX);
-                if (image != null) {
-                    notifyPageSucceed(index, image);
+                UniFile pageFile = files[index];
+                String fileName = pageFile.getName();
+                PageEnhanceMeta pageMeta = fileName != null ? enhanceMetaMap.get(fileName) : null;
+                is = pageFile.openInputStream();
+
+                if (pageMeta != null && pageMeta.getEnhanced()) {
+                    byte[] bytes = readAllStreamBytes(is);
+                    Image enhancedImage = null;
+                    if (AnimatedImageDetector.isAnimatedGifOrWebp(bytes)) {
+                        enhancedImage = Image.Companion.decodeAnimatedPreScaled(bytes);
+                    } else {
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                        opts.inScaled = false;
+                        Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                        if (bmp != null) {
+                            enhancedImage = Image.Companion.create(bmp);
+                            if (enhancedImage == null && !bmp.isRecycled()) {
+                                bmp.recycle();
+                            }
+                        }
+                    }
+                    mDecodingIndex.lazySet(GalleryPageView.INVALID_INDEX);
+                    if (enhancedImage != null) {
+                        notifyPreEnhancedPageSucceed(index, enhancedImage, pageMeta.getModelId(), pageMeta.getScale());
+                    } else {
+                        notifyPageFailed(index, GetText.getString(R.string.error_decoding_failed));
+                    }
                 } else {
-                    notifyPageFailed(index, GetText.getString(R.string.error_decoding_failed));
+                    Image image;
+                    if (is instanceof FileInputStream) {
+                        image = Image.Companion.decode((FileInputStream) is, false);
+                    } else {
+                        image = decodeNonFileStream(is);
+                    }
+                    mDecodingIndex.lazySet(GalleryPageView.INVALID_INDEX);
+                    if (image != null) {
+                        notifyPageSucceed(index, image);
+                    } else {
+                        notifyPageFailed(index, GetText.getString(R.string.error_decoding_failed));
+                    }
                 }
-            } catch (IOException e) {
+            } catch (IOException | OutOfMemoryError e) {
                 mDecodingIndex.lazySet(GalleryPageView.INVALID_INDEX);
                 notifyPageFailed(index, GetText.getString(R.string.error_reading_failed));
             } finally {
@@ -279,6 +332,35 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         mFileList.set(null);
 
         Log.i(TAG, "ImageDecoder end");
+    }
+
+    private static byte[] readAllStreamBytes(@NonNull InputStream is) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
+        byte[] buf = new byte[16 * 1024];
+        int read;
+        while ((read = is.read(buf)) > 0) {
+            baos.write(buf, 0, read);
+        }
+        return baos.toByteArray();
+    }
+
+    @Nullable
+    private static Image decodeNonFileStream(@NonNull InputStream is) throws IOException {
+        File tmp = File.createTempFile("eh_dir_page_", ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16 * 1024];
+                int read;
+                while ((read = is.read(buf)) > 0) {
+                    fos.write(buf, 0, read);
+                }
+            }
+            try (FileInputStream fis = new FileInputStream(tmp)) {
+                return Image.Companion.decode(fis, false);
+            }
+        } finally {
+            tmp.delete();
+        }
     }
 
     private static FilenameFilter imageFilter =

@@ -796,6 +796,67 @@ public class Settings {
         syncImageEnhanceConfig();
     }
 
+    public static final String KEY_IMAGE_ENHANCE_ANIM_MODEL_ID = "image_enhance_anim_model_id";
+    public static final String DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID = EnhanceConfig.DEFAULT_ANIM_MODEL_ID;
+
+    @NonNull
+    public static String getImageEnhanceAnimModelId() {
+        String raw = getString(KEY_IMAGE_ENHANCE_ANIM_MODEL_ID, DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID);
+        if (raw == null) {
+            return DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID;
+        }
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID : trimmed;
+    }
+
+    public static void putImageEnhanceAnimModelId(@Nullable String value) {
+        String clean = value == null ? DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID : value.trim();
+        if (clean.isEmpty()) {
+            clean = DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID;
+        }
+        putString(KEY_IMAGE_ENHANCE_ANIM_MODEL_ID, clean);
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_SCALE_MODE = "image_enhance_scale_mode";
+    public static final String DEFAULT_IMAGE_ENHANCE_SCALE_MODE = EnhanceConfig.SCALE_MODE_AUTO;
+
+    @NonNull
+    public static String getImageEnhanceScaleMode() {
+        return EnhanceConfig.normalizeScaleMode(
+                getString(KEY_IMAGE_ENHANCE_SCALE_MODE, DEFAULT_IMAGE_ENHANCE_SCALE_MODE)
+        );
+    }
+
+    public static void putImageEnhanceScaleMode(@Nullable String value) {
+        putString(KEY_IMAGE_ENHANCE_SCALE_MODE, EnhanceConfig.normalizeScaleMode(value));
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_SHOW_BADGE = "image_enhance_show_badge";
+    public static final boolean DEFAULT_IMAGE_ENHANCE_SHOW_BADGE = true;
+
+    public static boolean getImageEnhanceShowBadge() {
+        return getBoolean(KEY_IMAGE_ENHANCE_SHOW_BADGE, DEFAULT_IMAGE_ENHANCE_SHOW_BADGE);
+    }
+
+    public static void putImageEnhanceShowBadge(boolean value) {
+        putBoolean(KEY_IMAGE_ENHANCE_SHOW_BADGE, value);
+        syncImageEnhanceConfig();
+    }
+
+    public static final String KEY_IMAGE_ENHANCE_SHOW_BADGE_MODEL = "image_enhance_show_badge_model";
+    public static final boolean DEFAULT_IMAGE_ENHANCE_SHOW_BADGE_MODEL = false;
+
+    public static boolean getImageEnhanceShowBadgeModel() {
+        return getBoolean(KEY_IMAGE_ENHANCE_SHOW_BADGE_MODEL, DEFAULT_IMAGE_ENHANCE_SHOW_BADGE_MODEL);
+    }
+
+    public static void putImageEnhanceShowBadgeModel(boolean value) {
+        putBoolean(KEY_IMAGE_ENHANCE_SHOW_BADGE_MODEL, value);
+        syncImageEnhanceConfig();
+    }
+
     public static final String KEY_IMAGE_ENHANCE_PERF_MODE = "image_enhance_perf_mode";
     public static final String DEFAULT_IMAGE_ENHANCE_PERF_MODE = EnhanceConfig.PERF_MODE_BURST;
 
@@ -859,7 +920,11 @@ public class Settings {
                 getImageEnhanceSkipHighResThreshold(),
                 EnhanceConfig.DEFAULT_MAX_OUTPUT_PIXELS,
                 EnhanceConfig.DEFAULT_MAX_OUTPUT_SIDE,
-                getImageEnhancePreloadCount()
+                getImageEnhancePreloadCount(),
+                getImageEnhanceAnimModelId(),
+                getImageEnhanceScaleMode(),
+                getImageEnhanceShowBadge(),
+                getImageEnhanceShowBadgeModel()
         ).normalized();
     }
 
@@ -877,9 +942,11 @@ public class Settings {
         if (deleted) {
             if (modelId.equals(getImageEnhanceModelId())) {
                 putImageEnhanceModelId(DEFAULT_IMAGE_ENHANCE_MODEL_ID);
-            } else {
-                syncImageEnhanceConfig();
             }
+            if (modelId.equals(getImageEnhanceAnimModelId())) {
+                putImageEnhanceAnimModelId(DEFAULT_IMAGE_ENHANCE_ANIM_MODEL_ID);
+            }
+            syncImageEnhanceConfig();
         }
         return deleted;
     }

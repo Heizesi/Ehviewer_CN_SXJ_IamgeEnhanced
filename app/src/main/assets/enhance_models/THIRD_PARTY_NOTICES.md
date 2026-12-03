@@ -1,57 +1,62 @@
-# Third-Party Model Weights & Notices (`enhance_models`)
+# Third-Party Notices for Built-in Super-Resolution Models
 
-EhViewer bundles the following pre-trained neural super-resolution model weights converted to ONNX format (`[1, 3, 256, 256] -> [1, 3, 512, 512]`).
+All `.onnx` models under `app/src/main/assets/enhance_models/` are converted directly
+from upstream public PyTorch checkpoints into standard static-shape ONNX models
+(`input: [1, 3, T, T]` float32 `[0, 1]`, `output: [1, 3, s*T, s*T]` float32 `[0, 1]`).
 
----
+## AnimeVideo v3 (BSD-3-Clause)
 
-## 1. `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`)
+- Author / Upstream: Xintao Wang (xinntao/Real-ESRGAN)
+- Homepage: https://github.com/xinntao/Real-ESRGAN
+- Source URL: `https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth`
 
-- **Upstream Project**: Real-ESRGAN (`xinntao/Real-ESRGAN`)
-- **Source Release**: <https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0> (`realesr-animevideov3.pth`)
-- **Export Note**: Technical conversion to static ONNX with a trailing `AvgPool2d(2, 2)` downsample to match the fixed 2x contract (consistent with upstream `realesr-animevideov3-x2` usage).
-- **License**: **BSD-3-Clause**
+## Real-CUGAN Conservative (MIT)
 
-```text
-BSD 3-Clause License
+- Author / Upstream: bilibili / ailab
+- Homepage: https://github.com/bilibili/ailab/tree/main/Real-CUGAN
+- Source URL: `https://huggingface.co/spaces/ASesYusuf1/r44alc6g4n/resolve/a6d817d217ae0e14c8caf6d4eae764f32ca434d0/weights_v3/up2x-latest-conservative.pth`
 
-Copyright (c) 2021, Xintao Wang
-All rights reserved.
+## APISR RRDB (MIT)
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
+- Author / Upstream: Boyang Wang et al. (Kiteretsu77)
+- Homepage: https://github.com/Kiteretsu77/APISR
+- Source URL: `https://github.com/Kiteretsu77/APISR/releases/download/v0.1.0/2x_APISR_RRDB_GAN_generator.pth`
 
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
+## Real-ESRGAN Anime 6B (BSD-3-Clause)
 
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
+- Author / Upstream: Xintao Wang (xinntao/Real-ESRGAN)
+- Homepage: https://github.com/xinntao/Real-ESRGAN
+- Source URL: `https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth`
 
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
+## AnimeJaNai Compact (CC-BY-NC-SA-4.0)
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
+- Author / Upstream: the-database (mpv-AnimeJaNai)
+- Homepage: https://github.com/the-database/mpv-upscale-2x_animejanai
+- Source URL: `https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip`
 
----
+## AnimeJaNai UltraCompact (CC-BY-NC-SA-4.0)
 
-## 2. `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`)
+- Author / Upstream: the-database (mpv-AnimeJaNai)
+- Homepage: https://github.com/the-database/mpv-upscale-2x_animejanai
+- Source URL: `https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip`
 
-- **Upstream Project**: `mpv-AnimeJaNai` / `2x_AnimeJaNai_HD_V3_Compact` (`the-database`)
-- **Source Release**: <https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.0.0> (`2x_AnimeJaNai_HD_V3_ModelsOnly.zip`)
-- **License**: **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC-BY-NC-SA-4.0)**
-- **Full License Text**: <https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode>
-- **Attribution & Terms Notice**:
-  - Attributed to `the-database` (<https://github.com/the-database/mpv-AnimeJaNai>).
-  - Licensed for **NonCommercial** use only; any redistribution or adapted material derived from this model must preserve attribution and share under `CC-BY-NC-SA-4.0`.
-  - Only technical format conversion from PyTorch `.pth` to static FP32 `.onnx` (no retraining or weight alteration) was performed.
+## AnimeJaNai SuperUltra (CC-BY-NC-SA-4.0)
+
+- Author / Upstream: the-database (mpv-AnimeJaNai)
+- Homepage: https://github.com/the-database/mpv-upscale-2x_animejanai
+- Source URL: `https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip`
+
+## Model Artifact Inventory
+
+- `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`): scale=2x, tile=256, overlap=16, size=2498231 bytes, sha256=`9d1b1d97cd1ceff73f1089f26701ecf3ff6f075cc1260027dcec447e3469b1f8`
+- `realesr_animevideov3_x3.onnx` (`realesr_animevideov3_x3`): scale=3x, tile=192, overlap=12, size=2498603 bytes, sha256=`fc0306e249fcef53e064c755b6f8c3703ff1fe51773d072595d5efe1d05d7180`
+- `realesr_animevideov3_x4.onnx` (`realesr_animevideov3_x4`): scale=4x, tile=128, overlap=12, size=2495505 bytes, sha256=`f234b1ba205503076c5e4f6e318e685cd8d742e16bd1f850b5542329d3df155f`
+- `realcugan_conservative_x2.onnx` (`realcugan_conservative_x2`): scale=2x, tile=256, overlap=16, size=5165415 bytes, sha256=`9d1375aa372609a94385a8bd50ef35e367fd51989fcdea186460e0617662c247`
+- `realcugan_conservative_x3.onnx` (`realcugan_conservative_x3`): scale=3x, tile=192, overlap=12, size=5172315 bytes, sha256=`2cc71fc17dbb29db7da1d265841b62c563c22254ae5dcaf565b3bd704452756a`
+- `realcugan_conservative_x4.onnx` (`realcugan_conservative_x4`): scale=4x, tile=128, overlap=12, size=5655842 bytes, sha256=`ece0c99d8a9d4e29f0a5b66c4e5b1d6519cdce7cb0ac02301c624121b92fa2bb`
+- `apisr_rrdb_x2.onnx` (`apisr_rrdb_x2`): scale=2x, tile=256, overlap=16, size=18005077 bytes, sha256=`be7d722d162e58926892ad94e060b8344e28d88830413c98597cb195d073ba6e`
+- `apisr_rrdb_x4.onnx` (`apisr_rrdb_x4`): scale=4x, tile=128, overlap=12, size=17983694 bytes, sha256=`f4d25d0eb1d4ebb4575d799cd813b230867b23ced4283905f16539258ead3c99`
+- `realesrgan_anime_6b_x4.onnx` (`realesrgan_anime_6b_x4`): scale=4x, tile=128, overlap=12, size=17983694 bytes, sha256=`b7ea666a91a61a7237c4291b871dac7819373b2211ff82a86c522f24387d3e54`
+- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=2412415 bytes, sha256=`52cf3b11d7ce844b0321906d94a08f97d769e668f035fe36dd5b38a50a3bc9d4`
+- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=1224796 bytes, sha256=`23739d907d6fa9d4b0bb3b3a07a1d877c33e61bb5b9f83024e5a8832c20c290a`
+- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=186518 bytes, sha256=`106885b68ce28fcac9135f2eb290180e1efa7c7844f658f5fee74f688d13fb7f`

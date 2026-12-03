@@ -82,15 +82,22 @@ object NativeTileBridge {
         val tileSize: Int,
         val overlapOut: Int,
         maxOutputWidth: Int,
+        val scale: Int = EnhanceConfig.FIXED_SCALE,
+        val rawNativeScale: Int = scale,
     ) : Closeable {
-        val tileOutSize: Int = tileSize * EnhanceConfig.FIXED_SCALE
+        val tileOutSize: Int = tileSize * scale
+        val rawTileOutSize: Int = tileSize * rawNativeScale
         val inputByteCount: Int = tileSize * tileSize * 3 * 4
         val outputByteCount: Int = tileOutSize * tileOutSize * 3 * 4
+        val rawOutputByteCount: Int = rawTileOutSize * rawTileOutSize * 3 * 4
 
         val inputByteBuffer: ByteBuffer =
             ByteBuffer.allocateDirect(inputByteCount).order(ByteOrder.nativeOrder())
         val outputByteBuffer: ByteBuffer =
             ByteBuffer.allocateDirect(outputByteCount).order(ByteOrder.nativeOrder())
+        val modelOutputByteBuffer: ByteBuffer =
+            if (rawNativeScale == scale) outputByteBuffer
+            else ByteBuffer.allocateDirect(rawOutputByteCount).order(ByteOrder.nativeOrder())
 
         @Volatile
         private var stripHandle: Long = 0L
@@ -129,6 +136,19 @@ object NativeTileBridge {
                 srcY = srcY,
                 tileSize = tileSize,
                 unpremultiplyAlpha = unpremultiplyAlpha,
+            )
+        }
+
+        fun resampleModelOutputToOutputIfNeeded(): Boolean {
+            if (rawNativeScale == scale) {
+                return true
+            }
+            ensureLoaded()
+            return nativeResampleTilePlanarChw(
+                srcByteBuffer = modelOutputByteBuffer,
+                srcTileOutSize = rawTileOutSize,
+                dstByteBuffer = outputByteBuffer,
+                dstTileOutSize = tileOutSize,
             )
         }
 
@@ -342,5 +362,13 @@ object NativeTileBridge {
         isLastInRow: Boolean,
         applyAlphaFromSrc: Boolean,
         stripHandle: Long,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeResampleTilePlanarChw(
+        srcByteBuffer: ByteBuffer,
+        srcTileOutSize: Int,
+        dstByteBuffer: ByteBuffer,
+        dstTileOutSize: Int,
     ): Boolean
 }

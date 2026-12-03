@@ -129,10 +129,12 @@ inline uint8_t sampleBilinearAlpha(
         int srcWidth,
         int srcHeight,
         int dstX,
-        int dstY) {
-    // Map 2x output pixel center (dstX + 0.5, dstY + 0.5) back to source pixel coords.
-    float fx = 0.5f * static_cast<float>(dstX) - 0.25f;
-    float fy = 0.5f * static_cast<float>(dstY) - 0.25f;
+        int dstY,
+        float invScaleX = 0.5f,
+        float invScaleY = 0.5f) {
+    // Map output pixel center (dstX + 0.5, dstY + 0.5) back to source pixel coords.
+    float fx = (static_cast<float>(dstX) + 0.5f) * invScaleX - 0.5f;
+    float fy = (static_cast<float>(dstY) + 0.5f) * invScaleY - 0.5f;
     if (fx < 0.0f) fx = 0.0f;
     if (fy < 0.0f) fy = 0.0f;
     const float maxFx = static_cast<float>(srcWidth - 1);
@@ -172,7 +174,9 @@ inline void blendWeightedPixelToDst(
         int srcImgW,
         int srcImgH,
         int dstXGlobal,
-        int dstYGlobal) {
+        int dstYGlobal,
+        float invScaleX = 0.5f,
+        float invScaleY = 0.5f) {
     if (vW <= 0.0f) {
         return;
     }
@@ -191,7 +195,7 @@ inline void blendWeightedPixelToDst(
     }
 
     const uint8_t aNew = sampleBilinearAlpha(
-            srcBase, srcStride, srcImgW, srcImgH, dstXGlobal, dstYGlobal);
+            srcBase, srcStride, srcImgW, srcImgH, dstXGlobal, dstYGlobal, invScaleX, invScaleY);
     const int aOut = clampInt(
             static_cast<int>(
                     oneMinusW * static_cast<float>(outPx[3]) + wClamped * static_cast<float>(aNew) + 0.5f),
@@ -560,8 +564,10 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
                     outPx[2] = floatToUint8(vb);
                     outPx[3] = 255;
                 } else {
+                    const float invScaleX = static_cast<float>(srcImgW) / static_cast<float>(dstW);
+                    const float invScaleY = static_cast<float>(srcImgH) / static_cast<float>(dstH);
                     const uint8_t aOut = sampleBilinearAlpha(
-                            srcBase, srcStride, srcImgW, srcImgH, dstX + xLocal, dstY + r);
+                            srcBase, srcStride, srcImgW, srcImgH, dstX + xLocal, dstY + r, invScaleX, invScaleY);
                     if (aOut == 0) {
                         outPx[0] = 0;
                         outPx[1] = 0;
@@ -696,6 +702,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
     const int srcImgH = static_cast<int>(srcInfo.height);
     const uint32_t srcStride = srcInfo.stride;
     const uint32_t dstStride = dstInfo.stride;
+    const float invScaleX = (applyAlphaFromSrc == JNI_TRUE && dstW > 0)
+            ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
+            : 0.5f;
+    const float invScaleY = (applyAlphaFromSrc == JNI_TRUE && dstH > 0)
+            ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
+            : 0.5f;
     const float invOverlap = overlapOut > 0 ? (1.0f / static_cast<float>(overlapOut)) : 0.0f;
 
     for (int r = 0; r < validH; ++r) {
@@ -745,7 +757,9 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
                     srcImgW,
                     srcImgH,
                     dstX + x,
-                    dstY + r);
+                    dstY + r,
+                    invScaleX,
+                    invScaleY);
         }
     }
 
@@ -890,6 +904,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
     const int srcImgH = static_cast<int>(srcInfo.height);
     const uint32_t srcStride = srcInfo.stride;
     const uint32_t dstStride = dstInfo.stride;
+    const float invScaleX = (applyAlphaFromSrc == JNI_TRUE && dstW > 0)
+            ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
+            : 0.5f;
+    const float invScaleY = (applyAlphaFromSrc == JNI_TRUE && dstH > 0)
+            ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
+            : 0.5f;
     const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
     const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
 
@@ -979,7 +999,9 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
                             srcImgW,
                             srcImgH,
                             dstX + xLocal,
-                            dstY + r);
+                            dstY + r,
+                            invScaleX,
+                            invScaleY);
                 } else {
                     const size_t bIdx = static_cast<size_t>(xLocal) * 4U;
                     nextBottomRow4[bIdx + 0U] = vR;
@@ -1060,7 +1082,9 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
                             srcImgW,
                             srcImgH,
                             dstX + xLocal,
-                            dstY + r);
+                            dstY + r,
+                            invScaleX,
+                            invScaleY);
                 }
             }
         }
@@ -1091,6 +1115,105 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
     AndroidBitmap_unlockPixels(env, dstBitmap);
     if (srcLocked) {
         AndroidBitmap_unlockPixels(env, srcBitmap);
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResampleTilePlanarChw(
+        JNIEnv *env,
+        jclass,
+        jobject srcByteBuffer,
+        jint srcTileOutSize,
+        jobject dstByteBuffer,
+        jint dstTileOutSize) {
+    if (srcByteBuffer == nullptr || dstByteBuffer == nullptr ||
+        srcTileOutSize <= 0 || dstTileOutSize <= 0) {
+        return JNI_FALSE;
+    }
+
+    const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
+    void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
+    const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
+    const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
+    const jlong srcBytes =
+            static_cast<jlong>(srcTileOutSize) * static_cast<jlong>(srcTileOutSize) * 3LL * static_cast<jlong>(sizeof(float));
+    const jlong dstBytes =
+            static_cast<jlong>(dstTileOutSize) * static_cast<jlong>(dstTileOutSize) * 3LL * static_cast<jlong>(sizeof(float));
+    if (srcRaw == nullptr || dstRaw == nullptr || srcCapacity < srcBytes || dstCapacity < dstBytes) {
+        return JNI_FALSE;
+    }
+
+    const auto *src = static_cast<const float *>(srcRaw);
+    auto *dst = static_cast<float *>(dstRaw);
+    const size_t srcPlane = static_cast<size_t>(srcTileOutSize) * static_cast<size_t>(srcTileOutSize);
+    const size_t dstPlane = static_cast<size_t>(dstTileOutSize) * static_cast<size_t>(dstTileOutSize);
+
+    if (srcTileOutSize == dstTileOutSize) {
+        if (src != dst) {
+            std::copy(src, src + srcPlane * 3U, dst);
+        }
+        return JNI_TRUE;
+    }
+
+    if (src == dst) {
+        return JNI_FALSE;
+    }
+
+    // Exact 2x2 box average when downsampling 4x -> 2x.
+    if (srcTileOutSize == dstTileOutSize * 2) {
+        for (int c = 0; c < 3; ++c) {
+            const float *sp = src + static_cast<size_t>(c) * srcPlane;
+            float *dp = dst + static_cast<size_t>(c) * dstPlane;
+            for (int y = 0; y < dstTileOutSize; ++y) {
+                const float *r0 = sp + static_cast<size_t>(y * 2) * static_cast<size_t>(srcTileOutSize);
+                const float *r1 = r0 + static_cast<size_t>(srcTileOutSize);
+                float *dr = dp + static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize);
+                for (int x = 0; x < dstTileOutSize; ++x) {
+                    const int sx = x * 2;
+                    dr[x] = 0.25f * (r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1]);
+                }
+            }
+        }
+        return JNI_TRUE;
+    }
+
+    const float ratio = static_cast<float>(srcTileOutSize) / static_cast<float>(dstTileOutSize);
+    std::vector<int> x0Lut(static_cast<size_t>(dstTileOutSize));
+    std::vector<int> x1Lut(static_cast<size_t>(dstTileOutSize));
+    std::vector<float> wxLut(static_cast<size_t>(dstTileOutSize));
+    for (int x = 0; x < dstTileOutSize; ++x) {
+        float fx = (static_cast<float>(x) + 0.5f) * ratio - 0.5f;
+        fx = std::max(0.0f, std::min(fx, static_cast<float>(srcTileOutSize - 1)));
+        const int x0 = static_cast<int>(fx);
+        const int x1 = std::min(x0 + 1, srcTileOutSize - 1);
+        x0Lut[static_cast<size_t>(x)] = x0;
+        x1Lut[static_cast<size_t>(x)] = x1;
+        wxLut[static_cast<size_t>(x)] = fx - static_cast<float>(x0);
+    }
+
+    for (int c = 0; c < 3; ++c) {
+        const float *sp = src + static_cast<size_t>(c) * srcPlane;
+        float *dp = dst + static_cast<size_t>(c) * dstPlane;
+        for (int y = 0; y < dstTileOutSize; ++y) {
+            float fy = (static_cast<float>(y) + 0.5f) * ratio - 0.5f;
+            fy = std::max(0.0f, std::min(fy, static_cast<float>(srcTileOutSize - 1)));
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(y0 + 1, srcTileOutSize - 1);
+            const float wy = fy - static_cast<float>(y0);
+
+            const float *r0 = sp + static_cast<size_t>(y0) * static_cast<size_t>(srcTileOutSize);
+            const float *r1 = sp + static_cast<size_t>(y1) * static_cast<size_t>(srcTileOutSize);
+            float *dr = dp + static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize);
+            for (int x = 0; x < dstTileOutSize; ++x) {
+                const int x0 = x0Lut[static_cast<size_t>(x)];
+                const int x1 = x1Lut[static_cast<size_t>(x)];
+                const float wx = wxLut[static_cast<size_t>(x)];
+                const float top = r0[x0] + (r0[x1] - r0[x0]) * wx;
+                const float bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
+                dr[x] = top + (bot - top) * wy;
+            }
+        }
     }
     return JNI_TRUE;
 }

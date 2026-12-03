@@ -1,6 +1,6 @@
 # AGENTS.md — EhViewer Image Enhanced Workspace Guide
 
-本仓库基于 `Ehviewer_CN_SXJ`（分支 `BiLi_PC_Gamer`）fork，目标是在不破坏既有浏览、下载、本地归档阅读能力的前提下，为阅读器增加**端侧 2× 画面清晰度增强（主 NPU 在线推理）**能力。
+本仓库基于 `Ehviewer_CN_SXJ`（分支 `BiLi_PC_Gamer`）fork，目标是在不破坏既有浏览、下载、本地归档阅读能力的前提下，为阅读器与下载库增加**端侧 2×–4× 画面清晰度增强（主 NPU 在线/离线推理）**能力。
 
 ---
 
@@ -25,24 +25,25 @@
 
 以下 6 条为已锁定的产品与架构决策，除非用户明确变更，**不得违背**：
 
-1. **固定 2× 放大**：模型与管线统一采用固定 2× 超分倍率，不做任意动态倍率切换。
-2. **主 NPU 推理**：首选 Qualcomm Hexagon NPU（骁龙 8 Elite / Hexagon v79），经由 **ONNX Runtime + QNN Execution Provider (`libQnnHtp.so`)** 执行，并支持 `QNN HTP (NPU) → QNN GPU → ORT CPU` 自动降级。
-3. **禁止离线芯片预编译（保持可迁移性）**：统一分发和加载**标准静态 Shape `.onnx` 模型**，不提交芯片绑定的预编译 `.dlc/.bin`；端侧通过 ORT QNN `ep.context_enable=1` 在首次运行时在线编译并缓存到本地私有目录。
-4. **模型可选**：所有内置/外部导入模型遵循统一 `.onnx` 输入输出契约，用户可在设置及阅读器快捷菜单中切换模型。
-5. **不做文字框检测**：不引入 OCR / DBNet 等文字检测与图文分区流水线；通过挑选对细笔画保守的 2× 二次元超分模型（如 `realesr-animevideov3-x2`、`2x-AnimeJaNai`、`Real-CUGAN conservative`）与 FP16 推理保障文字清晰度。
-6. **在线处理**：阅读过程中实时在线触发，采用**原图先显 + 后台 NPU 增强 + GL 原地无缝热替换**，不得阻塞翻页或导致缩放/滚动跳动。
+1. **智能自适应多倍率（`Auto 2×–4×` + 手动 `2× / 3× / 4×`）**：模型与管线统一采用 `Auto（2×–4×）` 或手动固定 `2× / 3× / 4×` 倍率，静态图与动图共用统一倍率策略与防 OOM 降级上限（不做任意浮点滑块倍率）。
+2. **主 NPU 推理**：首选 Qualcomm Hexagon NPU（骁龙 8 Elite / Hexagon v79），经由 **ONNX Runtime + QNN Execution Provider (`libQnnHtp.so`)** 执行，并支持 `QNN HTP (NPU) → QNN GPU → ORT CPU` 自动降级；`OrtQnnUpscaler` 通过 2-Slot LRU 会话缓存分别复用静图/动图模型会话。
+3. **禁止离线芯片预编译（保持可迁移性）**：统一分发和加载**标准静态 Shape `.onnx` 模型**（全部节点输入/输出/value_info 张量秩须 `<= 5` 以避免 QNN `ComposeGraph` 6007 报错，如 `export_sr_2x.py` 将 6D `PixelUnshuffle` 重写为 4D 跨步卷积），不提交芯片绑定的预编译 `.dlc/.bin`；端侧通过 ORT QNN `ep.context_enable=1` 在首次运行时在线编译并缓存到本地私有目录。
+4. **静/动图模型独立可选**：所有内置/外部导入模型遵循统一 `.onnx` 输入输出契约，用户可在设置及阅读器快捷菜单中分别为静态图（`modelId`）与动图（`animatedModelId`）切换模型；旧版 spec ID 需在配置更新与调度判旧阶段统一归一化为家族 ID（`EnhanceModelRegistry.normalizeFamilyOrModelId`）。
+5. **不做文字框检测**：不引入 OCR / DBNet 等文字检测与图文分区流水线；通过挑选对细笔画保守的二次元超分模型（如 `AnimeVideo v3`、`Real-CUGAN 保守版`、`APISR RRDB`、`AnimeJaNai` 系列）与 FP16 推理保障文字清晰度。
+6. **在线无感替换 + 离线批量增强**：阅读时采用**原图先显 + 后台 NPU 增强 + GL 原地无缝热替换**（可选显示右上角 `@id/enhance_badge` 倍率与模型名称），不得阻塞翻页或导致缩放/滚动跳动；同时支持在下载页长按发起离线批量超分并在侧边栏**超分区**管理/零重算直读与隔离删除产物（`ehviewer_enhanced/`）。
 
 ---
 
 ## 3. 代码库关键工程规范与防踩坑清单
 
 - **统一拦截层**：所有阅读源（在线 `EhGalleryProvider`、本地目录 `DirGalleryProvider`、压缩包 `ArchiveGalleryProvider`）均继承自 `com.hippo.lib.glgallery.GalleryProvider` 并汇流至 `notifyPageSucceed(int, Image)`。增强管线应从 `GalleryProvider` 统一接入，避免在三个 Provider 中重复拷贝逻辑。
-- **动图流式时序超分与 OOM 保护**：按用户明确变更，多帧动图（GIF / Animated WebP，含本地压缩包内动图流）与静态图同样执行固定 2× 增强及一致的 `preloadCount` 向后预超分策略；动图通过原生流式解码/编码（`sr_anim.cpp` 复用 `gif/dgif_lib.c` + `libwebp` 并以 `-O3` 编译持久 `WebPPicture` 增量区域编码）结合视频编码思想（`TemporalFrameAnalyzer`：`8×8` 格式自适应抗抖动块差分、`ReferenceFrameRing` `≤ 48 MiB` `K ≤ 4` 黄金+近期参考环、`GME` 整数平移补偿、跨缝单块动态 `ROI` 及 `sr_tile.cpp` 2D 单位分解局部网格融合），输出 2× Animated WebP 写入 `EnhanceDiskCache`（多帧容器字节上限 `MAX_ANIMATED_SOURCE_BYTES = 64 MiB` 与静态 `10 MiB` `MAX_UNSCALED_SOURCE_BYTES` 分离，同时受单帧 `64 MB` / `8192px`、`MAX_ANIMATED_FRAMES = 180` 及累计输出像素 `240M` 防线保护）。`GalleryProvider.ImageCache` 必须落实源图尺寸/像素安全阈值，防止 2× 后单页膨胀引发频繁驱逐或 OOM。
+- **动图流式时序超分与 OOM 保护**：多帧动图（GIF / Animated WebP，含本地压缩包内动图流）与静态图遵循统一的倍率配置（含 2× 模型的 TwoPass2× 4× 路径）及 `preloadCount` 向后预超分策略；动图通过原生流式解码/编码（`sr_anim.cpp` 复用 `gif/dgif_lib.c` + `libwebp` 并以 `-O3` 编译持久 `WebPPicture` 增量区域编码）结合视频编码思想（`TemporalFrameAnalyzer`：`8×8` 格式自适应抗抖动块差分、`ReferenceFrameRing` `≤ 48 MiB` `K ≤ 4` 黄金+近期参考环、`GME` 整数平移补偿、跨缝单块动态 `ROI` 及 `sr_tile.cpp` 2D 单位分解局部网格融合），输出增强版 Animated WebP 写入 `EnhanceDiskCache`（多帧容器字节上限 `MAX_ANIMATED_SOURCE_BYTES = 64 MiB` 与静态 `10 MiB` `MAX_UNSCALED_SOURCE_BYTES` 分离，同时受单帧 `64 MB` / `8192px`、`MAX_ANIMATED_FRAMES = 180` 及累计输出像素 `240M` 防线保护）。`GalleryProvider.ImageCache` 必须落实源图尺寸/像素安全阈值，防止放大后单页膨胀引发频繁驱逐或 OOM。
 - **GL 原地替换不得重置阅读状态**：`ImageView.setImageTexture()` 默认会触发 300ms 淡入动画并重置 `mScaleOffsetDirty`（清空用户缩放与偏移）。热替换增强图必须走专用的原地替换路径，保持屏幕显示区域 `mDst` 不变。
 - **16KB 页对齐**：任何新增 C/C++ 代码编入 `libehviewer.so` 或新增 `.so` 均须保留 `-Wl,-z,max-page-size=16384`，并核查第三方 AAR 内的 native 库对齐情况。
 - **Native 打包与 ABI 策略**：本 fork 仅构建 **`arm64-v8a`**（修改 `app/build.gradle` 的 `abiFilters "arm64-v8a"`），以匹配骁龙 8 Elite 与 QNN HTP 64 位原生库；运行时仍须按 `QNN HTP (NPU) → QNN GPU → ORT CPU` 降级兼容非高通 arm64 设备，且需注入 `ADSP_LIBRARY_PATH` 并保障原生库落盘可读。
-- **内置与外置模型**：APK 默认内置 2 个轻量 2× 模型（`realesr-animevideov3-x2` + `2x-AnimeJaNai Compact`），并支持通过 SAF 导入外部标准静态 Shape 2× `.onnx`。
-- **高清原图默认策略**：默认对所有未超 64 MB 输出防 OOM 硬上限的静态图执行固定 2× 增强；设置页提供可选的 `短边 ≥ 1080px / 1440px 自动跳过` 省电档位。
+- **内置与外置模型**：APK 默认内置 7 大模型家族共 12 个轻量/高画质 `.onnx` 模型（`AnimeVideo v3` 2×/3×/4×、`Real-CUGAN 保守版` 2×/3×/4×、`APISR RRDB` 2×/4×、`Real-ESRGAN Anime 6B` 4×、`AnimeJaNai Compact / UltraCompact / SuperUltraCompact` 2×），并支持通过 SAF 导入外部标准静态 Shape `.onnx`。
+- **离线批量超分与超分区隔离**：`OfflineEnhanceManager` / `OfflineEnhanceService` 将离线超分产物与 `enhance_meta.json` 写入下载目录下的 `ehviewer_enhanced/` 子目录；阅读与删除产物均严禁修改或误删原始下载画廊与原图文件。
+- **高清原图默认策略**：默认开启 **智能自适应（`auto`）** 并按防 OOM 像素硬上限自动选择或降级倍率；设置页同时提供可选的 `短边 ≥ 1080px / 1440px 自动跳过` 省电档位。
 - **本地化资源**：默认 `app/src/main/res/values/strings.xml` 为英文，`values-zh-rCN/strings.xml` 为简体中文，新增文案至少同步维护这两份文件。
 - **保护既有功能**：不得修改下载保存原图（`GalleryProvider2.save`）、Cookie/代理、爬虫解析、数据库 Schema 等无关模块。
 

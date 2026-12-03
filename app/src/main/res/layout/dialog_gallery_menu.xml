@@ -241,24 +241,90 @@
             android:id="@+id/image_enhance_model_row"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal">
+            android:orientation="vertical">
 
-            <TextView
-                android:layout_width="0dp"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_gravity="center_vertical"
-                android:layout_weight="1"
-                android:text="@string/settings_read_image_enhance_model"
-                android:textColor="?android:attr/textColorPrimary" />
+                android:orientation="horizontal">
 
-            <com.hippo.widget.CuteSpinner
-                android:id="@+id/image_enhance_model"
-                android:layout_width="0dp"
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_vertical"
+                    android:layout_weight="1"
+                    android:text="@string/settings_read_image_enhance_model"
+                    android:textColor="?android:attr/textColorPrimary" />
+
+                <com.hippo.widget.CuteSpinner
+                    android:id="@+id/image_enhance_model"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_vertical"
+                    android:layout_weight="2" />
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_gravity="center_vertical"
-                android:layout_weight="2" />
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_vertical"
+                    android:layout_weight="1"
+                    android:text="@string/gallery_menu_image_enhance_anim_model"
+                    android:textColor="?android:attr/textColorPrimary" />
+
+                <com.hippo.widget.CuteSpinner
+                    android:id="@+id/image_enhance_anim_model"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_vertical"
+                    android:layout_weight="2" />
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_vertical"
+                    android:layout_weight="1"
+                    android:text="@string/gallery_menu_image_enhance_scale"
+                    android:textColor="?android:attr/textColorPrimary" />
+
+                <com.hippo.widget.CuteSpinner
+                    android:id="@+id/image_enhance_scale_mode"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_vertical"
+                    android:layout_weight="2"
+                    android:entries="@array/image_enhance_scale_mode_entries" />
+
+            </LinearLayout>
 
         </LinearLayout>
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/image_enhance_show_badge"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/gallery_menu_image_enhance_show_badge"
+            android:textColor="?android:attr/textColorPrimary" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/image_enhance_show_badge_model"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/gallery_menu_image_enhance_show_badge_model"
+            android:textColor="?android:attr/textColorPrimary" />
 
     </LinearLayout>
 </com.hippo.widget.IndicatingScrollView>

@@ -219,6 +219,7 @@ public class ImageWrapper {
     private final Image mImage;
     @Nullable
     private final String mEnhancedModelId;
+    private final int mEnhancedScale;
     private final Rect mCut;
     private int mReferences;
 
@@ -228,7 +229,7 @@ public class ImageWrapper {
      * @param image the image should not be obtained or recycled.
      */
     public ImageWrapper(@NonNull Image image) {
-        this(image, null);
+        this(image, null, 1);
     }
 
     /**
@@ -238,14 +239,26 @@ public class ImageWrapper {
      * @param enhancedModelId ID of the model that produced this image, or {@code null} for original.
      */
     public ImageWrapper(@NonNull Image image, @Nullable String enhancedModelId) {
+        this(image, enhancedModelId, enhancedModelId != null ? com.hippo.ehviewer.enhance.EnhanceConfig.FIXED_SCALE : 1);
+    }
+
+    /**
+     * Create ImageWrapper with enhancement provenance metadata and explicit scale factor.
+     */
+    public ImageWrapper(@NonNull Image image, @Nullable String enhancedModelId, int enhancedScale) {
         mImage = image;
         mEnhancedModelId = enhancedModelId;
+        mEnhancedScale = enhancedModelId != null ? Math.max(2, enhancedScale) : 1;
         mCut = new Rect(0, 0, image.getWidth(), image.getHeight());
     }
 
     @Nullable
     public String getEnhancedModelId() {
         return mEnhancedModelId;
+    }
+
+    public int getEnhancedScale() {
+        return mEnhancedScale;
     }
 
     public boolean isEnhanced() {

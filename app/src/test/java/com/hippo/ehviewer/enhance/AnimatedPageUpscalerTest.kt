@@ -74,7 +74,7 @@ class AnimatedPageUpscalerTest {
             screenHeight = 2400,
             evaluateGuard = { w, h, frameCount, downsampled ->
                 ImageSizeGuard.evaluate(
-                    config = EnhanceConfig(enabled = true),
+                    config = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
                     width = w,
                     height = h,
                     animated = true,
@@ -109,7 +109,7 @@ class AnimatedPageUpscalerTest {
             "g1",
             0,
             "animevideo_v3_x2",
-            EnhanceConfig(enabled = true),
+            EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
             64L * 1024L * 1024L,
         )
         assertNotNull(decoded)
@@ -126,7 +126,7 @@ class AnimatedPageUpscalerTest {
             "g1",
             0,
             "animevideo_v3_x2",
-            EnhanceConfig(enabled = true, skipHighResThreshold = 10),
+            EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X, skipHighResThreshold = 10),
             64L * 1024L * 1024L,
         )
         assertNull(strictDecoded)
@@ -149,7 +149,14 @@ class AnimatedPageUpscalerTest {
             screenWidth = 1080,
             screenHeight = 2400,
             evaluateGuard = { w, h, frameCount, _ ->
-                ImageSizeGuard.evaluate(EnhanceConfig(enabled = true), w, h, true, false, frameCount = frameCount)
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+                    w,
+                    h,
+                    true,
+                    false,
+                    frameCount = frameCount,
+                )
             },
             upscaleFrameSync = { srcBmp, _ ->
                 calls.incrementAndGet()

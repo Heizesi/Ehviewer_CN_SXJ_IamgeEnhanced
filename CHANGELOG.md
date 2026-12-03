@@ -1,0 +1,79 @@
+# Changelog
+
+本文件记录 **EhViewer Enhanced**（基于 [`xiaojieonly/Ehviewer_CN_SXJ`](https://github.com/xiaojieonly/Ehviewer_CN_SXJ) `BiLi_PC_Gamer` 分支定制的端侧 AI 超分增强版）的全部版本变更历史。
+
+上游原版 `Ehviewer_CN_SXJ` 的历史更新记录请参阅 [README.md#changelog](README.md#changelog) 与 [2025年及更早更新日志](feedauthor/year2025-life-broken-down.md)。
+
+---
+
+## [v2.0.2.10-enhance.4] - 2026-12-03
+
+> `versionCode: 115` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.4)
+
+### 新增与增强
+
+- **静态图 / 动图超分模型独立配置**：
+  - 在 **设置 → 阅读** 与阅读器快捷菜单中拆分 `静态图模型`（`modelId`，默认 `animevideo_v3`）与 `动图模型`（`animatedModelId`，默认 `animejanai_ultracompact`）。
+  - 推理层采用 **2-Slot LRU ORT/QNN 会话缓存**，同时常驻静图与动图会话，减少翻页切换开销。
+  - 统一对旧版本遗留偏好中的 spec ID（如 `animevideo_v3_x2`）执行家族 ID 归一化（`EnhanceModelRegistry.normalizeFamilyOrModelId`），避免覆盖升级后 `isEnhanceJobStale` 误丢弃已超分结果。
+- **智能自适应倍率（Auto 2×–4×）与手动多倍率档位**：
+  - 支持 **智能自适应（默认）** 及 **手动固定 `2× / 3× / 4×`** 档位，静态图与动图遵循统一倍率策略与多级防 OOM/像素预算降级。
+  - 对仅含 4× 权重的模型支持原生 2×/3× 重采样回落；对 2× 轻量动图模型支持 TwoPass2× 直出 4×。
+- **内置 7 大模型家族共 12 款静态 Shape `.onnx` 模型**：
+  - 全量打包进 APK（`app/src/main/assets/enhance_models/`，启用 `noCompress += 'onnx'`），涵盖：
+    - `AnimeVideo v3`（2× / 3× / 4×）
+    - `Real-CUGAN 保守版`（2× / 3× / 4×）
+    - `APISR RRDB`（2× / 4×）
+    - `Real-ESRGAN Anime 6B`（4×）
+    - `AnimeJaNai HD V3 Compact` / `UltraCompact` / `SuperUltraCompact`（2×）
+  - 保留 SAF 外部标准静态 Shape `.onnx` 导入支持。
+- **手动离线批量超分与侧边栏「超分区」**：
+  - 在 **下载页** 长按进入多选操作栏，点击 **批量超分**（`@id/fab_enhance`）可选择倍率与静/动图模型并启动前台服务（`OfflineEnhanceService`）后台处理，弹窗实时展示进度并支持一键前往超分区或后台运行。
+  - 超分产物与元数据 `enhance_meta.json` 独立写入下载目录下的 `ehviewer_enhanced/` 子目录，并在侧边栏 **超分区**（`OfflineEnhanceScene`）集中展示管理。
+  - 从超分区打开画廊阅读时由 `DirGalleryProvider` 直出预超分页面与倍率/模型元数据，**零在线 NPU 重算**；在超分区执行删除仅清理 `ehviewer_enhanced/` 产物，原始下载画廊与原图文件完整保留。
+- **阅读器实时超分状态角标**：
+  - 阅读器右上角新增 `@id/enhance_badge`（如 `超分 4×`、`超分 2×`），可在设置与阅读菜单中独立开关角标显示及是否附加具体模型名称（如 `超分 2× · APISR RRDB（手绘细节锐利）`）。
+
+### 修复与兼容性
+
+- **修复高通 QNN HTP / GPU 6D 张量构图失败（错误码 `6007`）**：
+  - PyTorch `nn.PixelUnshuffle(2)` 导出 ONNX 时会生成 `6D Reshape -> Transpose -> Reshape` 子图导致 QNN `ComposeGraph` 失败。在 `tools/export_sr_onnx/export_sr_2x.py` 新增 `rewrite_6d_pixel_unshuffle_to_conv` 与 `MAX_QNN_TENSOR_RANK = 5` 契约校验，将其重写为数值完全等价的 4D 跨步卷积（CPU ORT `max_abs_diff = 0.000e+00`），重导后的 `apisr_rrdb_x2.onnx` 已在骁龙 8 Elite (`SM8750`) `QNN_HTP` 验证通过。
+
+---
+
+## [v2.0.2.10-enhance.3] - 2026-12-03
+
+> `versionCode: 114` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.3)
+
+### 新增与优化
+
+- **视频编码思想动图 2× 时序超分引擎（`TemporalFrameAnalyzer` + `sr_anim.cpp` / `sr_tile.cpp`）**：
+  - 格式自适应 `8×8` 抗抖动块差分，针对 GIF 调色板抖动与 WebP 压缩差异分别设定 `2×2` Quad 均值/峰值判定阈值，仅在真实变化宏块更新锚点像素。
+  - Golden + 近期参考环（`ReferenceFrameRing`，`≤ 48 MiB` 预算、`K ≤ 4`），基于 64 位感知签名实现零 NPU 推理复用（`ReferenceSlotHit`）。
+  - `4× → 1×` 粗精搜索全局整数平移补偿（GME）、跨边界动态单 Tile `ROI` 快路径，以及 4 通道 2D 单位分解局部网格融合（`nativeBlendPartialGridTile`）消除分块接缝。
+- **Native `-O3` 编译与增量脏区编码**：对 `libwebp`、`sr_tile.cpp`、`sr_anim.cpp` 启用 `-O3`，持久复用 `WebPPicture` 仅对脏矩形区域进行增量 Swizzle 与编码。
+- **放宽多帧高清动图容器上限**：新增 `ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES = 64 MiB`，与静态图 `10 MiB` 上限分离，避免 `> 10 MiB` 多帧高清动图在预读或解码阶段被误降采样/跳过。
+
+---
+
+## [v2.0.2.10-enhance.2] - 2026-12-02
+
+> `versionCode: 113` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.2)
+
+### 修复
+
+- **修复主界面自动检查更新启动崩溃（`NumberFormatException: For input string: "10-enhance"`）**：
+  - 重构 `AppHelper.compareVersion`，支持 `-enhance.N`、`-rc.N`、`-alpha/-beta`、`v` 前缀与 `+build` 等分段版本号比较，对 `null` / 空串 / 异常格式兜底。
+- **应用内更新链路切换**：将 `R.array.update_metadata` 指向 `Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced`，加固 `AppUpdater` 与 `UpdateDialog` 异常处理并支持直接跳转发布页或 APK 下载地址。
+
+---
+
+## [v2.0.2.10-enhance.1] - 2026-12-02
+
+> `versionCode: 112` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.1)
+
+### 初始增强版发布
+
+- **端侧 2× NPU 在线超分**：集成 **ONNX Runtime 1.29.0 + Qualcomm QNN Execution Provider (`libQnnHtp.so`)**，支持 `QNN HTP (NPU) -> QNN GPU -> ORT CPU` 自动降级、`ADSP_LIBRARY_PATH` 自动注入与 `ep.context_enable=1` 端侧编译缓存。
+- **GL 原地无缝热替换与向后预超分**：阅读过程采用原图先显 + 后台 NPU 超分 + GL 纹理原地热替换，不重置用户缩放与滚动位置；按 `preloadCount` 向后预超分并持久化至 `EnhanceDiskCache`；内置 `realesr-animevideov3-x2` 与 `2x-AnimeJaNai Compact`，支持 SAF 导入外部 `.onnx`。
+- **独立并存与 16KB 页对齐**：`applicationId = "com.xjs.ehviewer.enhanced"` 与原版 `com.xjs.ehviewer` 同机并存，仅构建 `arm64-v8a` 且所有 Android 原生 `.so` 满足 `0x4000` 16KB 页对齐。

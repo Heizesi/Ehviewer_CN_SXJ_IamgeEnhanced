@@ -212,7 +212,14 @@ class TemporalAnimatedUpscalerTest {
             screenWidth = 1080,
             screenHeight = 2400,
             evaluateGuard = { fw, fh, fc, _ ->
-                ImageSizeGuard.evaluate(EnhanceConfig(enabled = true), fw, fh, true, false, frameCount = fc)
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+                    fw,
+                    fh,
+                    true,
+                    false,
+                    frameCount = fc,
+                )
             },
             upscaleFrameSync = { _, _ -> error("Should use tileUpscaler") },
             isCancelled = { false },
@@ -403,7 +410,14 @@ class TemporalAnimatedUpscalerTest {
             screenWidth = 1080,
             screenHeight = 2400,
             evaluateGuard = { fw, fh, fc, _ ->
-                ImageSizeGuard.evaluate(EnhanceConfig(enabled = true), fw, fh, true, false, frameCount = fc)
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+                    fw,
+                    fh,
+                    true,
+                    false,
+                    frameCount = fc,
+                )
             },
             upscaleFrameSync = { _, _ -> error("Unused") },
             isCancelled = { false },
@@ -457,7 +471,14 @@ class TemporalAnimatedUpscalerTest {
             screenWidth = 1080,
             screenHeight = 2400,
             evaluateGuard = { fw, fh, fc, _ ->
-                ImageSizeGuard.evaluate(EnhanceConfig(enabled = true), fw, fh, true, false, frameCount = fc)
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+                    fw,
+                    fh,
+                    true,
+                    false,
+                    frameCount = fc,
+                )
             },
             upscaleFrameSync = { _, _ -> error("Unused") },
             isCancelled = { cancelFlag.get() },
@@ -466,6 +487,114 @@ class TemporalAnimatedUpscalerTest {
         )
         assertTrue(cancelledOutcome is AnimatedUpscaleOutcome.Cancelled)
         assertEquals(1, upscaler.calls.get())
+    }
+
+    @Test
+    fun temporalPipelineSupports3xMultiScaleGmeRoiAndPartialGrid() {
+        val w = 320
+        val h = 320
+        val base = makePatternPixels(w, h, patchX = -1, patchY = -1, patchColor = 0)
+        // Patch straddling (192, 192) seam for 3x tileSize=192 -> triggers SingleTileRoi at 3x!
+        val modRoi = makePatternPixels(w, h, patchX = 160, patchY = 160, patchColor = Color.rgb(30, 210, 120), patchSize = 64)
+        // Shifted version for GME + partial grid check
+        val shifted = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            base[y.coerceIn(0, h - 1) * w + ((x + 4).coerceAtMost(w - 1))]
+        }
+
+        val spec3x = dummyModelSpec().copy(
+            id = "realesr_animevideov3_x3",
+            familyId = "animevideo_v3",
+            scale = 3,
+            tileSize = 192,
+            overlap = 12,
+        )
+
+        NativeAnimBridge.testGifDecoderHook = {
+            AnimHeader(w, h, 4, loopCount = 0, format = AnimHeader.FORMAT_GIF) to listOf(
+                JvmDecodedFrame(base, 100),
+                JvmDecodedFrame(modRoi, 100),
+                JvmDecodedFrame(shifted, 100),
+                JvmDecodedFrame(base, 100),
+            )
+        }
+
+        val upscaler = FakeTilePageUpscaler()
+        val outcome = AnimatedPageUpscaler.upscale(
+            sourceBytes = buildGifHeader(w, h, 4),
+            defaultModelId = "realesr_animevideov3_x3",
+            checkSourceDownsample = false,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            evaluateGuard = { fw, fh, fc, _ ->
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_3X),
+                    fw,
+                    fh,
+                    animated = true,
+                    wasDownsampled = false,
+                    frameCount = fc,
+                )
+            },
+            upscaleFrameSync = { _, _ -> error("Should use tileUpscaler") },
+            isCancelled = { false },
+            tileUpscaler = upscaler,
+            modelSpec = spec3x,
+            targetScale = 3,
+        )
+
+        assertTrue("Expected Success at 3x but got $outcome", outcome is AnimatedUpscaleOutcome.Success)
+        val ok = outcome as AnimatedUpscaleOutcome.Success
+        assertEquals(960, ok.width)
+        assertEquals(960, ok.height)
+        assertEquals(3, ok.scale)
+        assertEquals(4, ok.encodedFrames)
+        assertEquals("Recurring pose A on frame 3 should hit reference ring", 1, ok.reusedRefFrames)
+        assertTrue("Expected ROI fast-path on frame 1 (${ok.roiFrames})", ok.roiFrames >= 1)
+        assertTrue(
+            "3x temporal reuse must save tiles (${ok.inferredTiles} vs ${ok.baselineTiles})",
+            ok.inferredTiles < ok.baselineTiles,
+        )
+
+        // Direct 3x SingleTileRoi + PartialGridTiles sanity check
+        val ring = ReferenceFrameRing.create(w, h, scale = 3)
+        val baseBmp = bitmapFromArgb(w, h, base)
+        val roiBmp = bitmapFromArgb(w, h, modRoi)
+        val full3x = Bitmap.createBitmap(w * 3, h * 3, Bitmap.Config.ARGB_8888)
+        ring.use {
+            val slot0 = ring.acquireTargetForFullKeyframe()
+            upscaler.upscaleInto(baseBmp, slot0.refOut, FrameExecutionPlan.FullKeyframe(), spec3x, "burst", { false }, targetScale = 3)
+            TemporalFrameAnalyzer.copyOrShiftBitmap(baseBmp, slot0.anchorSrc, 0, 0)
+            slot0.signature = TemporalFrameAnalyzer.computeSignature(baseBmp)
+            slot0.populated = true
+            ring.markLastEmitted(0)
+
+            val plan = TemporalFrameAnalyzer.planFrame(
+                curSrc = roiBmp,
+                curSignature = TemporalFrameAnalyzer.computeSignature(roiBmp),
+                ring = ring,
+                format = AnimHeader.FORMAT_WEBP,
+                tilePlan = TilePlan.create(w, h, 192, 12, scale = 3),
+                allowCoalesce = true,
+                enableGmeAndRoi = true,
+            )
+            assertTrue("Expected SingleTileRoi at 3x but got $plan", plan is FrameExecutionPlan.SingleTileRoi)
+            val slot1 = ring.acquireTargetFromReference(0, 0, 0)
+            upscaler.upscaleInto(roiBmp, slot1.refOut, plan, spec3x, "burst", { false }, targetScale = 3)
+            upscaler.upscaleInto(roiBmp, full3x, FrameExecutionPlan.FullKeyframe(), spec3x, "burst", { false }, targetScale = 3)
+
+            var maxInteriorDiff = 0
+            for (y in (160 * 3) until (224 * 3)) {
+                for (x in (160 * 3) until (224 * 3)) {
+                    maxInteriorDiff = maxOf(maxInteriorDiff, maxChannelDiff(slot1.refOut.getPixel(x, y), full3x.getPixel(x, y)))
+                }
+            }
+            assertTrue("3x ROI interior must match full-frame (diff=$maxInteriorDiff)", maxInteriorDiff <= 2)
+        }
+        baseBmp.recycle()
+        roiBmp.recycle()
+        full3x.recycle()
     }
 
     private fun dummyModelSpec(): EnhanceModelSpec = EnhanceModelSpec(
@@ -557,9 +686,11 @@ class TemporalAnimatedUpscalerTest {
             perfMode: String,
             isCancelled: () -> Boolean,
             onFirstCompileNotice: (() -> Unit)?,
+            targetScale: Int,
         ): UpscaleOutcome {
-            val out = Bitmap.createBitmap(srcBitmap.width * 2, srcBitmap.height * 2, Bitmap.Config.ARGB_8888)
-            return upscaleInto(srcBitmap, out, FrameExecutionPlan.FullKeyframe(), spec, perfMode, isCancelled, onFirstCompileNotice)
+            val outScale = targetScale.coerceIn(2, 4)
+            val out = Bitmap.createBitmap(srcBitmap.width * outScale, srcBitmap.height * outScale, Bitmap.Config.ARGB_8888)
+            return upscaleInto(srcBitmap, out, FrameExecutionPlan.FullKeyframe(), spec, perfMode, isCancelled, onFirstCompileNotice, outScale)
         }
 
         override fun upscaleInto(
@@ -570,10 +701,12 @@ class TemporalAnimatedUpscalerTest {
             perfMode: String,
             isCancelled: () -> Boolean,
             onFirstCompileNotice: (() -> Unit)?,
+            targetScale: Int,
         ): UpscaleOutcome {
             if (isCancelled()) return UpscaleOutcome.Cancelled
+            val outScale = targetScale.coerceIn(2, 4)
             val tileSize = spec.tileSize
-            val tileOutSize = tileSize * 2
+            val tileOutSize = tileSize * outScale
             val buf = ByteBuffer.allocateDirect(tileSize * tileSize * 3 * 4).order(ByteOrder.nativeOrder())
 
             fun infer(srcX: Int, srcY: Int): FloatArray {
@@ -586,7 +719,7 @@ class TemporalAnimatedUpscalerTest {
 
                 val outPlane = tileOutSize * tileOutSize
                 val outF = FloatArray(outPlane * 3)
-                // Local 3x3 sharpening + 2x filter (tests real receptive field border dependency!).
+                // Local 3x3 sharpening + Nx filter (tests real receptive field border dependency!).
                 for (c in 0 until 3) {
                     val inOff = c * inPlane
                     val outOff = c * outPlane
@@ -604,12 +737,14 @@ class TemporalAnimatedUpscalerTest {
                                     inF[inOff + y * tileSize + xp]
                                 ) * 0.25f
                             val v = (center * 1.2f - avg * 0.2f).coerceIn(0.0f, 1.0f)
-                            val oy = y * 2
-                            val ox = x * 2
-                            outF[outOff + oy * tileOutSize + ox] = v
-                            outF[outOff + oy * tileOutSize + ox + 1] = v
-                            outF[outOff + (oy + 1) * tileOutSize + ox] = v
-                            outF[outOff + (oy + 1) * tileOutSize + ox + 1] = v
+                            val oyBase = y * outScale
+                            val oxBase = x * outScale
+                            for (dy in 0 until outScale) {
+                                val rowOff = outOff + (oyBase + dy) * tileOutSize + oxBase
+                                for (dx in 0 until outScale) {
+                                    outF[rowOff + dx] = v
+                                }
+                            }
                         }
                     }
                 }
@@ -619,7 +754,7 @@ class TemporalAnimatedUpscalerTest {
 
             val tileCount = when (plan) {
                 is FrameExecutionPlan.FullKeyframe -> {
-                    val tp = TilePlan.create(srcBitmap.width, srcBitmap.height, tileSize, spec.overlap)
+                    val tp = TilePlan.create(srcBitmap.width, srcBitmap.height, tileSize, spec.overlap, scale = outScale)
                     var n = 0
                     KotlinTileBlender.blendFullGrid(tp, srcBitmap, dstBitmap) { sx, sy ->
                         n++
@@ -631,7 +766,7 @@ class TemporalAnimatedUpscalerTest {
                 is FrameExecutionPlan.SingleTileRoi -> {
                     val outF = infer(plan.roi.roiSrcX, plan.roi.roiSrcY)
                     if (isCancelled()) return UpscaleOutcome.Cancelled
-                    KotlinTileBlender.blendRoi(plan.roi, tileSize, outF, srcBitmap, dstBitmap)
+                    KotlinTileBlender.blendRoi(plan.roi, tileSize, outF, srcBitmap, dstBitmap, scale = outScale, overlapIn = spec.overlap)
                     1
                 }
 
@@ -651,7 +786,7 @@ class TemporalAnimatedUpscalerTest {
             return if (isCancelled()) {
                 UpscaleOutcome.Cancelled
             } else {
-                UpscaleOutcome.Success(dstBitmap, EnhanceBackend.ORT_CPU, 1L, tileCount, spec.id)
+                UpscaleOutcome.Success(dstBitmap, EnhanceBackend.ORT_CPU, 1L, tileCount, spec.id, outScale)
             }
         }
 

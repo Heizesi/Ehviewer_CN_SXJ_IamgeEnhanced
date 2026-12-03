@@ -58,13 +58,42 @@ class EnhanceModelRegistryTest {
         )
 
         val models = registry.getAllModels()
-        assertEquals(2, models.size)
-        assertEquals("animevideo_v3_x2", models[0].id)
-        assertEquals("animejanai_compact_x2", models[1].id)
+        assertEquals(12, models.size)
+        val families = registry.getModelFamilies()
+        assertEquals(7, families.size)
+        assertEquals(
+            listOf(
+                "animevideo_v3",
+                "realcugan_conservative",
+                "apisr_rrdb",
+                "realesrgan_anime_6b",
+                "animejanai_compact",
+                "animejanai_ultracompact",
+                "animejanai_suc",
+            ),
+            families.map { it.id },
+        )
+
+        val expectedSpecs = mapOf(
+            "animevideo_v3_x2" to (2 to 256),
+            "realesr_animevideov3_x3" to (3 to 192),
+            "realesr_animevideov3_x4" to (4 to 128),
+            "realcugan_conservative_x2" to (2 to 256),
+            "realcugan_conservative_x3" to (3 to 192),
+            "realcugan_conservative_x4" to (4 to 128),
+            "apisr_rrdb_x2" to (2 to 256),
+            "apisr_rrdb_x4" to (4 to 128),
+            "realesrgan_anime_6b_x4" to (4 to 128),
+            "animejanai_compact_x2" to (2 to 256),
+            "animejanai_hd_v3_ultracompact_x2" to (2 to 256),
+            "animejanai_hd_v3_suc_x2" to (2 to 256),
+        )
+        assertEquals(expectedSpecs.keys, models.map { it.id }.toSet())
 
         for (spec in models) {
-            assertEquals(2, spec.scale)
-            assertEquals(256, spec.tileSize)
+            val (expScale, expTile) = expectedSpecs.getValue(spec.id)
+            assertEquals("Unexpected scale for ${spec.id}", expScale, spec.scale)
+            assertEquals("Unexpected tileSize for ${spec.id}", expTile, spec.tileSize)
             assertEquals(ModelSource.BUILTIN, spec.source)
             val unpacked = registry.ensureModelFileReady(spec)
             assertTrue(unpacked.isFile)
@@ -74,21 +103,39 @@ class EnhanceModelRegistryTest {
     }
 
     @Test
-    fun tensorContractValidationEnforcesFixed2xStaticFloat4D() {
-        // Valid: 256 -> 512 and 512 -> 1024
-        val valid256 = EnhanceModelRegistry.validateTensorContract(valid2xHeader(256))
+    fun tensorContractValidationAccepts2x3x4xStaticFloat4DAndRejectsInvalidContracts() {
+        // Valid: 2x (256 -> 512, 512 -> 1024), 3x (192 -> 576), 4x (128 -> 512)
+        val valid256 = EnhanceModelRegistry.validateTensorContract(validHeader(256, 2))
         assertTrue(valid256 is ModelValidationResult.Valid)
         assertEquals(256, (valid256 as ModelValidationResult.Valid).tileSize)
+        assertEquals(2, valid256.scale)
 
-        val valid512 = EnhanceModelRegistry.validateTensorContract(valid2xHeader(512))
+        val valid512 = EnhanceModelRegistry.validateTensorContract(validHeader(512, 2))
         assertTrue(valid512 is ModelValidationResult.Valid)
+        assertEquals(2, (valid512 as ModelValidationResult.Valid).scale)
 
-        // Reject 4x model
-        val r4x = EnhanceModelRegistry.validateTensorContract(
-            valid2xHeader(256).copy(outputShape = longArrayOf(1, 3, 1024, 1024))
+        val valid3x = EnhanceModelRegistry.validateTensorContract(validHeader(192, 3))
+        assertTrue(valid3x is ModelValidationResult.Valid)
+        assertEquals(192, (valid3x as ModelValidationResult.Valid).tileSize)
+        assertEquals(3, valid3x.scale)
+
+        val valid4x = EnhanceModelRegistry.validateTensorContract(validHeader(128, 4))
+        assertTrue(valid4x is ModelValidationResult.Valid)
+        assertEquals(128, (valid4x as ModelValidationResult.Valid).tileSize)
+        assertEquals(4, valid4x.scale)
+
+        // Reject 1x and 5x models
+        val r1x = EnhanceModelRegistry.validateTensorContract(
+            validHeader(256, 2).copy(outputShape = longArrayOf(1, 3, 256, 256))
         )
-        assertTrue(r4x is ModelValidationResult.Invalid)
-        assertTrue((r4x as ModelValidationResult.Invalid).reason.contains("4x"))
+        assertTrue(r1x is ModelValidationResult.Invalid)
+        assertTrue((r1x as ModelValidationResult.Invalid).reason.contains("1x"))
+
+        val r5x = EnhanceModelRegistry.validateTensorContract(
+            validHeader(128, 4).copy(outputShape = longArrayOf(1, 3, 640, 640))
+        )
+        assertTrue(r5x is ModelValidationResult.Invalid)
+        assertTrue((r5x as ModelValidationResult.Invalid).reason.contains("5x"))
 
         // Reject dynamic shape (-1)
         val rDyn = EnhanceModelRegistry.validateTensorContract(
@@ -120,6 +167,59 @@ class EnhanceModelRegistryTest {
             valid2xHeader(256).copy(inputCount = 2)
         )
         assertTrue(rIo is ModelValidationResult.Invalid)
+    }
+
+    @Test
+    fun executionPlanResolvesExactDownsampleAndTwoPass2xWithLegacyAliases() {
+        val assetsRoot = locateAssetsEnhanceDir()
+        val sandbox = tempFolder.newFolder("registry_exec_plan")
+        val registry = EnhanceModelRegistry(
+            builtinDir = File(sandbox, "builtin"),
+            customDir = File(sandbox, "custom"),
+            epCacheDir = File(sandbox, "ep_cache"),
+            assetOpener = { assetPath ->
+                FileInputStream(File(assetsRoot, assetPath.removePrefix("enhance_models/")))
+            },
+            headerInspector = { valid2xHeader() },
+        )
+
+        // Legacy alias normalization
+        assertEquals("animevideo_v3", registry.normalizeFamilyOrModelId("animevideo_v3_x2"))
+        assertEquals("animevideo_v3", registry.normalizeFamilyOrModelId("realesr_animevideov3_x2"))
+        assertEquals("animejanai_compact", registry.normalizeFamilyOrModelId("animejanai_compact_x2"))
+        assertEquals("realcugan_conservative", registry.normalizeFamilyOrModelId("realcugan_conservative_x3"))
+
+        // 1) Family with exact 2x/3x/4x models -> exact SinglePass
+        val av2 = registry.resolveExecutionPlan("animevideo_v3_x2", 2) as ModelExecutionPlan.SinglePass
+        assertEquals("animevideo_v3_x2", av2.spec.id)
+        assertEquals(2, av2.targetScale)
+
+        val av3 = registry.resolveExecutionPlan("animevideo_v3", 3) as ModelExecutionPlan.SinglePass
+        assertEquals("realesr_animevideov3_x3", av3.spec.id)
+        assertEquals(3, av3.targetScale)
+
+        val av4 = registry.resolveExecutionPlan("animevideo_v3", 4) as ModelExecutionPlan.SinglePass
+        assertEquals("realesr_animevideov3_x4", av4.spec.id)
+        assertEquals(4, av4.targetScale)
+
+        // 2) Family with 2x+4x (APISR) -> 3x picks 4x model downsampled to 3x
+        val apisr3 = registry.resolveExecutionPlan("apisr_rrdb", 3) as ModelExecutionPlan.SinglePass
+        assertEquals("apisr_rrdb_x4", apisr3.spec.id)
+        assertEquals(3, apisr3.targetScale)
+
+        // 3) 4x-only family (Real-ESRGAN Anime 6B) -> 2x & 3x pick 4x model resampled cleanly
+        val a6b2 = registry.resolveExecutionPlan("realesrgan_anime_6b", 2) as ModelExecutionPlan.SinglePass
+        assertEquals("realesrgan_anime_6b_x4", a6b2.spec.id)
+        assertEquals(2, a6b2.targetScale)
+
+        // 4) 2x-only family (AnimeJaNai UltraCompact) -> 3x & 4x fall back to TwoPass2x cascade
+        val ultra3 = registry.resolveExecutionPlan("animejanai_ultracompact", 3) as ModelExecutionPlan.TwoPass2x
+        assertEquals("animejanai_hd_v3_ultracompact_x2", ultra3.spec2x.id)
+        assertEquals(3, ultra3.targetScale)
+
+        val ultra4 = registry.resolveExecutionPlan("animejanai_ultracompact", 4) as ModelExecutionPlan.TwoPass2x
+        assertEquals("animejanai_hd_v3_ultracompact_x2", ultra4.spec2x.id)
+        assertEquals(4, ultra4.targetScale)
     }
 
     @Test
@@ -168,11 +268,11 @@ class EnhanceModelRegistryTest {
         assertTrue(oversizedStream is ModelImportResult.Failure)
         assertEquals(0, customDir.listFiles { f -> f.name.endsWith(".tmp") }?.size ?: 0)
 
-        // 3) Reject 4x model cleanly without keeping artifact
-        inspectedHeader = valid2xHeader(256).copy(outputShape = longArrayOf(1, 3, 1024, 1024))
+        // 3) Reject unsupported 5x model cleanly without keeping artifact
+        inspectedHeader = valid2xHeader(256).copy(outputShape = longArrayOf(1, 3, 1280, 1280))
         val badContract = registry.importCustomModelStream(
-            inputStream = ByteArrayInputStream("fake_4x_onnx".toByteArray()),
-            displayName = "realcugan_4x.onnx",
+            inputStream = ByteArrayInputStream("fake_5x_onnx".toByteArray()),
+            displayName = "realcugan_5x.onnx",
         )
         assertTrue(badContract is ModelImportResult.Failure)
         assertTrue(registry.getCustomModels().isEmpty())
@@ -253,8 +353,10 @@ class EnhanceModelRegistryTest {
         assertTrue(File(cacheDir, "${k2}_ctx.onnx").isFile)
     }
 
-    private fun valid2xHeader(tileSize: Int = 256): ParsedModelHeader {
-        val out = tileSize * 2L
+    private fun valid2xHeader(tileSize: Int = 256): ParsedModelHeader = validHeader(tileSize, 2)
+
+    private fun validHeader(tileSize: Int, scale: Int): ParsedModelHeader {
+        val out = tileSize.toLong() * scale.toLong()
         return ParsedModelHeader(
             inputCount = 1,
             outputCount = 1,

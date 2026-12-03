@@ -36,12 +36,13 @@ import java.util.Collections
 import java.util.UUID
 
 sealed class UpscaleOutcome {
-    data class Success(
+    data class Success @JvmOverloads constructor(
         val bitmap: Bitmap,
         val backend: EnhanceBackend,
         val durationMs: Long,
         val tileCount: Int,
         val modelId: String,
+        val scale: Int = EnhanceConfig.FIXED_SCALE,
     ) : UpscaleOutcome()
 
     object Cancelled : UpscaleOutcome()
@@ -52,10 +53,11 @@ sealed class UpscaleOutcome {
     ) : UpscaleOutcome()
 }
 
-data class TileGeometry(
+data class TileGeometry @JvmOverloads constructor(
     val tileSize: Int,
     val overlapIn: Int,
     val overlapOut: Int,
+    val scale: Int = EnhanceConfig.FIXED_SCALE,
 )
 
 interface PageUpscaler : Closeable {
@@ -63,10 +65,13 @@ interface PageUpscaler : Closeable {
         spec: EnhanceModelSpec,
         perfMode: String,
         onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = spec.scale,
     ): TileGeometry {
+        val outScale = targetScale.coerceIn(2, 4)
         val effTile = spec.tileSize.coerceAtLeast(32)
-        val effOverlap = spec.overlap.coerceIn(4, effTile / 6)
-        return TileGeometry(effTile, effOverlap, effOverlap * EnhanceConfig.FIXED_SCALE)
+        val clampedOverlap = spec.overlap.coerceIn(4, effTile / 6)
+        val effOverlap = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+        return TileGeometry(effTile, effOverlap, effOverlap * outScale, outScale)
     }
 
     fun upscale(
@@ -75,7 +80,94 @@ interface PageUpscaler : Closeable {
         perfMode: String,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = spec.scale,
     ): UpscaleOutcome
+
+    fun upscaleWithPlan(
+        srcBitmap: Bitmap,
+        execPlan: ModelExecutionPlan,
+        perfMode: String,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)? = null,
+    ): UpscaleOutcome {
+        return when (execPlan) {
+            is ModelExecutionPlan.SinglePass -> upscale(
+                srcBitmap = srcBitmap,
+                spec = execPlan.spec,
+                perfMode = perfMode,
+                isCancelled = isCancelled,
+                onFirstCompileNotice = onFirstCompileNotice,
+                targetScale = execPlan.targetScale,
+            )
+
+            is ModelExecutionPlan.TwoPass2x -> upscaleTwoPass2x(
+                srcBitmap = srcBitmap,
+                spec2x = execPlan.spec2x,
+                targetScale = execPlan.targetScale,
+                perfMode = perfMode,
+                isCancelled = isCancelled,
+                onFirstCompileNotice = onFirstCompileNotice,
+            )
+        }
+    }
+
+    private fun upscaleTwoPass2x(
+        srcBitmap: Bitmap,
+        spec2x: EnhanceModelSpec,
+        targetScale: Int,
+        perfMode: String,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)?,
+    ): UpscaleOutcome {
+        val pass1 = upscale(srcBitmap, spec2x, perfMode, isCancelled, onFirstCompileNotice, 2)
+        if (pass1 !is UpscaleOutcome.Success || targetScale <= 2) {
+            return pass1
+        }
+        val midBitmap = pass1.bitmap
+        try {
+            if (isCancelled()) {
+                return UpscaleOutcome.Cancelled
+            }
+            val srcW = srcBitmap.width
+            val srcH = srcBitmap.height
+            val fourXPixels = 4L * srcW.toLong() * 4L * srcH.toLong()
+            if (targetScale == 4 || fourXPixels <= EnhanceConfig.DEFAULT_MAX_OUTPUT_PIXELS) {
+                val pass2 = upscale(midBitmap, spec2x, perfMode, isCancelled, onFirstCompileNotice, 2)
+                if (pass2 !is UpscaleOutcome.Success) {
+                    return pass2
+                }
+                if (targetScale == 4) {
+                    return pass2.copy(
+                        durationMs = pass1.durationMs + pass2.durationMs,
+                        tileCount = pass1.tileCount + pass2.tileCount,
+                        scale = 4,
+                    )
+                }
+                val out4x = pass2.bitmap
+                val scaled3x = try {
+                    Bitmap.createScaledBitmap(out4x, srcW * 3, srcH * 3, true)
+                } finally {
+                    if (!out4x.isRecycled) {
+                        out4x.recycle()
+                    }
+                }
+                return pass2.copy(
+                    bitmap = scaled3x,
+                    durationMs = pass1.durationMs + pass2.durationMs,
+                    tileCount = pass1.tileCount + pass2.tileCount,
+                    scale = 3,
+                )
+            } else {
+                // Keep intermediate buffers <= 64 MB when 4x pass would overflow limit on 3x mode.
+                val scaled3x = Bitmap.createScaledBitmap(midBitmap, srcW * 3, srcH * 3, true)
+                return pass1.copy(bitmap = scaled3x, scale = 3)
+            }
+        } finally {
+            if (!midBitmap.isRecycled) {
+                midBitmap.recycle()
+            }
+        }
+    }
 
     fun upscaleInto(
         srcBitmap: Bitmap,
@@ -85,8 +177,9 @@ interface PageUpscaler : Closeable {
         perfMode: String,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = spec.scale,
     ): UpscaleOutcome {
-        val outcome = upscale(srcBitmap, spec, perfMode, isCancelled, onFirstCompileNotice)
+        val outcome = upscale(srcBitmap, spec, perfMode, isCancelled, onFirstCompileNotice, targetScale)
         if (outcome is UpscaleOutcome.Success) {
             try {
                 TemporalFrameAnalyzer.copyOrShiftBitmap(outcome.bitmap, dstBitmap, 0, 0)
@@ -121,28 +214,44 @@ class OrtQnnUpscaler(
 ) : PageUpscaler {
 
     private val appContext: Context = context.applicationContext
-    private var sessionHolder: OrtSessionHolder? = null
+    private val sessionCache = object : LinkedHashMap<String, OrtSessionHolder>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OrtSessionHolder>?): Boolean {
+            if (size > MAX_CACHED_SESSIONS) {
+                eldest?.value?.close()
+                return true
+            }
+            return false
+        }
+    }
     private var workspace: NativeTileBridge.Workspace? = null
+
+    companion object {
+        private const val MAX_CACHED_SESSIONS = 2
+    }
 
     @Synchronized
     override fun resolveTileGeometry(
         spec: EnhanceModelSpec,
         perfMode: String,
         onFirstCompileNotice: (() -> Unit)?,
+        targetScale: Int,
     ): TileGeometry {
+        val outScale = targetScale.coerceIn(2, 4)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 val holder = getOrCreateSessionHolder(spec, perfMode, onFirstCompileNotice)
                 val tileSize = holder.tileSize
-                val overlapIn = spec.overlap.coerceIn(4, tileSize / 6)
-                return TileGeometry(tileSize, overlapIn, overlapIn * EnhanceConfig.FIXED_SCALE)
+                val clampedOverlap = spec.overlap.coerceIn(4, tileSize / 6)
+                val overlapIn = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+                return TileGeometry(tileSize, overlapIn, overlapIn * outScale, outScale)
             } catch (_: Throwable) {
                 // Fall back cleanly to declared metadata geometry; upscaleInto surfaces errors cleanly.
             }
         }
         val effTile = spec.tileSize.coerceAtLeast(32)
-        val effOverlap = spec.overlap.coerceIn(4, effTile / 6)
-        return TileGeometry(effTile, effOverlap, effOverlap * EnhanceConfig.FIXED_SCALE)
+        val clampedOverlap = spec.overlap.coerceIn(4, effTile / 6)
+        val effOverlap = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+        return TileGeometry(effTile, effOverlap, effOverlap * outScale, outScale)
     }
 
     @Synchronized
@@ -154,6 +263,7 @@ class OrtQnnUpscaler(
         perfMode: String,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
+        targetScale: Int,
     ): UpscaleOutcome {
         if (srcBitmap.isRecycled || dstBitmap.isRecycled) {
             return UpscaleOutcome.Failed("Source or destination bitmap is already recycled")
@@ -161,6 +271,7 @@ class OrtQnnUpscaler(
         if (isCancelled()) {
             return UpscaleOutcome.Cancelled
         }
+        val outScale = targetScale.coerceIn(2, 4)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 runPlanIntoWithApi24Engine(
@@ -169,15 +280,16 @@ class OrtQnnUpscaler(
                     plan = plan,
                     spec = spec,
                     perfMode = perfMode,
+                    targetScale = outScale,
                     isCancelled = isCancelled,
                     onFirstCompileNotice = onFirstCompileNotice,
                 )
             } catch (oom: OutOfMemoryError) {
-                EnhanceLog.e("OOM during temporal 2x upscale", oom)
+                EnhanceLog.e("OOM during temporal ${outScale}x upscale", oom)
                 diagnostics.recordPageFailure("OutOfMemoryError")
-                UpscaleOutcome.Failed("Out of memory during 2x enhance", oom)
+                UpscaleOutcome.Failed("Out of memory during ${outScale}x enhance", oom)
             } catch (t: Throwable) {
-                EnhanceLog.e("Unexpected failure during temporal 2x upscale", t)
+                EnhanceLog.e("Unexpected failure during temporal ${outScale}x upscale", t)
                 diagnostics.recordPageFailure(t.message ?: t.javaClass.simpleName)
                 UpscaleOutcome.Failed(t.message ?: t.javaClass.simpleName, t)
             }
@@ -193,6 +305,7 @@ class OrtQnnUpscaler(
         perfMode: String,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
+        targetScale: Int,
     ): UpscaleOutcome {
         if (srcBitmap.isRecycled) {
             return UpscaleOutcome.Failed("Source bitmap is already recycled")
@@ -200,15 +313,16 @@ class OrtQnnUpscaler(
         if (isCancelled()) {
             return UpscaleOutcome.Cancelled
         }
+        val outScale = targetScale.coerceIn(2, 4)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
-                runWithApi24Engine(srcBitmap, spec, perfMode, isCancelled, onFirstCompileNotice)
+                runWithApi24Engine(srcBitmap, spec, perfMode, outScale, isCancelled, onFirstCompileNotice)
             } catch (oom: OutOfMemoryError) {
-                EnhanceLog.e("OOM during 2x upscale", oom)
+                EnhanceLog.e("OOM during ${outScale}x upscale", oom)
                 diagnostics.recordPageFailure("OutOfMemoryError")
-                UpscaleOutcome.Failed("Out of memory during 2x enhance", oom)
+                UpscaleOutcome.Failed("Out of memory during ${outScale}x enhance", oom)
             } catch (t: Throwable) {
-                EnhanceLog.e("Unexpected failure during 2x upscale", t)
+                EnhanceLog.e("Unexpected failure during ${outScale}x upscale", t)
                 diagnostics.recordPageFailure(t.message ?: t.javaClass.simpleName)
                 UpscaleOutcome.Failed(t.message ?: t.javaClass.simpleName, t)
             }
@@ -230,6 +344,7 @@ class OrtQnnUpscaler(
         srcBitmap: Bitmap,
         spec: EnhanceModelSpec,
         perfMode: String,
+        targetScale: Int,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
     ): UpscaleOutcome {
@@ -254,13 +369,19 @@ class OrtQnnUpscaler(
 
             val tileSize = holder.tileSize
             val overlapIn = spec.overlap.coerceIn(4, tileSize / 6)
-            val plan = TilePlan.create(srcW, srcH, tileSize, overlapIn)
+            val plan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
 
             if (isCancelled()) {
                 return UpscaleOutcome.Cancelled
             }
 
-            val ws = obtainWorkspace(tileSize, plan.overlapOut, plan.outputWidth)
+            val ws = obtainWorkspace(
+                tileSize = tileSize,
+                overlapOut = plan.overlapOut,
+                outputWidth = plan.outputWidth,
+                scale = targetScale,
+                rawNativeScale = holder.nativeScale,
+            )
             holder.bindWorkspaceBuffers(ws)
 
             val dstBitmap = createBitmap(plan.outputWidth, plan.outputHeight)
@@ -316,7 +437,7 @@ class OrtQnnUpscaler(
             val durationMs = (endMs - startMs).coerceAtLeast(0L)
             diagnostics.recordPageSuccess(durationMs, plan.tileCount)
             EnhanceLog.i(
-                "Upscaled ${srcW}x${srcH}->${plan.outputWidth}x${plan.outputHeight}: " +
+                "Upscaled ${srcW}x${srcH}->${plan.outputWidth}x${plan.outputHeight} (${targetScale}x): " +
                     "backend=${holder.backend}, model=${spec.id}, perf=${holder.perfMode}, " +
                     "tiles=${plan.tileCount}, overlap=${plan.overlapOut}, durationMs=$durationMs"
             )
@@ -328,6 +449,7 @@ class OrtQnnUpscaler(
                 durationMs = durationMs,
                 tileCount = plan.tileCount,
                 modelId = spec.id,
+                scale = targetScale,
             )
         }
     }
@@ -339,6 +461,7 @@ class OrtQnnUpscaler(
         plan: FrameExecutionPlan,
         spec: EnhanceModelSpec,
         perfMode: String,
+        targetScale: Int,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
     ): UpscaleOutcome {
@@ -348,7 +471,7 @@ class OrtQnnUpscaler(
         }
 
         if (plan is FrameExecutionPlan.CoalesceWithPrevious || plan is FrameExecutionPlan.ReferenceSlotHit) {
-            return UpscaleOutcome.Success(dstBitmap, holder.backend, 0L, 0, spec.id)
+            return UpscaleOutcome.Success(dstBitmap, holder.backend, 0L, 0, spec.id, targetScale)
         }
 
         val startMs = try {
@@ -361,27 +484,34 @@ class OrtQnnUpscaler(
             val softwareSrc = prepared.bitmap
             val srcW = softwareSrc.width
             val srcH = softwareSrc.height
-            val expectedW = srcW * EnhanceConfig.FIXED_SCALE
-            val expectedH = srcH * EnhanceConfig.FIXED_SCALE
+            val expectedW = srcW * targetScale
+            val expectedH = srcH * targetScale
             if (srcW <= 0 || srcH <= 0 || dstBitmap.width != expectedW || dstBitmap.height != expectedH) {
                 return UpscaleOutcome.Failed(
-                    "Invalid dimensions src=${srcW}x${srcH} vs dst=${dstBitmap.width}x${dstBitmap.height}",
+                    "Invalid dimensions src=${srcW}x${srcH} vs dst=${dstBitmap.width}x${dstBitmap.height} (scale=${targetScale}x)",
                 )
             }
 
             val tileSize = holder.tileSize
-            val overlapIn = spec.overlap.coerceIn(4, tileSize / 6)
+            val clampedOverlap = spec.overlap.coerceIn(4, tileSize / 6)
+            val overlapIn = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
             val hasAlpha = softwareSrc.hasAlpha()
             if (hasAlpha && !dstBitmap.hasAlpha()) {
                 dstBitmap.setHasAlpha(true)
             }
-            val ws = obtainWorkspace(tileSize, overlapIn * EnhanceConfig.FIXED_SCALE, dstBitmap.width)
+            val ws = obtainWorkspace(
+                tileSize = tileSize,
+                overlapOut = overlapIn * targetScale,
+                outputWidth = dstBitmap.width,
+                scale = targetScale,
+                rawNativeScale = holder.nativeScale,
+            )
             holder.bindWorkspaceBuffers(ws)
 
             val tileCount: Int
             when (plan) {
                 is FrameExecutionPlan.FullKeyframe -> {
-                    val gridPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn)
+                    val gridPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
                     tileCount = gridPlan.tileCount
                     for (step in gridPlan.tiles) {
                         if (isCancelled()) return UpscaleOutcome.Cancelled
@@ -414,13 +544,14 @@ class OrtQnnUpscaler(
 
                 is FrameExecutionPlan.PartialGridTiles -> {
                     val gridPlan = plan.tilePlan
-                    if (gridPlan.tileSize != tileSize) {
+                    if (gridPlan.tileSize != tileSize || gridPlan.scale != targetScale) {
                         return runPlanIntoWithApi24Engine(
                             srcBitmap = softwareSrc,
                             dstBitmap = dstBitmap,
                             plan = FrameExecutionPlan.FullKeyframe(plan.refSlotIndex),
                             spec = spec,
                             perfMode = perfMode,
+                            targetScale = targetScale,
                             isCancelled = isCancelled,
                             onFirstCompileNotice = onFirstCompileNotice,
                         )
@@ -482,6 +613,7 @@ class OrtQnnUpscaler(
                 durationMs = durationMs,
                 tileCount = tileCount,
                 modelId = spec.id,
+                scale = targetScale,
             )
         }
     }
@@ -490,18 +622,31 @@ class OrtQnnUpscaler(
         tileSize: Int,
         overlapOut: Int,
         outputWidth: Int,
+        scale: Int,
+        rawNativeScale: Int,
     ): NativeTileBridge.Workspace {
         val current = workspace
-        if (current != null && current.tileSize == tileSize && current.overlapOut == overlapOut) {
+        if (current != null &&
+            current.tileSize == tileSize &&
+            current.overlapOut == overlapOut &&
+            current.scale == scale &&
+            current.rawNativeScale == rawNativeScale
+        ) {
             current.ensureStripHandle(outputWidth)
             return current
         }
-        current?.close()
-        sessionHolder?.clearPinnedTensors()
+        if (current != null) {
+            for (holder in sessionCache.values) {
+                holder.clearPinnedTensors()
+            }
+            current.close()
+        }
         val created = NativeTileBridge.Workspace(
             tileSize = tileSize,
             overlapOut = overlapOut,
-            maxOutputWidth = outputWidth.coerceAtLeast(tileSize * EnhanceConfig.FIXED_SCALE),
+            maxOutputWidth = outputWidth.coerceAtLeast(tileSize * scale),
+            scale = scale,
+            rawNativeScale = rawNativeScale,
         )
         workspace = created
         return created
@@ -518,17 +663,11 @@ class OrtQnnUpscaler(
         } else {
             EnhanceConfig.PERF_MODE_BURST
         }
+        val sessionKey = "${spec.id}|${spec.sha256}|$cleanPerf"
 
-        val current = sessionHolder
-        if (current != null &&
-            current.modelId == spec.id &&
-            current.modelSha256 == spec.sha256 &&
-            current.perfMode == cleanPerf
-        ) {
-            return current
+        sessionCache[sessionKey]?.let { cached ->
+            return cached
         }
-
-        releaseSessionInternal(keepWorkspace = true)
 
         val initStart = try {
             SystemClock.elapsedRealtime()
@@ -639,8 +778,9 @@ class OrtQnnUpscaler(
             modelSha256 = modelSha,
             perfMode = cleanPerf,
             fallbackTileSize = spec.tileSize,
+            fallbackNativeScale = spec.scale,
         )
-        sessionHolder = holder
+        sessionCache[sessionKey] = holder
 
         val initEnd = try {
             SystemClock.elapsedRealtime()
@@ -786,8 +926,11 @@ class OrtQnnUpscaler(
     }
 
     private fun releaseSessionInternal(keepWorkspace: Boolean) {
-        sessionHolder?.close()
-        sessionHolder = null
+        val values = sessionCache.values.toList()
+        sessionCache.clear()
+        for (holder in values) {
+            holder.close()
+        }
         if (!keepWorkspace) {
             workspace?.close()
             workspace = null
@@ -806,6 +949,7 @@ private interface OrtSessionHolder : Closeable {
     val modelSha256: String
     val perfMode: String
     val tileSize: Int
+    val nativeScale: Int
 
     fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace)
     fun runSingleTile(ws: NativeTileBridge.Workspace)
@@ -829,11 +973,13 @@ private class Api24OrtSessionHolder(
     override val modelSha256: String,
     override val perfMode: String,
     fallbackTileSize: Int,
+    fallbackNativeScale: Int,
 ) : OrtSessionHolder {
 
     val inputName: String
     val outputName: String
     override val tileSize: Int
+    override val nativeScale: Int
     val tileOutSize: Int
     val inputShape: LongArray
     val outputShape: LongArray
@@ -859,20 +1005,36 @@ private class Api24OrtSessionHolder(
             fallbackTileSize
         }
         tileSize = resolvedTile
-        tileOutSize = resolvedTile * EnhanceConfig.FIXED_SCALE
+
+        val outInfo = outEntry.value.info as? TensorInfo
+        val outTensorShape = outInfo?.shape
+        val resolvedOutH = if (outTensorShape != null && outTensorShape.size == 4 && outTensorShape[2] > 0L) {
+            outTensorShape[2].toInt()
+        } else {
+            resolvedTile * fallbackNativeScale
+        }
+        nativeScale = if (resolvedOutH % resolvedTile == 0 && (resolvedOutH / resolvedTile) in 2..4) {
+            resolvedOutH / resolvedTile
+        } else {
+            fallbackNativeScale.coerceIn(2, 4)
+        }
+        tileOutSize = resolvedTile * nativeScale
         inputShape = longArrayOf(1L, 3L, tileSize.toLong(), tileSize.toLong())
         outputShape = longArrayOf(1L, 3L, tileOutSize.toLong(), tileOutSize.toLong())
     }
 
     override fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace) {
+        check(ws.tileSize == tileSize && ws.rawTileOutSize == tileOutSize) {
+            "Workspace geometry mismatch: ws=${ws.tileSize}->${ws.rawTileOutSize} vs model=${tileSize}->${tileOutSize}"
+        }
         if (boundWorkspace === ws && inputTensor != null && outputTensor != null) {
             return
         }
         clearPinnedTensors()
         ws.inputByteBuffer.clear()
-        ws.outputByteBuffer.clear()
+        ws.modelOutputByteBuffer.clear()
         inputTensor = OnnxTensor.createTensor(env, ws.inputByteBuffer, inputShape, OnnxJavaType.FLOAT)
-        outputTensor = OnnxTensor.createTensor(env, ws.outputByteBuffer, outputShape, OnnxJavaType.FLOAT)
+        outputTensor = OnnxTensor.createTensor(env, ws.modelOutputByteBuffer, outputShape, OnnxJavaType.FLOAT)
         boundWorkspace = ws
     }
 
@@ -882,23 +1044,30 @@ private class Api24OrtSessionHolder(
         val outT = checkNotNull(outputTensor)
         val inputs = Collections.singletonMap(inputName, inT)
 
+        var wrotePinned = false
         if (pinnedOutputSupported) {
             try {
                 session.run(inputs, Collections.singletonMap(outputName, outT)).use {
                     // Pinned outputs are owned by caller (`ownedByResult = false`); Result.close() keeps outT alive.
                 }
-                return
+                wrotePinned = true
             } catch (e: OrtException) {
                 EnhanceLog.w("Pinned ORT output failed on $backend; falling back to copy output", e)
                 pinnedOutputSupported = false
             }
         }
 
-        session.run(inputs).use { result ->
-            val rawOut = result.get(0) as? OnnxTensor
-                ?: throw IllegalStateException("Unexpected non-tensor ORT output")
-            ws.outputByteBuffer.clear()
-            ws.outputByteBuffer.asFloatBuffer().put(rawOut.floatBuffer)
+        if (!wrotePinned) {
+            session.run(inputs).use { result ->
+                val rawOut = result.get(0) as? OnnxTensor
+                    ?: throw IllegalStateException("Unexpected non-tensor ORT output")
+                ws.modelOutputByteBuffer.clear()
+                ws.modelOutputByteBuffer.asFloatBuffer().put(rawOut.floatBuffer)
+            }
+        }
+
+        check(ws.resampleModelOutputToOutputIfNeeded()) {
+            "Native resampleTilePlanarChw failed (${ws.rawTileOutSize} -> ${ws.tileOutSize})"
         }
     }
 

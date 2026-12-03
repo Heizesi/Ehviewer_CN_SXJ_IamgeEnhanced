@@ -140,11 +140,13 @@ class ReaderEnhanceIntegrationTest {
                 perfMode: String,
                 isCancelled: () -> Boolean,
                 onFirstCompileNotice: (() -> Unit)?,
+                targetScale: Int,
             ): UpscaleOutcome {
                 upscaleCount.incrementAndGet()
-                val out = Bitmap.createBitmap(srcBitmap.width * 2, srcBitmap.height * 2, Bitmap.Config.ARGB_8888)
+                val s = targetScale.coerceIn(2, 4)
+                val out = Bitmap.createBitmap(srcBitmap.width * s, srcBitmap.height * s, Bitmap.Config.ARGB_8888)
                 out.eraseColor(Color.BLUE)
-                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 5L, 1, spec.id)
+                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 5L, 1, spec.id, s)
             }
 
             override fun releaseSession() {}
@@ -152,7 +154,13 @@ class ReaderEnhanceIntegrationTest {
         }
 
         val manager = ImageEnhanceManager(context, fakeUpscaler, registry)
-        manager.updateConfig(EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2"))
+        manager.updateConfig(
+            EnhanceConfig(
+                enabled = true,
+                modelId = "animevideo_v3_x2",
+                scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            ),
+        )
 
         val pendingIdle = ArrayList<GLRoot.OnGLIdleListener>()
         val stubRoot = object : GLRoot {
@@ -313,11 +321,13 @@ class ReaderEnhanceIntegrationTest {
                 perfMode: String,
                 isCancelled: () -> Boolean,
                 onFirstCompileNotice: (() -> Unit)?,
+                targetScale: Int,
             ): UpscaleOutcome {
                 upscaleCount.incrementAndGet()
-                val out = Bitmap.createBitmap(srcBitmap.width * 2, srcBitmap.height * 2, Bitmap.Config.ARGB_8888)
+                val s = targetScale.coerceIn(2, 4)
+                val out = Bitmap.createBitmap(srcBitmap.width * s, srcBitmap.height * s, Bitmap.Config.ARGB_8888)
                 out.eraseColor(Color.GREEN)
-                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 4L, 1, spec.id)
+                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 4L, 1, spec.id, s)
             }
 
             override fun releaseSession() {}
@@ -325,7 +335,15 @@ class ReaderEnhanceIntegrationTest {
         }
 
         val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
-        manager.updateConfig(EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2", preloadCount = 5))
+        manager.updateConfig(
+            EnhanceConfig(
+                enabled = true,
+                modelId = "animevideo_v3_x2",
+                animatedModelId = "animevideo_v3_x2",
+                scaleMode = EnhanceConfig.SCALE_MODE_2X,
+                preloadCount = 5,
+            ),
+        )
 
         val staticPngBytes = encodeSamplePng(200, 300)
         val animatedGifBytes = buildTwoFrameGif(width = 160, height = 120)
@@ -432,9 +450,21 @@ class ReaderEnhanceIntegrationTest {
             assertEquals(5, upscaleCount.get())
 
             // Cached disk entries must still respect updated high-res skip thresholds
-            val strictThresholdCfg = EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2", skipHighResThreshold = 150)
+            val strictThresholdCfg = EnhanceConfig(
+                enabled = true,
+                modelId = "animevideo_v3_x2",
+                animatedModelId = "animevideo_v3_x2",
+                scaleMode = EnhanceConfig.SCALE_MODE_2X,
+                skipHighResThreshold = 150,
+            )
             assertNull(diskCache.decodeBitmap(galleryKey, 2, "animevideo_v3_x2", strictThresholdCfg, 64L * 1024L * 1024L))
-            val strictAnimCfg = EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2", skipHighResThreshold = 100)
+            val strictAnimCfg = EnhanceConfig(
+                enabled = true,
+                modelId = "animevideo_v3_x2",
+                animatedModelId = "animevideo_v3_x2",
+                scaleMode = EnhanceConfig.SCALE_MODE_2X,
+                skipHighResThreshold = 100,
+            )
             assertNull(diskCache.decodeImage(galleryKey, 5, "animevideo_v3_x2", strictAnimCfg, 64L * 1024L * 1024L))
         } finally {
             for (wrapper in succeedImgs.values) {
@@ -478,11 +508,13 @@ class ReaderEnhanceIntegrationTest {
                 perfMode: String,
                 isCancelled: () -> Boolean,
                 onFirstCompileNotice: (() -> Unit)?,
+                targetScale: Int,
             ): UpscaleOutcome {
                 upscaleCount.incrementAndGet()
-                val out = Bitmap.createBitmap(srcBitmap.width * 2, srcBitmap.height * 2, Bitmap.Config.ARGB_8888)
+                val s = targetScale.coerceIn(2, 4)
+                val out = Bitmap.createBitmap(srcBitmap.width * s, srcBitmap.height * s, Bitmap.Config.ARGB_8888)
                 out.eraseColor(Color.MAGENTA)
-                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 3L, 1, spec.id)
+                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 3L, 1, spec.id, s)
             }
 
             override fun releaseSession() {}
@@ -490,7 +522,15 @@ class ReaderEnhanceIntegrationTest {
         }
 
         val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
-        manager.updateConfig(EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2", preloadCount = 0))
+        manager.updateConfig(
+            EnhanceConfig(
+                enabled = true,
+                modelId = "animevideo_v3_x2",
+                animatedModelId = "animevideo_v3_x2",
+                scaleMode = EnhanceConfig.SCALE_MODE_2X,
+                preloadCount = 0,
+            ),
+        )
 
         val animBytes = buildJvmAnimBytes(width = 120, height = 80, frameColors = intArrayOf(Color.RED, Color.BLUE))
         val pendingIdle = ArrayList<GLRoot.OnGLIdleListener>()
@@ -595,7 +635,15 @@ class ReaderEnhanceIntegrationTest {
             // Switch ON to Model B while currently 1x animated -> enhances from 1x disk source without onRequest
             lastEnhanced?.release()
             lastEnhanced = null
-            manager.updateConfig(EnhanceConfig(enabled = true, modelId = "animejanai_compact_x2", preloadCount = 0))
+            manager.updateConfig(
+                EnhanceConfig(
+                    enabled = true,
+                    modelId = "animejanai_compact_x2",
+                    animatedModelId = "animejanai_compact_x2",
+                    scaleMode = EnhanceConfig.SCALE_MODE_2X,
+                    preloadCount = 0,
+                ),
+            )
             providerRef.onEnhanceConfigChanged()
 
             val deadline3 = System.currentTimeMillis() + 5000L
@@ -673,17 +721,27 @@ class ReaderEnhanceIntegrationTest {
                 perfMode: String,
                 isCancelled: () -> Boolean,
                 onFirstCompileNotice: (() -> Unit)?,
+                targetScale: Int,
             ): UpscaleOutcome {
                 upscaleCount.incrementAndGet()
-                val out = Bitmap.createBitmap(srcBitmap.width * 2, srcBitmap.height * 2, Bitmap.Config.ARGB_8888)
+                val s = targetScale.coerceIn(2, 4)
+                val out = Bitmap.createBitmap(srcBitmap.width * s, srcBitmap.height * s, Bitmap.Config.ARGB_8888)
                 out.eraseColor(Color.CYAN)
-                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 2L, 1, spec.id)
+                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 2L, 1, spec.id, s)
             }
             override fun releaseSession() {}
             override fun close() {}
         }
         val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
-        manager.updateConfig(EnhanceConfig(enabled = true, modelId = "animevideo_v3_x2", preloadCount = 3))
+        manager.updateConfig(
+            EnhanceConfig(
+                enabled = true,
+                modelId = "animevideo_v3_x2",
+                animatedModelId = "animevideo_v3_x2",
+                scaleMode = EnhanceConfig.SCALE_MODE_2X,
+                preloadCount = 3,
+            ),
+        )
 
         val animOver10MiB = buildJvmAnimBytes(
             width = 120,
@@ -730,6 +788,203 @@ class ReaderEnhanceIntegrationTest {
             assertFalse("Static >10 MiB image must still be skipped", diskCache.contain(galleryKey, 2, "animevideo_v3_x2"))
             assertEquals(2, upscaleCount.get())
         } finally {
+            provider.stop()
+            manager.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun dualModelRoutingSmartScaleAndPreEnhancedPageBadgeMetadata() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        val sandbox = tempFolder.newFolder("dual_model_badge")
+        val fakeManifest = """
+            {"schemaVersion":2,"defaultModelId":"static_fam","defaultAnimatedModelId":"anim_fam","models":[
+              {"id":"static_x4","familyId":"static_fam","familyName":"StaticFamily","familyNameZh":"StaticFamily","recommendedFor":"static","displayName":"Static 4x","assetPath":"enhance_models/s4.onnx","scale":4,"tileSize":128,"overlap":12,"sizeBytes":1,"sha256":"","isDefault":true},
+              {"id":"anim_x4","familyId":"anim_fam","familyName":"AnimFamily","familyNameZh":"AnimFamily","recommendedFor":"animated","displayName":"Anim 4x","assetPath":"enhance_models/a4.onnx","scale":4,"tileSize":128,"overlap":12,"sizeBytes":1,"sha256":"","isDefault":false}
+            ]}
+        """.trimIndent()
+        val registry = EnhanceModelRegistry(
+            builtinDir = File(sandbox, "builtin"),
+            customDir = File(sandbox, "custom"),
+            epCacheDir = File(sandbox, "ep"),
+            assetOpener = { ByteArrayInputStream(fakeManifest.toByteArray()) },
+            headerInspector = {
+                ParsedModelHeader(1, 1, true, true, longArrayOf(1, 3, 128, 128), longArrayOf(1, 3, 512, 512))
+            },
+        )
+        val diskCache = EnhanceDiskCache(
+            cacheDir = File(sandbox, "image_enhance"),
+            maxSizeBytes = 32 * 1024 * 1024,
+            compressFormatOverride = Bitmap.CompressFormat.PNG,
+        )
+
+        val invokedModels = ArrayList<Pair<String, Int>>()
+        val fakeUpscaler = object : PageUpscaler {
+            override fun upscale(
+                srcBitmap: Bitmap,
+                spec: EnhanceModelSpec,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+                targetScale: Int,
+            ): UpscaleOutcome {
+                val s = targetScale.coerceIn(2, 4)
+                synchronized(invokedModels) { invokedModels.add(spec.id to s) }
+                val out = Bitmap.createBitmap(srcBitmap.width * s, srcBitmap.height * s, Bitmap.Config.ARGB_8888)
+                out.eraseColor(Color.YELLOW)
+                return UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 2L, 1, spec.id, s)
+            }
+            override fun releaseSession() {}
+            override fun close() {}
+        }
+
+        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
+        // Also verify passing a child model spec ID ("static_x4") normalizes to its family ("static_fam")
+        // without causing GalleryProvider.isEnhanceJobStale() to discard enhanced outputs!
+        manager.updateConfig(
+            EnhanceConfig(
+                enabled = true,
+                modelId = "static_x4",
+                animatedModelId = "anim_fam",
+                scaleMode = EnhanceConfig.SCALE_MODE_AUTO,
+                preloadCount = 0,
+            ),
+        )
+        assertEquals("static_fam", manager.getConfig().modelId)
+
+        val animBytes = buildJvmAnimBytes(width = 80, height = 60, frameColors = intArrayOf(Color.RED, Color.BLUE))
+        val pendingIdle = ArrayList<GLRoot.OnGLIdleListener>()
+        val stubRoot = createStubRoot(context, pendingIdle)
+        lateinit var provider: GalleryProvider
+        provider = object : GalleryProvider() {
+            override fun resolveEnhanceManager(): ImageEnhanceManager = manager
+            override fun getGalleryCacheKey(): String = "test-dual-badge"
+            override fun isPageAvailableOnDisk(index: Int): Boolean = index == 1
+            override fun readPageBytesFromDiskForPreEnhance(
+                index: Int,
+                staticMaxBytes: Int,
+                animatedMaxBytes: Int,
+            ): ByteArray? = if (index == 1) animBytes else null
+            override fun size(): Int = 3
+            override fun onRequest(index: Int) {}
+            override fun onForceRequest(index: Int) {}
+            override fun onCancelRequest(index: Int) {}
+            override fun getError(): String? = null
+        }
+
+        var lastSucceed: ImageWrapper? = null
+        var lastEnhanced: ImageWrapper? = null
+        val refreshCount = AtomicInteger(0)
+        provider.setListener(object : GalleryProvider.Listener {
+            override fun onDataChanged() {}
+            override fun onPageWait(index: Int) {}
+            override fun onPagePercent(index: Int, percent: Float) {}
+            override fun onPageSucceed(index: Int, image: ImageWrapper) {
+                image.obtain()
+                lastSucceed?.release()
+                lastSucceed = image
+            }
+            override fun onPageEnhanced(index: Int, image: ImageWrapper) {
+                image.obtain()
+                lastEnhanced?.release()
+                lastEnhanced = image
+            }
+            override fun onRefreshBoundPages() {
+                refreshCount.incrementAndGet()
+                provider.refreshBoundPageForEnhanceChange(0)
+            }
+            override fun onPageFailed(index: Int, error: String?) {}
+            override fun onDataChanged(index: Int) {}
+        })
+
+        provider.start()
+        provider.setGLRoot(stubRoot)
+        try {
+            // 1) Static 200x150 under "auto" -> routes to static_x4 at 4x (800x600)
+            val staticBmp = Bitmap.createBitmap(200, 150, Bitmap.Config.ARGB_8888)
+            val staticOrig = Image.create(staticBmp)!!
+            provider.notifyPageSucceed(0, staticOrig)
+            val dl0 = System.currentTimeMillis() + 5000L
+            while ((lastEnhanced == null || lastEnhanced?.enhancedScale != 4) && System.currentTimeMillis() < dl0) {
+                drainPendingIdle(pendingIdle)
+                Thread.sleep(10)
+            }
+            assertNotNull(lastEnhanced)
+            assertEquals(800, lastEnhanced!!.width)
+            assertEquals(600, lastEnhanced!!.height)
+            assertEquals(4, lastEnhanced!!.enhancedScale)
+            val info0 = provider.getPageEnhanceInfo(0)
+            assertNotNull(info0)
+            assertTrue(info0!!.enhanced)
+            assertEquals("static_fam", info0.modelId)
+            assertEquals(4, info0.scale)
+
+            // 2) Switch Smart Scale -> "3": triggers onEnhanceConfigChanged & updates page 0 to 3x
+            lastEnhanced?.release()
+            lastEnhanced = null
+            manager.updateConfig(
+                EnhanceConfig(
+                    enabled = true,
+                    modelId = "static_fam",
+                    animatedModelId = "anim_fam",
+                    scaleMode = EnhanceConfig.SCALE_MODE_3X,
+                    preloadCount = 0,
+                ),
+            )
+            provider.onEnhanceConfigChanged()
+            val dl03x = System.currentTimeMillis() + 5000L
+            while ((lastEnhanced == null || lastEnhanced?.enhancedScale != 3) && System.currentTimeMillis() < dl03x) {
+                drainPendingIdle(pendingIdle)
+                Thread.sleep(10)
+            }
+            assertTrue("Scale switch must refresh bound page", refreshCount.get() >= 1)
+            assertNotNull(lastEnhanced)
+            assertEquals(600, lastEnhanced!!.width)
+            assertEquals(450, lastEnhanced!!.height)
+            assertEquals(3, provider.getPageEnhanceInfo(0)?.scale)
+
+            // 3) Animated page 1 routes to animatedModelId ("anim_x4") at current 3x scale
+            lastEnhanced?.release()
+            lastEnhanced = null
+            val animOrig = Image.decodeAnimatedPreScaled(animBytes)!!
+            provider.notifyPageSucceed(1, animOrig)
+            val dl1 = System.currentTimeMillis() + 5000L
+            while ((lastEnhanced == null || !lastEnhanced!!.animated) && System.currentTimeMillis() < dl1) {
+                drainPendingIdle(pendingIdle)
+                Thread.sleep(10)
+            }
+            assertNotNull(lastEnhanced)
+            assertTrue(lastEnhanced!!.animated)
+            assertEquals(240, lastEnhanced!!.width)
+            assertEquals(180, lastEnhanced!!.height)
+            assertEquals(3, lastEnhanced!!.enhancedScale)
+            assertEquals("anim_fam", provider.getPageEnhanceInfo(1)?.modelId)
+            synchronized(invokedModels) {
+                assertTrue(invokedModels.any { it.first == "static_x4" && it.second == 4 })
+                assertTrue(invokedModels.any { it.first == "static_x4" && it.second == 3 })
+                assertTrue(invokedModels.any { it.first == "anim_x4" && it.second == 3 })
+            }
+
+            // 4) Pre-enhanced offline gallery page 2 via notifyPreEnhancedPageSucceed skips NPU completely
+            val callsBeforePre = synchronized(invokedModels) { invokedModels.size }
+            val preBmp = Bitmap.createBitmap(300, 300, Bitmap.Config.ARGB_8888)
+            val preImg = Image.create(preBmp)!!
+            provider.notifyPreEnhancedPageSucceed(2, preImg, "realcugan_conservative", 3)
+            val dl2 = System.currentTimeMillis() + 2000L
+            while ((lastSucceed == null || lastSucceed?.enhancedModelId != "realcugan_conservative") && System.currentTimeMillis() < dl2) {
+                drainPendingIdle(pendingIdle)
+                Thread.sleep(10)
+            }
+            Thread.sleep(50)
+            assertEquals("Pre-enhanced page must not invoke online NPU", callsBeforePre, synchronized(invokedModels) { invokedModels.size })
+            val info2 = provider.getPageEnhanceInfo(2)
+            assertNotNull(info2)
+            assertTrue(info2!!.enhanced)
+            assertEquals("realcugan_conservative", info2.modelId)
+            assertEquals(3, info2.scale)
+        } finally {
+            lastSucceed?.release()
+            lastEnhanced?.release()
             provider.stop()
             manager.shutdownForTest()
         }

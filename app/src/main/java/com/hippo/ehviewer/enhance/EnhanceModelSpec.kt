@@ -46,6 +46,62 @@ data class EnhanceModelSpec(
     val license: String = "",
     val sourceUrl: String = "",
     val isDefault: Boolean = false,
+    val familyId: String = id,
+    val familyName: String = displayName,
+    val familyNameZh: String = displayNameZh,
+    val recommendedFor: String = RECOMMENDED_BOTH,
+) {
+    fun localizedName(isChinese: Boolean): String {
+        return if (isChinese && displayNameZh.isNotBlank()) displayNameZh else displayName
+    }
+
+    @JvmOverloads
+    fun localizedNameForLocale(locale: Locale = Locale.getDefault()): String {
+        val isZh = locale.language.equals("zh", ignoreCase = true)
+        return localizedName(isZh)
+    }
+
+    fun localizedFamilyName(isChinese: Boolean): String {
+        return if (isChinese && familyNameZh.isNotBlank()) familyNameZh else familyName
+    }
+
+    @JvmOverloads
+    fun localizedFamilyNameForLocale(locale: Locale = Locale.getDefault()): String {
+        val isZh = locale.language.equals("zh", ignoreCase = true)
+        return localizedFamilyName(isZh)
+    }
+
+    fun localizedDescription(isChinese: Boolean): String {
+        return if (isChinese && descriptionZh.isNotBlank()) descriptionZh else description
+    }
+
+    @JvmOverloads
+    fun localizedDescriptionForLocale(locale: Locale = Locale.getDefault()): String {
+        val isZh = locale.language.equals("zh", ignoreCase = true)
+        return localizedDescription(isZh)
+    }
+
+    companion object {
+        const val DEFAULT_TILE_SIZE = 256
+        const val DEFAULT_OVERLAP = 16
+        const val RECOMMENDED_STATIC = "static"
+        const val RECOMMENDED_ANIMATED = "animated"
+        const val RECOMMENDED_BOTH = "both"
+    }
+}
+
+/**
+ * User-selectable logical SR model family grouping 2x/3x/4x weights (or cascading 2x models).
+ */
+data class EnhanceModelFamily(
+    val id: String,
+    val displayName: String,
+    val displayNameZh: String,
+    val description: String,
+    val descriptionZh: String,
+    val recommendedFor: String,
+    val source: ModelSource,
+    val nativeScales: List<Int>,
 ) {
     fun localizedName(isChinese: Boolean): String {
         return if (isChinese && displayNameZh.isNotBlank()) displayNameZh else displayName
@@ -66,9 +122,28 @@ data class EnhanceModelSpec(
         val isZh = locale.language.equals("zh", ignoreCase = true)
         return localizedDescription(isZh)
     }
+}
 
-    companion object {
-        const val DEFAULT_TILE_SIZE = 256
-        const val DEFAULT_OVERLAP = 16
+/**
+ * Resolved execution plan mapping `(familyOrModelId, targetScale)` to concrete `.onnx` pass(es).
+ */
+sealed class ModelExecutionPlan {
+    abstract val primarySpec: EnhanceModelSpec
+    abstract val scale: Int
+
+    data class SinglePass(
+        val spec: EnhanceModelSpec,
+        val targetScale: Int,
+    ) : ModelExecutionPlan() {
+        override val primarySpec: EnhanceModelSpec get() = spec
+        override val scale: Int get() = targetScale
+    }
+
+    data class TwoPass2x(
+        val spec2x: EnhanceModelSpec,
+        val targetScale: Int,
+    ) : ModelExecutionPlan() {
+        override val primarySpec: EnhanceModelSpec get() = spec2x
+        override val scale: Int get() = targetScale
     }
 }

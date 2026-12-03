@@ -21,6 +21,12 @@ import android.content.DialogInterface
 import android.content.Intent
 import android.content.res.Resources
 import android.os.AsyncTask
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Spinner
+import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.res.ResourcesCompat
 import com.google.android.material.floatingactionbutton.FloatingActionButton
@@ -33,11 +39,18 @@ import com.hippo.ehviewer.client.data.GalleryInfo
 import com.hippo.ehviewer.dao.DownloadInfo
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
+import com.hippo.ehviewer.enhance.EnhanceConfig
+import com.hippo.ehviewer.enhance.ImageEnhanceManager
+import com.hippo.ehviewer.enhance.offline.OfflineEnhanceManager
+import com.hippo.ehviewer.enhance.offline.OfflineEnhanceRecord
+import com.hippo.ehviewer.enhance.offline.OfflineEnhanceStatus
 import com.hippo.ehviewer.spider.SpiderDen
 import com.hippo.ehviewer.ui.GalleryActivity
 import com.hippo.ehviewer.ui.MainActivity
+import com.hippo.ehviewer.ui.scene.enhance.OfflineEnhanceScene
 import com.hippo.ehviewer.widget.MyEasyRecyclerView
 import com.hippo.lib.yorozuya.collect.LongList
+import com.hippo.scene.Announcer
 import com.hippo.unifile.UniFile
 import com.hippo.util.IoThreadPoolExecutor.Companion.instance
 import com.hippo.widget.FabLayout
@@ -90,7 +103,7 @@ class DownloadBatchActions(private val mHost: Host) {
             var gidList: LongList? = null
             var downloadInfoList: MutableList<DownloadInfo?>? = null
             val collectGid = position == 1 || position == 2 || position == 3 // Start, Stop, Delete
-            val collectDownloadInfo = position == 3 || position == 4 // Delete or Move
+            val collectDownloadInfo = position == 3 || position == 4 || position == 7 // Delete, Move, Enhance
             if (collectGid) {
                 gidList = LongList()
             }
@@ -195,8 +208,191 @@ class DownloadBatchActions(private val mHost: Host) {
                 }
 
                 6 -> setDragEnable(fab)
+
+                7 -> {
+                    val selected = downloadInfoList?.filterNotNull().orEmpty()
+                    if (selected.isEmpty()) {
+                        return
+                    }
+                    showOfflineEnhanceConfirmDialog(context, activity, recyclerView, selected)
+                }
             }
         }
+    }
+
+    private fun showOfflineEnhanceConfirmDialog(
+        context: Context,
+        activity: Activity,
+        recyclerView: MyEasyRecyclerView,
+        selected: List<DownloadInfo>,
+    ) {
+        val enhanceManager = ImageEnhanceManager.getInstance(context)
+        val families = enhanceManager.getModelFamilies()
+        if (families.isEmpty()) {
+            return
+        }
+
+        val scaleLabels = context.resources.getStringArray(R.array.image_enhance_scale_mode_entries)
+        val scaleValues = context.resources.getStringArray(R.array.image_enhance_scale_mode_entry_values)
+        val familyNames = families.map { it.localizedNameForLocale() }.toTypedArray()
+
+        val dp = context.resources.displayMetrics.density
+        val padH = (20 * dp).toInt()
+        val padV = (12 * dp).toInt()
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padV, padH, padV / 2)
+        }
+
+        container.addView(TextView(context).apply {
+            text = context.getString(R.string.offline_enhance_selected_count, selected.size)
+            setPadding(0, 0, 0, (12 * dp).toInt())
+        })
+
+        fun addLabeledSpinner(labelRes: Int, entries: Array<out CharSequence>, initialPos: Int): Spinner {
+            container.addView(TextView(context).apply {
+                setText(labelRes)
+                setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
+            })
+            val spinner = Spinner(context)
+            val adp = ArrayAdapter(context, android.R.layout.simple_spinner_item, entries).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            spinner.adapter = adp
+            spinner.setSelection(initialPos.coerceIn(0, entries.size - 1))
+            container.addView(
+                spinner,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            return spinner
+        }
+
+        val curScale = Settings.getImageEnhanceScaleMode()
+        val initScaleIdx = scaleValues.indexOfFirst { it == curScale }.coerceAtLeast(0)
+        val curStatic = enhanceManager.normalizeModelId(Settings.getImageEnhanceModelId())
+        val initStaticIdx = families.indexOfFirst { it.id == curStatic }.coerceAtLeast(0)
+        val curAnim = enhanceManager.normalizeModelId(Settings.getImageEnhanceAnimModelId())
+        val initAnimIdx = families.indexOfFirst { it.id == curAnim }.coerceAtLeast(0)
+
+        val scaleSpinner = addLabeledSpinner(R.string.offline_enhance_scale_label, scaleLabels, initScaleIdx)
+        val staticSpinner = addLabeledSpinner(R.string.offline_enhance_static_model_label, familyNames, initStaticIdx)
+        val animSpinner = addLabeledSpinner(R.string.offline_enhance_anim_model_label, familyNames, initAnimIdx)
+
+        AlertDialog.Builder(context)
+            .setTitle(R.string.offline_enhance_confirm_title)
+            .setView(container)
+            .setPositiveButton(R.string.offline_enhance_start) { _, _ ->
+                val chosenScale = scaleValues.getOrNull(scaleSpinner.selectedItemPosition)
+                    ?: EnhanceConfig.SCALE_MODE_AUTO
+                val chosenStatic = families.getOrNull(staticSpinner.selectedItemPosition)?.id
+                    ?: EnhanceConfig.DEFAULT_MODEL_ID
+                val chosenAnim = families.getOrNull(animSpinner.selectedItemPosition)?.id
+                    ?: EnhanceConfig.DEFAULT_ANIM_MODEL_ID
+
+                recyclerView.outOfCustomChoiceMode()
+                val created = OfflineEnhanceManager.getInstance(context).enqueueBatch(
+                    infos = selected,
+                    scaleMode = chosenScale,
+                    staticModelId = chosenStatic,
+                    animatedModelId = chosenAnim,
+                    context = context,
+                )
+                showOfflineEnhanceProgressDialog(
+                    context = context,
+                    activity = activity,
+                    batchGids = created.map { it.gid }.toSet(),
+                )
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showOfflineEnhanceProgressDialog(
+        context: Context,
+        activity: Activity,
+        batchGids: Set<Long>,
+    ) {
+        val manager = OfflineEnhanceManager.getInstance(context)
+        val dp = context.resources.displayMetrics.density
+        val padH = (20 * dp).toInt()
+        val padV = (16 * dp).toInt()
+
+        val titleView = TextView(context)
+        val statusView = TextView(context).apply {
+            setPadding(0, (8 * dp).toInt(), 0, 0)
+        }
+        val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            setPadding(0, (12 * dp).toInt(), 0, 0)
+        }
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padH, padV, padH, padV / 2)
+            addView(titleView)
+            addView(progressBar)
+            addView(statusView)
+        }
+
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(R.string.offline_enhance_progress_title)
+            .setView(container)
+            .setPositiveButton(R.string.offline_enhance_run_in_background, null)
+            .setNeutralButton(R.string.offline_enhance_go_to_zone) { _, _ ->
+                (activity as? MainActivity)?.startScene(Announcer(OfflineEnhanceScene::class.java))
+            }
+            .setNegativeButton(R.string.offline_enhance_cancel_task) { _, _ ->
+                manager.cancelBatch(batchGids)
+            }
+            .create()
+
+        fun render(records: List<OfflineEnhanceRecord>) {
+            val subset = records.filter { batchGids.contains(it.gid) }
+            if (subset.isEmpty()) return
+            val active = subset.firstOrNull { it.status == OfflineEnhanceStatus.RUNNING }
+                ?: subset.firstOrNull { it.status == OfflineEnhanceStatus.QUEUED }
+                ?: subset.first()
+
+            titleView.text = active.suitableTitle().ifBlank { "Gallery ${active.gid}" }
+            val finishedGalleries = subset.count {
+                it.status == OfflineEnhanceStatus.COMPLETED ||
+                    it.status == OfflineEnhanceStatus.FAILED ||
+                    it.status == OfflineEnhanceStatus.CANCELLED
+            }
+            if (active.totalPages > 0) {
+                progressBar.isIndeterminate = false
+                progressBar.max = active.totalPages
+                progressBar.progress = active.completedPages.coerceIn(0, active.totalPages)
+            } else {
+                progressBar.isIndeterminate = true
+            }
+
+            statusView.text = when (active.status) {
+                OfflineEnhanceStatus.RUNNING ->
+                    "${context.getString(R.string.offline_enhance_status_running, active.completedPages, active.totalPages)} ($finishedGalleries/${subset.size})"
+                OfflineEnhanceStatus.QUEUED ->
+                    "${context.getString(R.string.offline_enhance_status_queued)} ($finishedGalleries/${subset.size})"
+                OfflineEnhanceStatus.COMPLETED ->
+                    context.getString(R.string.offline_enhance_status_completed, "${subset.size}/${subset.size}")
+                OfflineEnhanceStatus.FAILED ->
+                    context.getString(R.string.offline_enhance_status_failed, active.errorMessage)
+                OfflineEnhanceStatus.CANCELLED ->
+                    context.getString(R.string.offline_enhance_status_cancelled)
+            }
+        }
+
+        val listener = OfflineEnhanceManager.Listener { records ->
+            render(records)
+        }
+        manager.addListener(listener)
+        render(manager.getAllRecords())
+        dialog.setOnDismissListener {
+            manager.removeListener(listener)
+        }
+        dialog.show()
     }
 
     fun setDragEnable(fab: FloatingActionButton) {

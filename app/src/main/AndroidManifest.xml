@@ -255,6 +255,10 @@
             android:name=".download.ArchiverDownloadService"
             android:foregroundServiceType="dataSync"
             android:label="@string/archiver_download_service_label" />
+        <service
+            android:name=".enhance.offline.OfflineEnhanceService"
+            android:foregroundServiceType="dataSync"
+            android:label="@string/offline_enhance_service_label" />
 
         <provider
             android:name="com.hippo.content.FileProvider"

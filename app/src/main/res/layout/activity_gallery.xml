@@ -26,11 +26,18 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <com.hippo.ehviewer.widget.GalleryHeader
-        android:id="@+id/gallery_header"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="top">
+        android:layout_gravity="top"
+        android:clickable="false"
+        android:focusable="false"
+        android:orientation="vertical">
+
+        <com.hippo.ehviewer.widget.GalleryHeader
+            android:id="@+id/gallery_header"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
 
         <com.hippo.widget.TextClock
             android:id="@+id/clock"
@@ -64,7 +71,30 @@
             app:warningColor="@color/red_500"
             tools:ignore="RtlHardcoded" />
 
-    </com.hippo.ehviewer.widget.GalleryHeader>
+        </com.hippo.ehviewer.widget.GalleryHeader>
+
+        <TextView
+            android:id="@+id/enhance_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="end"
+            android:layout_marginTop="4dp"
+            android:layout_marginEnd="10dp"
+            android:background="@drawable/bg_enhance_badge"
+            android:clickable="false"
+            android:focusable="false"
+            android:paddingStart="8dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="3dp"
+            android:textColor="@android:color/white"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            tools:text="SR 3× · AnimeVideo v3"
+            tools:visibility="visible" />
+
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"

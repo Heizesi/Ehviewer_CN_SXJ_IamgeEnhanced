@@ -75,6 +75,30 @@ class TilePlanTest {
         )
     }
 
+    @Test
+    fun multiScale3xAnd4xCoverageAndDualStripBlendAcrossResolutions() {
+        val configs = listOf(
+            Triple(3, 192, 12),
+            Triple(4, 128, 12),
+        )
+        val dimensions = listOf(
+            96 to 80,      // single-tile fast path
+            128 to 128,    // exact 4x tile
+            192 to 192,    // exact 3x tile
+            313 to 487,    // prime odd multi-tile with 4-tile corners
+            520 to 1600,   // tall strip
+        )
+        for ((scale, tileSize, overlapIn) in configs) {
+            for ((w, h) in dimensions) {
+                val plan = TilePlan.create(w, h, tileSize = tileSize, overlapIn = overlapIn, scale = scale)
+                assertEquals(w * scale, plan.outputWidth)
+                assertEquals(h * scale, plan.outputHeight)
+                assertEquals(scale, plan.scale)
+                verifyPlanGeometryAndDualStripBlend(plan)
+            }
+        }
+    }
+
     /**
      * Simulates the exact C++ dual-strip FP32 blending algorithm (`colOverlap` + `rowStrip`)
      * on two signals:

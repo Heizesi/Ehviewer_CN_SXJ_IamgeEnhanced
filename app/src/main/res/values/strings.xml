@@ -1097,18 +1097,62 @@
     <!-- TagSelectActivity -->
     <string name="tag_search_entrance">Tag Selector</string>
 
-    <!-- Image Enhance (2x AI Super-Resolution) -->
+    <!-- Image Enhance (2x-4x AI Super-Resolution) -->
     <string name="image_enhance_compiling_toast">Initializing NPU model cache for this device, first run takes a few seconds…</string>
-    <string name="settings_read_image_enhance_category">2× AI Image Enhancement</string>
-    <string name="settings_read_image_enhance_enable">Enable 2× enhancement</string>
-    <string name="settings_read_image_enhance_enable_summary">Upscale reader pages 2× via NPU (display original first, enhance smoothly in place)</string>
-    <string name="settings_read_image_enhance_model">Enhancement model</string>
+    <string name="settings_read_image_enhance_category">AI Image Enhancement (2×–4×)</string>
+    <string name="settings_read_image_enhance_enable">Enable AI clarity enhancement</string>
+    <string name="settings_read_image_enhance_enable_summary">Upscale reader pages (2×–4× adaptive) via NPU (display original first, enhance smoothly in place)</string>
+    <string name="settings_read_image_enhance_model">Static image model</string>
+    <string name="settings_read_image_enhance_anim_model">Animation / GIF model</string>
+    <string name="settings_read_image_enhance_scale_mode">Smart upscale factor</string>
+    <string name="settings_read_image_enhance_scale_auto">Auto (2×–4× Adaptive)</string>
+    <string name="settings_read_image_enhance_scale_2x">Fixed 2×</string>
+    <string name="settings_read_image_enhance_scale_3x">Fixed 3×</string>
+    <string name="settings_read_image_enhance_scale_4x">Fixed 4×</string>
+    <string name="settings_read_image_enhance_show_badge">Show SR badge in reader</string>
+    <string name="settings_read_image_enhance_show_badge_summary">Display a corner pill badge when viewing an enhanced page</string>
+    <string name="settings_read_image_enhance_show_badge_model">Show model name in SR badge</string>
+    <string name="settings_read_image_enhance_show_badge_model_summary">Append the model name next to the SR scale factor in the badge</string>
     <string name="settings_read_image_enhance_import">Import external .onnx model</string>
-    <string name="settings_read_image_enhance_import_summary">Supports standard fixed-2× FP32 static-shape ONNX models (≤ 100 MB)</string>
+    <string name="settings_read_image_enhance_import_summary">Supports standard 2×/3×/4× FP32 static-shape ONNX models (≤ 100 MB)</string>
     <string name="settings_read_image_enhance_importing">Importing and validating ONNX model…</string>
     <string name="settings_read_image_enhance_import_success">Imported and selected model: %1$s</string>
     <string name="settings_read_image_enhance_import_failed_title">Failed to import model</string>
-    <string name="settings_read_image_enhance_import_failed_message">This model does not meet the fixed-2× ONNX contract:\n\n%1$s</string>
+    <string name="settings_read_image_enhance_import_failed_message">This model does not meet the 2×/3×/4× static ONNX contract:\n\n%1$s</string>
+    <string name="reader_enhance_badge_scale">SR %1$d×</string>
+    <string name="reader_enhance_badge_scale_model">SR %1$d× · %2$s</string>
+    <string name="gallery_menu_image_enhance_scale">Upscale factor:</string>
+    <string name="gallery_menu_image_enhance_anim_model">Animation model:</string>
+    <string name="gallery_menu_image_enhance_show_badge">Show SR badge</string>
+    <string name="gallery_menu_image_enhance_show_badge_model">Show model in badge</string>
+
+    <!-- Offline Batch Super-Resolution / Enhanced Zone -->
+    <string name="enhanced_zone">Enhanced Zone</string>
+    <string name="offline_enhance_fab_title">Batch Super-Resolution</string>
+    <string name="offline_enhance_confirm_title">Offline Batch Super-Resolution</string>
+    <string name="offline_enhance_selected_count">Selected %1$d galleries</string>
+    <string name="offline_enhance_scale_label">Scale mode</string>
+    <string name="offline_enhance_static_model_label">Static image model</string>
+    <string name="offline_enhance_anim_model_label">Animation model</string>
+    <string name="offline_enhance_start">Start</string>
+    <string name="offline_enhance_progress_title">Enhancing Offline…</string>
+    <string name="offline_enhance_run_in_background">Run in Background</string>
+    <string name="offline_enhance_go_to_zone">Open Enhanced Zone</string>
+    <string name="offline_enhance_cancel_task">Cancel</string>
+    <string name="offline_enhance_status_queued">Queued</string>
+    <string name="offline_enhance_status_running">Enhancing %1$d / %2$d</string>
+    <string name="offline_enhance_status_completed">Completed · %1$s</string>
+    <string name="offline_enhance_status_failed">Failed (%1$s)</string>
+    <string name="offline_enhance_status_cancelled">Cancelled</string>
+    <string name="offline_enhance_empty">No enhanced galleries yet.\nLong-press galleries in Downloads and tap the SR icon to enhance offline.</string>
+    <string name="offline_enhance_read">Read Enhanced</string>
+    <string name="offline_enhance_retry">Retry</string>
+    <string name="offline_enhance_delete_title">Delete Enhanced Copy</string>
+    <string name="offline_enhance_delete_confirm">Delete enhanced files for \"%1$s\"?\nYour original downloaded files will NOT be deleted.</string>
+    <string name="offline_enhance_deleted">Deleted enhanced files</string>
+    <string name="offline_enhance_notif_channel">Offline Super-Resolution</string>
+    <string name="offline_enhance_notif_running">Enhancing %1$s (%2$d/%3$d)</string>
+    <string name="offline_enhance_service_label">Offline Super-Resolution Service</string>
     <string name="settings_read_image_enhance_perf_mode">NPU performance mode</string>
     <string name="settings_read_image_enhance_perf_burst">Burst (Fastest)</string>
     <string name="settings_read_image_enhance_perf_balanced">Balanced (Cooler)</string>

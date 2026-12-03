@@ -23,6 +23,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -94,7 +95,10 @@ class ImageEnhanceManager internal constructor(
     fun getConfig(): EnhanceConfig = config
 
     fun updateConfig(newConfig: EnhanceConfig) {
-        val clean = newConfig.normalized()
+        val raw = newConfig.normalized()
+        val normStatic = modelRegistry.normalizeFamilyOrModelId(raw.modelId)
+        val normAnim = modelRegistry.normalizeFamilyOrModelId(raw.animatedModelId)
+        val clean = raw.copy(modelId = normStatic, animatedModelId = normAnim)
         val prev = config
         config = clean
         if (!clean.enabled && prev.enabled) {
@@ -125,19 +129,46 @@ class ImageEnhanceManager internal constructor(
         return modelRegistry.findModel(targetId)
     }
 
+    @JvmOverloads
+    fun resolveExecutionPlan(
+        modelIdOverride: String? = null,
+        targetScale: Int = EnhanceConfig.FIXED_SCALE,
+        animated: Boolean = false,
+    ): ModelExecutionPlan? {
+        val targetId = modelIdOverride?.takeIf { it.isNotBlank() } ?: config.modelIdFor(animated)
+        return modelRegistry.resolveExecutionPlan(targetId, targetScale)
+    }
+
+    @JvmOverloads
+    fun resolveModelFamilyName(
+        modelId: String?,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        return modelRegistry.findFamilyDisplayName(modelId, locale)
+    }
+
+    @JvmOverloads
+    fun getModelFamilies(): List<EnhanceModelFamily> = modelRegistry.getModelFamilies()
+
+    fun normalizeModelId(id: String?): String = modelRegistry.normalizeFamilyOrModelId(id)
+
     fun importCustomModel(uri: Uri): ModelImportResult {
         return modelRegistry.importCustomModel(appContext.contentResolver, uri)
     }
 
     fun deleteCustomModel(modelId: String): Boolean {
-        val wasConfigured = config.modelId == modelId
+        val wasStatic = config.modelId == modelId
+        val wasAnim = config.animatedModelId == modelId
         val wasSessionActive = diagnostics.snapshot().activeModelId == modelId
         val deleted = modelRegistry.deleteCustomModel(modelId)
         if (deleted) {
-            if (wasConfigured) {
-                config = config.copy(modelId = EnhanceConfig.DEFAULT_MODEL_ID)
+            if (wasStatic || wasAnim) {
+                config = config.copy(
+                    modelId = if (wasStatic) EnhanceConfig.DEFAULT_MODEL_ID else config.modelId,
+                    animatedModelId = if (wasAnim) EnhanceConfig.DEFAULT_ANIM_MODEL_ID else config.animatedModelId,
+                )
             }
-            if (wasConfigured || wasSessionActive) {
+            if (wasStatic || wasAnim || wasSessionActive) {
                 scheduler.postMaintenance {
                     upscaler.releaseSession()
                 }
@@ -176,6 +207,7 @@ class ImageEnhanceManager internal constructor(
         wasDownsampled: Boolean,
         maxCacheBytes: Long,
         frameCount: Int = 1,
+        requestedScaleOverride: Int = 0,
     ): SizeGuardDecision {
         val decision = ImageSizeGuard.evaluate(
             config = config,
@@ -185,6 +217,7 @@ class ImageEnhanceManager internal constructor(
             wasDownsampled = wasDownsampled,
             maxCacheBytes = maxCacheBytes,
             frameCount = frameCount,
+            requestedScaleOverride = requestedScaleOverride,
         )
         if (!decision.allowed && decision.reason != GuardSkipReason.ENHANCE_DISABLED) {
             diagnostics.recordPageSkipped(decision.reason)
@@ -276,33 +309,46 @@ class ImageEnhanceManager internal constructor(
      * Synchronously upscales [srcBitmap] on the caller thread (intended to run inside the
      * [EnhanceScheduler] worker job).
      */
+    @JvmOverloads
     fun upscaleBitmapSync(
         srcBitmap: Bitmap,
         modelIdOverride: String? = null,
         perfModeOverride: String? = null,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = 0,
     ): UpscaleOutcome {
         val cfg = config
         if (!cfg.enabled) {
             return UpscaleOutcome.Cancelled
         }
-        val spec = resolveActiveModelSpec(modelIdOverride)
+        val cleanScale = if (targetScale in 2..4) {
+            targetScale
+        } else {
+            ImageSizeGuard.desiredScaleFor(cfg.scaleMode, srcBitmap.width, srcBitmap.height)
+        }
+        val execPlan = resolveExecutionPlan(modelIdOverride, cleanScale, animated = false)
             ?: return UpscaleOutcome.Failed("No enhance model available")
         val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: cfg.perfMode
-        return upscaler.upscale(
+        val outcome = upscaler.upscaleWithPlan(
             srcBitmap = srcBitmap,
-            spec = spec,
+            execPlan = execPlan,
             perfMode = perf,
             isCancelled = isCancelled,
             onFirstCompileNotice = onFirstCompileNotice,
         )
+        return if (outcome is UpscaleOutcome.Success) {
+            outcome.copy(modelId = execPlan.primarySpec.familyId, scale = execPlan.scale)
+        } else {
+            outcome
+        }
     }
 
     /**
-     * Synchronously upscales an animated GIF or WebP container frame-by-frame into a 2x Animated
+     * Synchronously upscales an animated GIF or WebP container frame-by-frame into an Enhanced Animated
      * WebP byte payload on the caller thread (intended for the [EnhanceScheduler] worker).
      */
+    @JvmOverloads
     fun upscaleAnimatedSync(
         sourceBytes: ByteArray,
         modelIdOverride: String? = null,
@@ -313,18 +359,20 @@ class ImageEnhanceManager internal constructor(
         maxCacheBytes: Long,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = 0,
     ): AnimatedUpscaleOutcome {
         val cfg = config
         if (!cfg.enabled) {
             return AnimatedUpscaleOutcome.Cancelled
         }
-        val spec = resolveActiveModelSpec(modelIdOverride)
+        val targetModelOrFamily = modelIdOverride?.takeIf { it.isNotBlank() } ?: cfg.animatedModelId
+        val fallbackPlan = resolveExecutionPlan(targetModelOrFamily, targetScale.takeIf { it in 2..4 } ?: 2, animated = true)
             ?: return AnimatedUpscaleOutcome.Failed("No enhance model available")
         val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: cfg.perfMode
 
         val outcome = AnimatedPageUpscaler.upscale(
             sourceBytes = sourceBytes,
-            defaultModelId = spec.id,
+            defaultModelId = fallbackPlan.primarySpec.familyId,
             checkSourceDownsample = checkSourceDownsample,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
@@ -336,12 +384,19 @@ class ImageEnhanceManager internal constructor(
                     wasDownsampled = downsampled,
                     maxCacheBytes = maxCacheBytes,
                     frameCount = frameCount,
+                    requestedScaleOverride = targetScale,
                 )
             },
             upscaleFrameSync = { frameBmp, frameCancelled ->
-                upscaler.upscale(
+                val resolved = if (targetScale in 2..4) {
+                    targetScale
+                } else {
+                    ImageSizeGuard.desiredScaleFor(cfg.scaleMode, frameBmp.width, frameBmp.height)
+                }
+                val p = resolveExecutionPlan(targetModelOrFamily, resolved, animated = true) ?: fallbackPlan
+                upscaler.upscaleWithPlan(
                     srcBitmap = frameBmp,
-                    spec = spec,
+                    execPlan = p,
                     perfMode = perf,
                     isCancelled = frameCancelled,
                     onFirstCompileNotice = onFirstCompileNotice,
@@ -349,13 +404,112 @@ class ImageEnhanceManager internal constructor(
             },
             isCancelled = isCancelled,
             tileUpscaler = upscaler,
-            modelSpec = spec,
+            modelSpec = fallbackPlan.primarySpec,
             perfMode = perf,
             onFirstCompileNotice = onFirstCompileNotice,
+            targetScale = targetScale,
+            executionPlanResolver = { resolvedScale ->
+                resolveExecutionPlan(targetModelOrFamily, resolvedScale, animated = true)
+            },
         )
         if (outcome is AnimatedUpscaleOutcome.Failed) {
             diagnostics.recordPageFailure(outcome.message)
             EnhanceLog.w("Animated upscale failed: ${outcome.message}")
+        }
+        return outcome
+    }
+
+    /**
+     * Offline static upscale that ignores the global `enabled` toggle so batch processing works
+     * even when real-time reader SR is turned off.
+     */
+    @JvmOverloads
+    fun upscaleBitmapForOfflineSync(
+        srcBitmap: Bitmap,
+        modelId: String,
+        targetScale: Int,
+        perfModeOverride: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): UpscaleOutcome {
+        val execPlan = resolveExecutionPlan(modelId, targetScale.coerceIn(2, 4), animated = false)
+            ?: return UpscaleOutcome.Failed("No enhance model available")
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: config.perfMode
+        val outcome = upscaler.upscaleWithPlan(
+            srcBitmap = srcBitmap,
+            execPlan = execPlan,
+            perfMode = perf,
+            isCancelled = isCancelled,
+            onFirstCompileNotice = null,
+        )
+        return if (outcome is UpscaleOutcome.Success) {
+            outcome.copy(modelId = execPlan.primarySpec.familyId, scale = execPlan.scale)
+        } else {
+            outcome
+        }
+    }
+
+    /**
+     * Offline animated upscale that ignores the global `enabled` toggle.
+     */
+    @JvmOverloads
+    fun upscaleAnimatedForOfflineSync(
+        sourceBytes: ByteArray,
+        animModelId: String,
+        scaleMode: String,
+        perfModeOverride: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): AnimatedUpscaleOutcome {
+        val offlineCfg = config.copy(
+            enabled = true,
+            animatedModelId = animModelId,
+            scaleMode = EnhanceConfig.normalizeScaleMode(scaleMode),
+        ).normalized()
+        val targetModel = offlineCfg.animatedModelId
+        val fallbackPlan = resolveExecutionPlan(targetModel, 2, animated = true)
+            ?: return AnimatedUpscaleOutcome.Failed("No enhance model available")
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: offlineCfg.perfMode
+
+        val outcome = AnimatedPageUpscaler.upscale(
+            sourceBytes = sourceBytes,
+            defaultModelId = fallbackPlan.primarySpec.familyId,
+            checkSourceDownsample = false,
+            screenWidth = 0,
+            screenHeight = 0,
+            evaluateGuard = { width, height, frameCount, downsampled ->
+                ImageSizeGuard.evaluate(
+                    config = offlineCfg,
+                    width = width,
+                    height = height,
+                    animated = true,
+                    wasDownsampled = downsampled,
+                    maxCacheBytes = 0L,
+                    frameCount = frameCount,
+                )
+            },
+            upscaleFrameSync = { frameBmp, frameCancelled ->
+                val desired = ImageSizeGuard.desiredScaleFor(offlineCfg.scaleMode, frameBmp.width, frameBmp.height)
+                val p = resolveExecutionPlan(targetModel, desired, animated = true) ?: fallbackPlan
+                upscaler.upscaleWithPlan(
+                    srcBitmap = frameBmp,
+                    execPlan = p,
+                    perfMode = perf,
+                    isCancelled = frameCancelled,
+                    onFirstCompileNotice = null,
+                )
+            },
+            isCancelled = isCancelled,
+            tileUpscaler = upscaler,
+            modelSpec = fallbackPlan.primarySpec,
+            perfMode = perf,
+            onFirstCompileNotice = null,
+            targetScale = 0,
+            executionPlanResolver = { resolvedScale ->
+                resolveExecutionPlan(targetModel, resolvedScale, animated = true)
+            },
+        )
+        if (outcome is AnimatedUpscaleOutcome.Failed) {
+            diagnostics.recordPageFailure(outcome.message)
+            EnhanceLog.w("Offline animated upscale failed: ${outcome.message}")
         }
         return outcome
     }

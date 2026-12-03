@@ -38,9 +38,10 @@ sealed class AnimatedUpscaleOutcome {
         val motionCompensatedFrames: Int = 0,
         val inferredTiles: Int = 0,
         val baselineTiles: Int = 0,
+        val scale: Int = EnhanceConfig.FIXED_SCALE,
     ) : AnimatedUpscaleOutcome() {
         override fun toString(): String {
-            return "Success(modelId=$modelId, backend=$backend, ${width}x$height, " +
+            return "Success(modelId=$modelId, scale=${scale}x, backend=$backend, ${width}x$height, " +
                 "frames=$encodedFrames/$frameCount, skipped=$skippedDuplicates, refHits=$reusedRefFrames, " +
                 "roi=$roiFrames, partial=$partialTileFrames, full=$fullFrames, gme=$motionCompensatedFrames, " +
                 "tiles=$inferredTiles/$baselineTiles, bytes=${encodedBytes.size}, durationMs=$durationMs)"
@@ -77,6 +78,8 @@ object AnimatedPageUpscaler {
         modelSpec: EnhanceModelSpec? = null,
         perfMode: String = EnhanceConfig.PERF_MODE_BURST,
         onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = 0,
+        executionPlanResolver: ((Int) -> ModelExecutionPlan?)? = null,
     ): AnimatedUpscaleOutcome {
         if (isCancelled()) {
             return AnimatedUpscaleOutcome.Cancelled
@@ -107,8 +110,19 @@ object AnimatedPageUpscaler {
                 return AnimatedUpscaleOutcome.Cancelled
             }
 
-            val outW = header.width * EnhanceConfig.FIXED_SCALE
-            val outH = header.height * EnhanceConfig.FIXED_SCALE
+            val resolvedScale = when {
+                guard.resolvedScale in 2..4 -> guard.resolvedScale
+                targetScale in 2..4 -> targetScale
+                else -> EnhanceConfig.FIXED_SCALE
+            }
+            val execPlan = executionPlanResolver?.invoke(resolvedScale)
+            val effectiveSpec = execPlan?.primarySpec ?: modelSpec
+            val isTwoPassCascade = execPlan is ModelExecutionPlan.TwoPass2x
+            val canSinglePassTile = tileUpscaler != null && effectiveSpec != null && !isTwoPassCascade &&
+                (effectiveSpec.scale == resolvedScale || effectiveSpec.scale == 4)
+
+            val outW = header.width * resolvedScale
+            val outH = header.height * resolvedScale
             val encoder = NativeAnimBridge.openEncoder(outW, outH, header.loopCount)
                 ?: return AnimatedUpscaleOutcome.Failed("Failed to initialize animated WebP encoder")
 
@@ -122,7 +136,7 @@ object AnimatedPageUpscaler {
             }
 
             val refRing = try {
-                ReferenceFrameRing.create(header.width, header.height)
+                ReferenceFrameRing.create(header.width, header.height, resolvedScale)
             } catch (oom: OutOfMemoryError) {
                 if (!srcBitmap.isRecycled) srcBitmap.recycle()
                 encoder.close()
@@ -131,15 +145,15 @@ object AnimatedPageUpscaler {
                 )
             }
 
-            val hasTileUpscaler = tileUpscaler != null && modelSpec != null
-            val geom = if (hasTileUpscaler) {
-                tileUpscaler!!.resolveTileGeometry(modelSpec!!, perfMode, onFirstCompileNotice)
+            val geom = if (canSinglePassTile) {
+                tileUpscaler!!.resolveTileGeometry(effectiveSpec!!, perfMode, onFirstCompileNotice, resolvedScale)
             } else {
-                val effTile = (modelSpec?.tileSize ?: EnhanceModelSpec.DEFAULT_TILE_SIZE).coerceAtLeast(32)
-                val effOverlap = (modelSpec?.overlap ?: EnhanceModelSpec.DEFAULT_OVERLAP).coerceIn(4, effTile / 6)
-                TileGeometry(effTile, effOverlap, effOverlap * EnhanceConfig.FIXED_SCALE)
+                val effTile = (effectiveSpec?.tileSize ?: EnhanceModelSpec.DEFAULT_TILE_SIZE).coerceAtLeast(32)
+                val clampedOverlap = (effectiveSpec?.overlap ?: EnhanceModelSpec.DEFAULT_OVERLAP).coerceIn(4, effTile / 6)
+                val effOverlap = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+                TileGeometry(effTile, effOverlap, effOverlap * resolvedScale, resolvedScale)
             }
-            val gridTilePlan = TilePlan.create(header.width, header.height, geom.tileSize, geom.overlapIn)
+            val gridTilePlan = TilePlan.create(header.width, header.height, geom.tileSize, geom.overlapIn, scale = resolvedScale)
 
             try {
                 encoder.use { enc ->
@@ -191,7 +205,7 @@ object AnimatedPageUpscaler {
                                 format = header.format,
                                 tilePlan = gridTilePlan,
                                 allowCoalesce = allowCoalesce,
-                                enableGmeAndRoi = hasTileUpscaler,
+                                enableGmeAndRoi = canSinglePassTile,
                             )
 
                             when (plan) {
@@ -236,18 +250,29 @@ object AnimatedPageUpscaler {
                                         ring.acquireTargetFromReference(plan.refSlotIndex, plan.dx, plan.dy)
                                     }
 
-                                    val outcome = if (hasTileUpscaler) {
+                                    val outcome = if (canSinglePassTile) {
                                         tileUpscaler!!.upscaleInto(
                                             srcBitmap = srcBitmap,
                                             dstBitmap = targetSlot.refOut,
                                             plan = plan,
-                                            spec = modelSpec!!,
+                                            spec = effectiveSpec!!,
                                             perfMode = perfMode,
                                             isCancelled = isCancelled,
                                             onFirstCompileNotice = onFirstCompileNotice,
+                                            targetScale = resolvedScale,
                                         )
                                     } else {
-                                        val legacyOutcome = upscaleFrameSync(srcBitmap, isCancelled)
+                                        val legacyOutcome = if (tileUpscaler != null && execPlan != null) {
+                                            tileUpscaler.upscaleWithPlan(
+                                                srcBitmap = srcBitmap,
+                                                execPlan = execPlan,
+                                                perfMode = perfMode,
+                                                isCancelled = isCancelled,
+                                                onFirstCompileNotice = onFirstCompileNotice,
+                                            )
+                                        } else {
+                                            upscaleFrameSync(srcBitmap, isCancelled)
+                                        }
                                         if (legacyOutcome is UpscaleOutcome.Success) {
                                             try {
                                                 TemporalFrameAnalyzer.copyOrShiftBitmap(
@@ -415,7 +440,7 @@ object AnimatedPageUpscaler {
                         )
                         return AnimatedUpscaleOutcome.Success(
                             encodedBytes = assembled,
-                            modelId = resolvedModelId,
+                            modelId = effectiveSpec?.familyId ?: resolvedModelId,
                             backend = resolvedBackend,
                             width = outW,
                             height = outH,
@@ -430,6 +455,7 @@ object AnimatedPageUpscaler {
                             motionCompensatedFrames = motionCompensatedFrames,
                             inferredTiles = inferredTiles,
                             baselineTiles = baselineTiles,
+                            scale = resolvedScale,
                         )
                     }
                 }

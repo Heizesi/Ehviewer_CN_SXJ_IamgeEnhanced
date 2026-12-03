@@ -73,6 +73,7 @@ import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.enhance.EnhanceConfig;
+import com.hippo.ehviewer.enhance.EnhanceModelFamily;
 import com.hippo.ehviewer.enhance.EnhanceModelSpec;
 import com.hippo.ehviewer.enhance.ImageEnhanceManager;
 import com.hippo.ehviewer.enhance.QnnRuntimeEnv;
@@ -168,6 +169,8 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
     @Nullable
     private View mBattery;
     @Nullable
+    private TextView mEnhanceBadge;
+    @Nullable
     private View mSeekBarPanel;
     @Nullable
     private ImageView mAutoTransferPanel;
@@ -260,6 +263,11 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         if (ACTION_DIR.equals(mAction)) {
             if (mFilename != null) {
                 mGalleryProvider = new DirGalleryProvider(UniFile.fromFile(new File(mFilename)));
+            } else if (mUri != null) {
+                UniFile dir = UniFile.fromUri(this, mUri);
+                if (dir != null) {
+                    mGalleryProvider = new DirGalleryProvider(dir);
+                }
             }
         } else if (ACTION_EH.equals(mAction)) {
             if (mGalleryInfo != null) {
@@ -385,6 +393,11 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         setContentView(R.layout.activity_gallery);
         mGLRootView = (GLRootView) ViewUtils.$$(this, R.id.gl_root_view);
         mGalleryAdapter = new GalleryAdapter(mGLRootView, mGalleryProvider);
+        mGalleryAdapter.setOnPageStateListener(idx -> SimpleHandler.getInstance().post(() -> {
+            if (idx == mCurrentIndex) {
+                updateEnhanceBadge();
+            }
+        }));
         Resources resources = getResources();
         mGalleryView = new GalleryView.Builder(this, mGalleryAdapter).setListener(this).setLayoutMode(Settings.getReadingDirection()).setScaleMode(Settings.getPageScaling()).setStartPosition(Settings.getStartPosition()).setStartPage(startPage).setBackgroundColor(AttrResources.getAttrColor(this, android.R.attr.colorBackground)).setEdgeColor(AttrResources.getAttrColor(this, R.attr.colorEdgeEffect) & 0xffffff | 0x33000000).setPagerInterval(Settings.getShowPageInterval() ? resources.getDimensionPixelOffset(R.dimen.gallery_pager_interval) : 0).setScrollInterval(Settings.getShowPageInterval() ? resources.getDimensionPixelOffset(R.dimen.gallery_scroll_interval) : 0).setPageMinHeight(resources.getDimensionPixelOffset(R.dimen.gallery_page_min_height)).setPageInfoInterval(resources.getDimensionPixelOffset(R.dimen.gallery_page_info_interval)).setProgressColor(ResourcesUtils.getAttrColor(this, androidx.appcompat.R.attr.colorPrimary)).setProgressSize(resources.getDimensionPixelOffset(R.dimen.gallery_progress_size)).setPageTextColor(AttrResources.getAttrColor(this, android.R.attr.textColorSecondary)).setPageTextSize(resources.getDimensionPixelOffset(R.dimen.gallery_page_text_size)).setPageTextTypeface(Typeface.DEFAULT).setErrorTextColor(resources.getColor(R.color.red_500, null)).setErrorTextSize(resources.getDimensionPixelOffset(R.dimen.gallery_error_text_size)).setDefaultErrorString(resources.getString(R.string.error_unknown)).setEmptyString(resources.getString(R.string.error_empty)).build();
         mGLRootView.setContentPane(mGalleryView);
@@ -406,6 +419,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         mClock = ViewUtils.$$(this, R.id.clock);
         mProgress = (TextView) ViewUtils.$$(this, R.id.progress);
         mBattery = ViewUtils.$$(this, R.id.battery);
+        mEnhanceBadge = findViewById(R.id.enhance_badge);
         mClock.setVisibility(Settings.getShowClock() ? View.VISIBLE : View.GONE);
         mProgress.setVisibility(Settings.getShowProgress() ? View.VISIBLE : View.GONE);
         mBattery.setVisibility(Settings.getShowBattery() ? View.VISIBLE : View.GONE);
@@ -424,6 +438,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             mLayoutMode = mGalleryView.getLayoutMode();
         }
         updateSlider();
+        updateEnhanceBadge();
 
         // Update keep screen on
         if (Settings.getKeepScreenOn()) {
@@ -517,6 +532,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         mMaskView = null;
         mClock = null;
         mProgress = null;
+        mEnhanceBadge = null;
         mBattery = null;
         mSeekBarPanel = null;
         mAutoTransferPanel = null;
@@ -564,6 +580,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             EnhanceConfig latestConfig = ImageEnhanceManager.getInstance(this).getConfig();
             if (!latestConfig.equals(mLastEnhanceConfig)) {
                 mLastEnhanceConfig = latestConfig;
+                updateEnhanceBadge();
                 mGalleryProvider.onEnhanceConfigChanged();
             }
         }
@@ -740,6 +757,31 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         } else {
             mProgress.setText((mCurrentIndex + 1) + "/" + mSize);
         }
+    }
+
+    private void updateEnhanceBadge() {
+        TextView badge = mEnhanceBadge;
+        GalleryProvider provider = mGalleryProvider;
+        if (badge == null) {
+            return;
+        }
+        if (!Settings.getImageEnhanceShowBadge() || provider == null || mCurrentIndex < 0) {
+            badge.setVisibility(View.GONE);
+            return;
+        }
+        GalleryProvider.PageEnhanceInfo info = provider.getPageEnhanceInfo(mCurrentIndex);
+        if (info == null || !info.enhanced) {
+            badge.setVisibility(View.GONE);
+            return;
+        }
+        int scale = Math.max(2, info.scale);
+        if (Settings.getImageEnhanceShowBadgeModel()) {
+            String modelName = ImageEnhanceManager.getInstance(this).resolveModelFamilyName(info.modelId);
+            badge.setText(getString(R.string.reader_enhance_badge_scale_model, scale, modelName));
+        } else {
+            badge.setText(getString(R.string.reader_enhance_badge_scale, scale));
+        }
+        badge.setVisibility(View.VISIBLE);
     }
 
     @SuppressLint("SetTextI18n")
@@ -1200,7 +1242,12 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         private final SwitchCompat mImageEnhanceEnabled;
         private final View mImageEnhanceModelRow;
         private final Spinner mImageEnhanceModel;
-        private final List<EnhanceModelSpec> mEnhanceModels;
+        private final Spinner mImageEnhanceAnimModel;
+        private final Spinner mImageEnhanceScaleMode;
+        private final SwitchCompat mImageEnhanceShowBadge;
+        private final SwitchCompat mImageEnhanceShowBadgeModel;
+        private final List<EnhanceModelFamily> mEnhanceFamilies;
+        private final String[] mScaleModeValues;
 
         @SuppressLint("InflateParams")
         public GalleryMenuHelper(Context context) {
@@ -1223,6 +1270,11 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             mImageEnhanceEnabled = mView.findViewById(R.id.image_enhance_enabled);
             mImageEnhanceModelRow = mView.findViewById(R.id.image_enhance_model_row);
             mImageEnhanceModel = mView.findViewById(R.id.image_enhance_model);
+            mImageEnhanceAnimModel = mView.findViewById(R.id.image_enhance_anim_model);
+            mImageEnhanceScaleMode = mView.findViewById(R.id.image_enhance_scale_mode);
+            mImageEnhanceShowBadge = mView.findViewById(R.id.image_enhance_show_badge);
+            mImageEnhanceShowBadgeModel = mView.findViewById(R.id.image_enhance_show_badge_model);
+            mScaleModeValues = context.getResources().getStringArray(R.array.image_enhance_scale_mode_entry_values);
 
             mScreenRotation.setSelection(Settings.getScreenRotation());
             mReadingDirection.setSelection(Settings.getReadingDirection());
@@ -1242,42 +1294,80 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             mScreenLightness.setEnabled(Settings.getCustomScreenLightness());
 
             if (!QnnRuntimeEnv.isRuntimeSupportedSdk()) {
-                mEnhanceModels = Collections.emptyList();
+                mEnhanceFamilies = Collections.emptyList();
                 mImageEnhanceEnabled.setVisibility(View.GONE);
                 mImageEnhanceModelRow.setVisibility(View.GONE);
+                mImageEnhanceShowBadge.setVisibility(View.GONE);
+                mImageEnhanceShowBadgeModel.setVisibility(View.GONE);
             } else {
-                List<EnhanceModelSpec> available = ImageEnhanceManager.getInstance(context).getAvailableModels();
+                ImageEnhanceManager manager = ImageEnhanceManager.getInstance(context);
+                List<EnhanceModelFamily> available = manager.getModelFamilies();
                 if (available.isEmpty()) {
-                    mEnhanceModels = Collections.emptyList();
+                    mEnhanceFamilies = Collections.emptyList();
                     mImageEnhanceEnabled.setVisibility(View.GONE);
                     mImageEnhanceModelRow.setVisibility(View.GONE);
                 } else {
-                    mEnhanceModels = available;
+                    mEnhanceFamilies = available;
                     CharSequence[] entries = new CharSequence[available.size()];
-                    String currentModelId = Settings.getImageEnhanceModelId();
-                    int selectedIndex = 0;
+                    String currentStaticId = manager.normalizeModelId(Settings.getImageEnhanceModelId());
+                    String currentAnimId = manager.normalizeModelId(Settings.getImageEnhanceAnimModelId());
+                    int staticIndex = 0;
+                    int animIndex = 0;
                     for (int i = 0; i < available.size(); i++) {
-                        EnhanceModelSpec spec = available.get(i);
-                        entries[i] = spec.localizedNameForLocale();
-                        if (TextUtils.equals(spec.getId(), currentModelId)) {
-                            selectedIndex = i;
+                        EnhanceModelFamily fam = available.get(i);
+                        entries[i] = fam.localizedNameForLocale();
+                        if (TextUtils.equals(fam.getId(), currentStaticId)) {
+                            staticIndex = i;
+                        }
+                        if (TextUtils.equals(fam.getId(), currentAnimId)) {
+                            animIndex = i;
                         }
                     }
-                    ArrayAdapter<CharSequence> adapter = new ArrayAdapter<>(
+                    ArrayAdapter<CharSequence> staticAdapter = new ArrayAdapter<>(
                             context,
                             R.layout.item_cute_spinner_item,
                             entries
                     );
-                    adapter.setDropDownViewResource(androidx.appcompat.R.layout.support_simple_spinner_dropdown_item);
-                    mImageEnhanceModel.setAdapter(adapter);
-                    mImageEnhanceModel.setSelection(selectedIndex);
+                    staticAdapter.setDropDownViewResource(androidx.appcompat.R.layout.support_simple_spinner_dropdown_item);
+                    mImageEnhanceModel.setAdapter(staticAdapter);
+                    mImageEnhanceModel.setSelection(staticIndex);
+
+                    ArrayAdapter<CharSequence> animAdapter = new ArrayAdapter<>(
+                            context,
+                            R.layout.item_cute_spinner_item,
+                            entries
+                    );
+                    animAdapter.setDropDownViewResource(androidx.appcompat.R.layout.support_simple_spinner_dropdown_item);
+                    mImageEnhanceAnimModel.setAdapter(animAdapter);
+                    mImageEnhanceAnimModel.setSelection(animIndex);
+
+                    String currentScaleMode = Settings.getImageEnhanceScaleMode();
+                    int scaleIndex = 0;
+                    for (int i = 0; i < mScaleModeValues.length; i++) {
+                        if (TextUtils.equals(mScaleModeValues[i], currentScaleMode)) {
+                            scaleIndex = i;
+                            break;
+                        }
+                    }
+                    mImageEnhanceScaleMode.setSelection(scaleIndex);
 
                     boolean enhanceEnabled = Settings.getImageEnhanceEnabled();
                     mImageEnhanceEnabled.setChecked(enhanceEnabled);
                     mImageEnhanceModel.setEnabled(enhanceEnabled);
-                    mImageEnhanceEnabled.setOnCheckedChangeListener((buttonView, isChecked) ->
-                            mImageEnhanceModel.setEnabled(isChecked));
+                    mImageEnhanceAnimModel.setEnabled(enhanceEnabled);
+                    mImageEnhanceScaleMode.setEnabled(enhanceEnabled);
+                    mImageEnhanceEnabled.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                        mImageEnhanceModel.setEnabled(isChecked);
+                        mImageEnhanceAnimModel.setEnabled(isChecked);
+                        mImageEnhanceScaleMode.setEnabled(isChecked);
+                    });
                 }
+                boolean showBadge = Settings.getImageEnhanceShowBadge();
+                mImageEnhanceShowBadge.setChecked(showBadge);
+                mImageEnhanceShowBadgeModel.setChecked(Settings.getImageEnhanceShowBadgeModel());
+                mImageEnhanceShowBadgeModel.setEnabled(showBadge);
+                mImageEnhanceShowBadge.setOnCheckedChangeListener((buttonView, isChecked) ->
+                        mImageEnhanceShowBadgeModel.setEnabled(isChecked));
             }
 
             mVolumePage.setOnCheckedChangeListener(this::onVolumePageChange);
@@ -1330,17 +1420,35 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             boolean oldReadingFullscreen = Settings.getReadingFullscreen();
             boolean oldEnhanceEnabled = Settings.getImageEnhanceEnabled();
             String oldEnhanceModelId = Settings.getImageEnhanceModelId();
+            String oldEnhanceAnimModelId = Settings.getImageEnhanceAnimModelId();
+            String oldEnhanceScaleMode = Settings.getImageEnhanceScaleMode();
             boolean newEnhanceEnabled = oldEnhanceEnabled;
             String newEnhanceModelId = oldEnhanceModelId;
+            String newEnhanceAnimModelId = oldEnhanceAnimModelId;
+            String newEnhanceScaleMode = oldEnhanceScaleMode;
 
-            if (QnnRuntimeEnv.isRuntimeSupportedSdk() && !mEnhanceModels.isEmpty()) {
-                newEnhanceEnabled = mImageEnhanceEnabled.isChecked();
-                int modelPos = mImageEnhanceModel.getSelectedItemPosition();
-                if (modelPos >= 0 && modelPos < mEnhanceModels.size()) {
-                    newEnhanceModelId = mEnhanceModels.get(modelPos).getId();
+            if (QnnRuntimeEnv.isRuntimeSupportedSdk()) {
+                if (!mEnhanceFamilies.isEmpty()) {
+                    newEnhanceEnabled = mImageEnhanceEnabled.isChecked();
+                    int modelPos = mImageEnhanceModel.getSelectedItemPosition();
+                    if (modelPos >= 0 && modelPos < mEnhanceFamilies.size()) {
+                        newEnhanceModelId = mEnhanceFamilies.get(modelPos).getId();
+                    }
+                    int animPos = mImageEnhanceAnimModel.getSelectedItemPosition();
+                    if (animPos >= 0 && animPos < mEnhanceFamilies.size()) {
+                        newEnhanceAnimModelId = mEnhanceFamilies.get(animPos).getId();
+                    }
+                    int scalePos = mImageEnhanceScaleMode.getSelectedItemPosition();
+                    if (scalePos >= 0 && scalePos < mScaleModeValues.length) {
+                        newEnhanceScaleMode = mScaleModeValues[scalePos];
+                    }
+                    Settings.putImageEnhanceEnabled(newEnhanceEnabled);
+                    Settings.putImageEnhanceModelId(newEnhanceModelId);
+                    Settings.putImageEnhanceAnimModelId(newEnhanceAnimModelId);
+                    Settings.putImageEnhanceScaleMode(newEnhanceScaleMode);
                 }
-                Settings.putImageEnhanceEnabled(newEnhanceEnabled);
-                Settings.putImageEnhanceModelId(newEnhanceModelId);
+                Settings.putImageEnhanceShowBadge(mImageEnhanceShowBadge.isChecked());
+                Settings.putImageEnhanceShowBadgeModel(mImageEnhanceShowBadgeModel.isChecked());
                 mLastEnhanceConfig = ImageEnhanceManager.getInstance(GalleryActivity.this).getConfig();
             }
 
@@ -1409,13 +1517,19 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
 
             if (oldReadingFullscreen != readingFullscreen) {
                 recreate();
-            } else if (QnnRuntimeEnv.isRuntimeSupportedSdk()
-                    && mGalleryProvider != null
-                    && !mEnhanceModels.isEmpty()) {
-                boolean enhanceChanged = oldEnhanceEnabled != newEnhanceEnabled
-                        || (newEnhanceEnabled && !TextUtils.equals(oldEnhanceModelId, newEnhanceModelId));
-                if (enhanceChanged) {
-                    mGalleryProvider.onEnhanceConfigChanged();
+            } else {
+                updateEnhanceBadge();
+                if (QnnRuntimeEnv.isRuntimeSupportedSdk()
+                        && mGalleryProvider != null
+                        && !mEnhanceFamilies.isEmpty()) {
+                    boolean enhanceChanged = oldEnhanceEnabled != newEnhanceEnabled
+                            || (newEnhanceEnabled && (
+                                    !TextUtils.equals(oldEnhanceModelId, newEnhanceModelId)
+                                            || !TextUtils.equals(oldEnhanceAnimModelId, newEnhanceAnimModelId)
+                                            || !TextUtils.equals(oldEnhanceScaleMode, newEnhanceScaleMode)));
+                    if (enhanceChanged) {
+                        mGalleryProvider.onEnhanceConfigChanged();
+                    }
                 }
             }
         }
@@ -1483,11 +1597,13 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
                     GalleryActivity.this.mSize = mValue;
                     updateSlider();
                     updateProgress();
+                    updateEnhanceBadge();
                     break;
                 case KEY_CURRENT_INDEX:
                     GalleryActivity.this.mCurrentIndex = mValue;
                     updateSlider();
                     updateProgress();
+                    updateEnhanceBadge();
                     break;
                 case KEY_TAP_MENU_AREA:
                     onTapMenuArea();

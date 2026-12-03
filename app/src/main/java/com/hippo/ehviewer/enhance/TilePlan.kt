@@ -65,6 +65,7 @@ data class TilePlan(
     val xSlices: List<AxisSlice>,
     val ySlices: List<AxisSlice>,
     val tiles: List<TileStep>,
+    val scale: Int = EnhanceConfig.FIXED_SCALE,
 ) {
     val isSingleTileFastPath: Boolean
         get() = xSlices.size == 1 && ySlices.size == 1
@@ -88,6 +89,7 @@ data class TilePlan(
             inputHeight: Int,
             tileSize: Int = EnhanceModelSpec.DEFAULT_TILE_SIZE,
             overlapIn: Int = EnhanceModelSpec.DEFAULT_OVERLAP,
+            scale: Int = EnhanceConfig.FIXED_SCALE,
         ): TilePlan {
             require(inputWidth > 0 && inputHeight > 0) {
                 "Invalid image dimensions ${inputWidth}x${inputHeight}"
@@ -95,24 +97,32 @@ data class TilePlan(
             require(tileSize >= 32) {
                 "tileSize must be >= 32, got $tileSize"
             }
+            require(scale in 2..4) {
+                "Unsupported SR scale=$scale; expected one of 2, 3, 4"
+            }
 
-            val effOverlapIn = overlapIn.coerceIn(4, tileSize / 6)
-            val overlapOut = SCALE * effOverlapIn
-            val tileOutSize = SCALE * tileSize
-            val outW = SCALE * inputWidth
-            val outH = SCALE * inputHeight
+            // Force even input overlap so overlapOut = scale * effOverlapIn is always even
+            // and marginOut = overlapOut / 2 stays exact even for 3x.
+            val clampedOverlap = overlapIn.coerceIn(4, tileSize / 6)
+            val effOverlapIn = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+            val overlapOut = scale * effOverlapIn
+            val tileOutSize = scale * tileSize
+            val outW = scale * inputWidth
+            val outH = scale * inputHeight
 
             val xSlices = buildAxisSlices(
                 inputLen = inputWidth,
                 tileSize = tileSize,
                 effOverlapIn = effOverlapIn,
                 tileOutSize = tileOutSize,
+                scale = scale,
             )
             val ySlices = buildAxisSlices(
                 inputLen = inputHeight,
                 tileSize = tileSize,
                 effOverlapIn = effOverlapIn,
                 tileOutSize = tileOutSize,
+                scale = scale,
             )
 
             // Row-major order `(ty, tx)` is required by C++ dual-strip FP32 blending.
@@ -152,6 +162,7 @@ data class TilePlan(
                 xSlices = xSlices,
                 ySlices = ySlices,
                 tiles = tiles,
+                scale = scale,
             )
         }
 
@@ -160,8 +171,9 @@ data class TilePlan(
             tileSize: Int,
             effOverlapIn: Int,
             tileOutSize: Int,
+            scale: Int,
         ): List<AxisSlice> {
-            val outLen = SCALE * inputLen
+            val outLen = scale * inputLen
             if (inputLen <= tileSize) {
                 return listOf(
                     AxisSlice(
@@ -176,46 +188,47 @@ data class TilePlan(
                 )
             }
 
+            val overlapOut = scale * effOverlapIn
+            val marginOut = overlapOut / 2
             val strideIn = tileSize - 2 * effOverlapIn
-            val strideOut = SCALE * strideIn
-            val overlapOut = SCALE * effOverlapIn
+            val strideOut = scale * strideIn
             val slices = ArrayList<AxisSlice>()
 
             var k = 0
             while (true) {
                 val srcStart = k * strideIn - effOverlapIn
-                val maxCoveredOut = k * strideOut + tileOutSize - 3 * effOverlapIn
+                val maxCoveredOut = k * strideOut + tileOutSize - overlapOut - marginOut
                 val isLast = maxCoveredOut >= outLen
                 if (k == 0) {
-                    // Since inputLen > tileSize -> outLen > tileOutSize > tileOutSize - 3*effOverlapIn, k=0 is never last.
-                    val validLen = tileOutSize - 3 * effOverlapIn
+                    // Since inputLen > tileSize -> outLen > tileOutSize > tileOutSize - overlapOut - marginOut, k=0 is never last.
+                    val validLen = tileOutSize - overlapOut - marginOut
                     slices.add(
                         AxisSlice(
                             index = 0,
                             srcStart = srcStart,
                             dstStart = 0,
-                            validStart = overlapOut, // Discard outer 2*O output border on left edge.
+                            validStart = overlapOut, // Discard outer scale*O output border on left edge.
                             validLen = validLen,
                             hasPrevOverlap = false,
                             keepNextOverlap = true,
                         )
                     )
                 } else if (!isLast) {
-                    val dstStart = k * strideOut - effOverlapIn
-                    val validLen = tileOutSize - 2 * effOverlapIn
+                    val dstStart = k * strideOut - marginOut
+                    val validLen = tileOutSize - 2 * marginOut
                     slices.add(
                         AxisSlice(
                             index = k,
                             srcStart = srcStart,
                             dstStart = dstStart,
-                            validStart = effOverlapIn,
+                            validStart = marginOut,
                             validLen = validLen,
                             hasPrevOverlap = true,
                             keepNextOverlap = true,
                         )
                     )
                 } else {
-                    val dstStart = k * strideOut - effOverlapIn
+                    val dstStart = k * strideOut - marginOut
                     val validLen = outLen - dstStart
                     check(validLen > overlapOut) {
                         "Invariant violated: final slice validLen=$validLen <= overlapOut=$overlapOut"
@@ -225,7 +238,7 @@ data class TilePlan(
                             index = k,
                             srcStart = srcStart,
                             dstStart = dstStart,
-                            validStart = effOverlapIn,
+                            validStart = marginOut,
                             validLen = validLen,
                             hasPrevOverlap = true,
                             keepNextOverlap = false,

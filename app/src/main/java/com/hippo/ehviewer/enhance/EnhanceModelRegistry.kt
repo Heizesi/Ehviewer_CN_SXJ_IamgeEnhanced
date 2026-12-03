@@ -126,12 +126,115 @@ class EnhanceModelRegistry internal constructor(
     }
 
     @Synchronized
+    fun normalizeFamilyOrModelId(id: String?): String {
+        ensureLoaded()
+        val raw = id?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return defaultFamilyIdLocked()
+        }
+        models[raw]?.let { return it.familyId }
+        if (models.values.any { it.familyId == raw }) {
+            return raw
+        }
+        LEGACY_MODEL_ALIASES[raw]?.let { alias ->
+            if (models.values.any { it.familyId == alias }) {
+                return alias
+            }
+        }
+        return raw
+    }
+
+    @Synchronized
+    fun getModelFamilies(): List<EnhanceModelFamily> {
+        ensureLoaded()
+        val grouped = LinkedHashMap<String, MutableList<EnhanceModelSpec>>()
+        for (spec in models.values) {
+            grouped.getOrPut(spec.familyId) { ArrayList() }.add(spec)
+        }
+        return grouped.entries.map { (famId, specs) ->
+            val rep = specs.firstOrNull { it.scale == 2 } ?: specs.first()
+            EnhanceModelFamily(
+                id = famId,
+                displayName = rep.familyName,
+                displayNameZh = rep.familyNameZh,
+                description = rep.description,
+                descriptionZh = rep.descriptionZh,
+                recommendedFor = rep.recommendedFor,
+                source = rep.source,
+                nativeScales = specs.map { it.scale }.distinct().sorted(),
+            )
+        }
+    }
+
+    @Synchronized
+    fun findFamily(familyOrModelId: String?): EnhanceModelFamily? {
+        val famId = normalizeFamilyOrModelId(familyOrModelId)
+        val families = getModelFamilies()
+        return families.firstOrNull { it.id == famId }
+            ?: families.firstOrNull { it.id == defaultFamilyIdLocked() }
+            ?: families.firstOrNull()
+    }
+
+    @JvmOverloads
+    fun findFamilyDisplayName(familyOrModelId: String?, locale: Locale = Locale.getDefault()): String {
+        return findFamily(familyOrModelId)?.localizedNameForLocale(locale)
+            ?: (familyOrModelId ?: "")
+    }
+
+    @Synchronized
+    fun resolveExecutionPlan(familyOrModelId: String?, targetScale: Int): ModelExecutionPlan? {
+        ensureLoaded()
+        if (models.isEmpty()) return null
+        val scale = targetScale.coerceIn(2, 4)
+        val famId = normalizeFamilyOrModelId(familyOrModelId)
+        var specs = models.values.filter { it.familyId == famId }
+        if (specs.isEmpty()) {
+            val fallbackFamId = defaultFamilyIdLocked()
+            specs = models.values.filter { it.familyId == fallbackFamId }
+                .ifEmpty { listOf(models.values.first()) }
+        }
+
+        specs.firstOrNull { it.scale == scale }?.let { exact ->
+            return ModelExecutionPlan.SinglePass(exact, scale)
+        }
+        if (scale in 2..3) {
+            specs.firstOrNull { it.scale == 4 }?.let { model4x ->
+                return ModelExecutionPlan.SinglePass(model4x, scale)
+            }
+        }
+        if (scale in 3..4) {
+            specs.firstOrNull { it.scale == 2 }?.let { model2x ->
+                return ModelExecutionPlan.TwoPass2x(model2x, scale)
+            }
+        }
+        val first = specs.first()
+        return ModelExecutionPlan.SinglePass(first, first.scale)
+    }
+
+    @Synchronized
     fun findModel(modelId: String?): EnhanceModelSpec? {
         ensureLoaded()
         if (!modelId.isNullOrBlank()) {
-            models[modelId]?.let { return it }
+            val clean = modelId.trim()
+            models[clean]?.let { return it }
+            val byFamily = models.values.filter { it.familyId == clean }
+            if (byFamily.isNotEmpty()) {
+                return byFamily.firstOrNull { it.scale == 2 } ?: byFamily.first()
+            }
+            LEGACY_MODEL_ALIASES[clean]?.let { alias ->
+                val aliased = models.values.filter { it.familyId == alias }
+                if (aliased.isNotEmpty()) {
+                    return aliased.firstOrNull { it.scale == 2 } ?: aliased.first()
+                }
+            }
         }
         return models.values.firstOrNull { it.isDefault } ?: models.values.firstOrNull()
+    }
+
+    private fun defaultFamilyIdLocked(): String {
+        return models.values.firstOrNull { it.isDefault }?.familyId
+            ?: models.values.firstOrNull()?.familyId
+            ?: EnhanceConfig.DEFAULT_MODEL_ID
     }
 
     /**
@@ -314,8 +417,8 @@ class EnhanceModelRegistry internal constructor(
                 id = modelId,
                 displayName = cleanBaseName,
                 displayNameZh = cleanBaseName,
-                description = "Custom 2x ONNX model (${valid.tileSize}x${valid.tileSize})",
-                descriptionZh = "用户导入 2× ONNX 模型 (${valid.tileSize}×${valid.tileSize})",
+                description = "Custom ${valid.scale}x ONNX model (${valid.tileSize}x${valid.tileSize})",
+                descriptionZh = "用户导入 ${valid.scale}× ONNX 模型 (${valid.tileSize}×${valid.tileSize})",
                 source = ModelSource.CUSTOM,
                 assetPath = null,
                 localFile = destFile,
@@ -326,6 +429,10 @@ class EnhanceModelRegistry internal constructor(
                 sizeBytes = totalBytes,
                 sha256 = sha256,
                 isDefault = false,
+                familyId = modelId,
+                familyName = cleanBaseName,
+                familyNameZh = cleanBaseName,
+                recommendedFor = EnhanceModelSpec.RECOMMENDED_BOTH,
             )
 
             synchronized(this) {
@@ -472,6 +579,10 @@ class EnhanceModelRegistry internal constructor(
                         sizeBytes = obj.getLongValue("sizeBytes"),
                         sha256 = obj.getString("sha256").orEmpty(),
                         isDefault = false,
+                        familyId = id,
+                        familyName = name,
+                        familyNameZh = name,
+                        recommendedFor = EnhanceModelSpec.RECOMMENDED_BOTH,
                     )
                 )
             }
@@ -519,6 +630,11 @@ class EnhanceModelRegistry internal constructor(
         const val MIN_TILE_SIZE = 64
         const val MAX_TILE_SIZE = 1024
 
+        private val LEGACY_MODEL_ALIASES = mapOf(
+            "realesr_animevideov3_x2" to "animevideo_v3",
+            "animejanai_hd_v3_compact_x2" to "animejanai_compact",
+        )
+
         @JvmStatic
         fun parseBuiltinManifestJson(jsonText: String, builtinDir: File): List<EnhanceModelSpec> {
             val root = JSON.parseObject(jsonText) ?: return emptyList()
@@ -529,18 +645,20 @@ class EnhanceModelRegistry internal constructor(
                 val id = obj.getString("id")?.takeIf { it.isNotBlank() } ?: continue
                 val assetPath = obj.getString("assetPath")?.takeIf { it.isNotBlank() } ?: continue
                 val assetFileName = File(assetPath).name
+                val displayName = obj.getString("displayName").orEmpty().ifBlank { id }
+                val displayNameZh = obj.getString("displayNameZh").orEmpty()
                 list.add(
                     EnhanceModelSpec(
                         id = id,
-                        displayName = obj.getString("displayName").orEmpty().ifBlank { id },
-                        displayNameZh = obj.getString("displayNameZh").orEmpty(),
+                        displayName = displayName,
+                        displayNameZh = displayNameZh,
                         description = obj.getString("description").orEmpty(),
                         descriptionZh = obj.getString("descriptionZh").orEmpty(),
                         source = ModelSource.BUILTIN,
                         assetPath = assetPath,
                         localFile = File(builtinDir, assetFileName),
                         architecture = obj.getString("architecture").orEmpty(),
-                        scale = obj.getIntValue("scale").let { if (it > 0) it else EnhanceConfig.FIXED_SCALE },
+                        scale = obj.getIntValue("scale").let { if (it in 2..4) it else EnhanceConfig.FIXED_SCALE },
                         tileSize = obj.getIntValue("tileSize").let {
                             if (it > 0) it else EnhanceModelSpec.DEFAULT_TILE_SIZE
                         },
@@ -553,6 +671,12 @@ class EnhanceModelRegistry internal constructor(
                         license = obj.getString("license").orEmpty(),
                         sourceUrl = obj.getString("sourceUrl").orEmpty(),
                         isDefault = obj.getBooleanValue("isDefault"),
+                        familyId = obj.getString("familyId").orEmpty().ifBlank { id },
+                        familyName = obj.getString("familyName").orEmpty().ifBlank { displayName },
+                        familyNameZh = obj.getString("familyNameZh").orEmpty().ifBlank { displayNameZh },
+                        recommendedFor = obj.getString("recommendedFor").orEmpty().ifBlank {
+                            EnhanceModelSpec.RECOMMENDED_BOTH
+                        },
                     )
                 )
             }
@@ -560,9 +684,9 @@ class EnhanceModelRegistry internal constructor(
         }
 
         /**
-         * Enforces the unified ONNX contract for 2x NPU super-resolution models:
+         * Enforces the unified ONNX contract for NPU super-resolution models:
          * single NCHW FP32 static square input `[1, 3, H, H]` (`64 <= H <= 1024`) ->
-         * single NCHW FP32 output `[1, 3, 2*H, 2*H]`.
+         * single NCHW FP32 output `[1, 3, s*H, s*H]` (`s in 2..4`).
          */
         @JvmStatic
         fun validateTensorContract(header: ParsedModelHeader): ModelValidationResult {
@@ -607,13 +731,14 @@ class EnhanceModelRegistry internal constructor(
             }
             val outH = outShape[2]
             val outW = outShape[3]
-            if (outH != inH * 2L || outW != inW * 2L) {
+            val scaleLong = if (inH > 0L) outH / inH else 0L
+            if (outH != outW || outH % inH != 0L || scaleLong !in 2L..4L) {
                 val ratioDesc = if (outH % inH == 0L) "${outH / inH}x" else "${outH.toFloat() / inH.toFloat()}x"
                 return ModelValidationResult.Invalid(
-                    "Model upscale factor is $ratioDesc (${inH}x${inW} -> ${outH}x${outW}); only fixed 2x models are supported"
+                    "Model upscale factor is $ratioDesc (${inH}x${inW} -> ${outH}x${outW}); only 2x/3x/4x models are supported"
                 )
             }
-            return ModelValidationResult.Valid(tileSize = inH.toInt(), scale = EnhanceConfig.FIXED_SCALE)
+            return ModelValidationResult.Valid(tileSize = inH.toInt(), scale = scaleLong.toInt())
         }
 
         @JvmStatic

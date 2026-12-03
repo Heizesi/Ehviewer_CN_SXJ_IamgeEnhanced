@@ -46,14 +46,53 @@ class EnhanceDiskCache @JvmOverloads constructor(
 
     private val diskCache = SimpleDiskCache(cacheDir, maxSizeBytes.coerceAtLeast(1024 * 1024))
 
-    fun contain(galleryKey: String, index: Int, modelId: String): Boolean {
+    @JvmOverloads
+    fun contain(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+    ): Boolean {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return false
         }
-        return diskCache.contain(entryKey(galleryKey, index, modelId))
+        return diskCache.contain(entryKey(galleryKey, index, modelId, scale))
     }
 
-    fun putBitmap(galleryKey: String, index: Int, modelId: String, bitmap: Bitmap): Boolean {
+    @JvmOverloads
+    fun findBestCachedScale(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        scaleMode: String = EnhanceConfig.SCALE_MODE_AUTO,
+        requestedScale: Int = 0,
+    ): Int {
+        if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
+            return 0
+        }
+        val candidates = when {
+            requestedScale in 2..4 -> intArrayOf(requestedScale)
+            EnhanceConfig.normalizeScaleMode(scaleMode) != EnhanceConfig.SCALE_MODE_AUTO -> {
+                intArrayOf(EnhanceConfig.normalizeScaleMode(scaleMode).toInt())
+            }
+            else -> intArrayOf(4, 3, 2)
+        }
+        for (s in candidates) {
+            if (contain(galleryKey, index, modelId, s)) {
+                return s
+            }
+        }
+        return 0
+    }
+
+    @JvmOverloads
+    fun putBitmap(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        bitmap: Bitmap,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+    ): Boolean {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return false
         }
@@ -67,39 +106,49 @@ class EnhanceDiskCache @JvmOverloads constructor(
         val ok = try {
             bitmap.compress(format, quality, baos)
         } catch (t: Throwable) {
-            EnhanceLog.w("EnhanceDiskCache compress failed (index=$index, model=$modelId): ${t.message}")
+            EnhanceLog.w("EnhanceDiskCache compress failed (index=$index, model=$modelId, scale=${scale}x): ${t.message}")
             false
         }
         if (!ok || baos.size() <= 0) {
             return false
         }
-        return diskCache.put(entryKey(galleryKey, index, modelId), ByteArrayInputStream(baos.toByteArray()))
+        return diskCache.put(entryKey(galleryKey, index, modelId, scale), ByteArrayInputStream(baos.toByteArray()))
     }
 
-    fun putRawBytes(galleryKey: String, index: Int, modelId: String, bytes: ByteArray): Boolean {
+    @JvmOverloads
+    fun putRawBytes(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        bytes: ByteArray,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+    ): Boolean {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0 || bytes.isEmpty()) {
             return false
         }
-        return diskCache.put(entryKey(galleryKey, index, modelId), ByteArrayInputStream(bytes))
+        return diskCache.put(entryKey(galleryKey, index, modelId, scale), ByteArrayInputStream(bytes))
     }
 
+    @JvmOverloads
     fun decodeImage(
         galleryKey: String,
         index: Int,
         modelId: String,
         config: EnhanceConfig,
         maxMemoryCacheBytes: Long,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
     ): Image? {
-        val bytes = readEntryBytes(galleryKey, index, modelId) ?: return null
+        val cleanScale = scale.coerceIn(2, 4)
+        val bytes = readEntryBytes(galleryKey, index, modelId, cleanScale) ?: return null
         if (AnimatedImageDetector.isAnimatedGifOrWebp(bytes)) {
             val size = AnimatedImageDetector.readAnimatedCanvasSize(bytes) ?: return null
             val outW = size[0]
             val outH = size[1]
-            if (outW < EnhanceConfig.FIXED_SCALE || outH < EnhanceConfig.FIXED_SCALE) {
+            if (outW < cleanScale || outH < cleanScale) {
                 return null
             }
-            val origW = outW / EnhanceConfig.FIXED_SCALE
-            val origH = outH / EnhanceConfig.FIXED_SCALE
+            val origW = outW / cleanScale
+            val origH = outH / cleanScale
             val decision = ImageSizeGuard.evaluate(
                 config = config,
                 width = origW,
@@ -107,13 +156,14 @@ class EnhanceDiskCache @JvmOverloads constructor(
                 animated = true,
                 wasDownsampled = false,
                 maxCacheBytes = maxMemoryCacheBytes,
+                requestedScaleOverride = cleanScale,
             )
-            if (!decision.allowed) {
+            if (!decision.allowed || decision.resolvedScale != cleanScale) {
                 return null
             }
             return Image.decodeAnimatedPreScaled(bytes)
         }
-        val bmp = decodeStaticBitmapFromBytes(bytes, index, modelId, config, maxMemoryCacheBytes)
+        val bmp = decodeStaticBitmapFromBytes(bytes, index, modelId, cleanScale, config, maxMemoryCacheBytes)
             ?: return null
         val img = Image.create(bmp)
         if (img == null && !bmp.isRecycled) {
@@ -122,28 +172,31 @@ class EnhanceDiskCache @JvmOverloads constructor(
         return img
     }
 
+    @JvmOverloads
     fun decodeBitmap(
         galleryKey: String,
         index: Int,
         modelId: String,
         config: EnhanceConfig,
         maxMemoryCacheBytes: Long,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
     ): Bitmap? {
-        val bytes = readEntryBytes(galleryKey, index, modelId) ?: return null
-        return decodeStaticBitmapFromBytes(bytes, index, modelId, config, maxMemoryCacheBytes)
+        val cleanScale = scale.coerceIn(2, 4)
+        val bytes = readEntryBytes(galleryKey, index, modelId, cleanScale) ?: return null
+        return decodeStaticBitmapFromBytes(bytes, index, modelId, cleanScale, config, maxMemoryCacheBytes)
     }
 
-    private fun readEntryBytes(galleryKey: String, index: Int, modelId: String): ByteArray? {
+    private fun readEntryBytes(galleryKey: String, index: Int, modelId: String, scale: Int): ByteArray? {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return null
         }
-        val key = entryKey(galleryKey, index, modelId)
+        val key = entryKey(galleryKey, index, modelId, scale)
         val pipe = diskCache.getInputStreamPipe(key) ?: return null
         val bytes = try {
             pipe.obtain()
             pipe.open().use { it.readBytes() }
         } catch (t: Throwable) {
-            EnhanceLog.w("EnhanceDiskCache read failed (index=$index, model=$modelId): ${t.message}")
+            EnhanceLog.w("EnhanceDiskCache read failed (index=$index, model=$modelId, scale=${scale}x): ${t.message}")
             null
         } finally {
             try {
@@ -162,6 +215,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
         bytes: ByteArray,
         index: Int,
         modelId: String,
+        scale: Int,
         config: EnhanceConfig,
         maxMemoryCacheBytes: Long,
     ): Bitmap? {
@@ -169,12 +223,12 @@ class EnhanceDiskCache @JvmOverloads constructor(
             inJustDecodeBounds = true
         }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth < EnhanceConfig.FIXED_SCALE || bounds.outHeight < EnhanceConfig.FIXED_SCALE) {
+        if (bounds.outWidth < scale || bounds.outHeight < scale) {
             return null
         }
 
-        val origW = bounds.outWidth / EnhanceConfig.FIXED_SCALE
-        val origH = bounds.outHeight / EnhanceConfig.FIXED_SCALE
+        val origW = bounds.outWidth / scale
+        val origH = bounds.outHeight / scale
         val decision = ImageSizeGuard.evaluate(
             config = config,
             width = origW,
@@ -182,13 +236,14 @@ class EnhanceDiskCache @JvmOverloads constructor(
             animated = false,
             wasDownsampled = false,
             maxCacheBytes = maxMemoryCacheBytes,
+            requestedScaleOverride = scale,
         )
-        if (!decision.allowed) {
+        if (!decision.allowed || decision.resolvedScale != scale) {
             return null
         }
 
         // Decode explicitly unscaled as ARGB_8888 so screen-size Image.decode() downsampling cannot
-        // collapse the cached 2x output back down to 1x.
+        // collapse the cached enhanced output back down to 1x.
         val decodeOpts = BitmapFactory.Options().apply {
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inScaled = false
@@ -200,7 +255,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
             null
         } ?: return null
 
-        if (decoded.width < EnhanceConfig.FIXED_SCALE || decoded.height < EnhanceConfig.FIXED_SCALE) {
+        if (decoded.width < scale || decoded.height < scale) {
             if (!decoded.isRecycled) {
                 decoded.recycle()
             }
@@ -215,11 +270,21 @@ class EnhanceDiskCache @JvmOverloads constructor(
         return argb
     }
 
-    fun remove(galleryKey: String, index: Int, modelId: String): Boolean {
+    @JvmOverloads
+    fun remove(galleryKey: String, index: Int, modelId: String, scale: Int = 0): Boolean {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return false
         }
-        return diskCache.remove(entryKey(galleryKey, index, modelId))
+        if (scale in 2..4) {
+            return diskCache.remove(entryKey(galleryKey, index, modelId, scale))
+        }
+        var removedAny = false
+        for (s in EnhanceConfig.SUPPORTED_SCALES) {
+            if (diskCache.remove(entryKey(galleryKey, index, modelId, s))) {
+                removedAny = true
+            }
+        }
+        return removedAny
     }
 
     fun sizeBytes(): Long = diskCache.size().coerceAtLeast(0L)
@@ -245,8 +310,13 @@ class EnhanceDiskCache @JvmOverloads constructor(
             }
         }
 
-        internal fun entryKey(galleryKey: String, index: Int, modelId: String): String {
-            return "v1|${galleryKey.trim()}|p=$index|m=${modelId.trim()}"
+        internal fun entryKey(
+            galleryKey: String,
+            index: Int,
+            modelId: String,
+            scale: Int = EnhanceConfig.FIXED_SCALE,
+        ): String {
+            return "v2|${galleryKey.trim()}|p=$index|m=${modelId.trim()}|s=$scale"
         }
 
         @Suppress("DEPRECATION")

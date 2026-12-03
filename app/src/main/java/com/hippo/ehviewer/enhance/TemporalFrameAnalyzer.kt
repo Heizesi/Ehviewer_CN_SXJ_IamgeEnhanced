@@ -136,6 +136,7 @@ class ReferenceFrameRing private constructor(
     val outWidth: Int,
     val outHeight: Int,
     val maxSlots: Int,
+    val scale: Int,
 ) : Closeable {
 
     class RefSlot(
@@ -209,8 +210,8 @@ class ReferenceFrameRing private constructor(
             TemporalFrameAnalyzer.copyOrShiftBitmap(
                 baseSlot.refOut,
                 targetSlot.refOut,
-                dx * EnhanceConfig.FIXED_SCALE,
-                dy * EnhanceConfig.FIXED_SCALE,
+                dx * scale,
+                dy * scale,
             )
             targetSlot.refOut.setHasAlpha(baseSlot.refOut.hasAlpha())
         }
@@ -250,18 +251,22 @@ class ReferenceFrameRing private constructor(
     companion object {
         const val MAX_REF_CACHE_BYTES = 48L * 1024L * 1024L
 
-        fun computeMaxSlots(width: Int, height: Int): Int {
+        @JvmOverloads
+        fun computeMaxSlots(width: Int, height: Int, scale: Int = EnhanceConfig.FIXED_SCALE): Int {
             if (width <= 0 || height <= 0) return 1
-            val bytesPerSlot = 20L * width.toLong() * height.toLong()
+            val s = scale.coerceIn(2, 4).toLong()
+            val bytesPerSlot = 4L * (1L + s * s) * width.toLong() * height.toLong()
             if (bytesPerSlot <= 0L) return 1
             return (MAX_REF_CACHE_BYTES / bytesPerSlot).toInt().coerceIn(1, 4)
         }
 
-        fun create(width: Int, height: Int): ReferenceFrameRing {
-            val maxSlots = computeMaxSlots(width, height)
-            val outW = width * EnhanceConfig.FIXED_SCALE
-            val outH = height * EnhanceConfig.FIXED_SCALE
-            return ReferenceFrameRing(width, height, outW, outH, maxSlots)
+        @JvmOverloads
+        fun create(width: Int, height: Int, scale: Int = EnhanceConfig.FIXED_SCALE): ReferenceFrameRing {
+            val cleanScale = scale.coerceIn(2, 4)
+            val maxSlots = computeMaxSlots(width, height, cleanScale)
+            val outW = width * cleanScale
+            val outH = height * cleanScale
+            return ReferenceFrameRing(width, height, outW, outH, maxSlots, cleanScale)
         }
     }
 }
@@ -492,6 +497,7 @@ object TemporalFrameAnalyzer {
                 srcH = tilePlan.inputHeight,
                 tileSize = tilePlan.tileSize,
                 overlapIn = tilePlan.overlapIn,
+                scale = tilePlan.scale,
             )
             if (roi != null) {
                 return FrameExecutionPlan.SingleTileRoi(
@@ -533,13 +539,14 @@ object TemporalFrameAnalyzer {
         val dirtyX = BooleanArray(xCount)
         val dirtyY = BooleanArray(yCount)
         val overlap = tilePlan.overlapIn
-        val x0Slices = IntArray(xCount) { tilePlan.xSlices[it].dstStart / EnhanceConfig.FIXED_SCALE }
+        val scale = tilePlan.scale.coerceIn(2, 4)
+        val x0Slices = IntArray(xCount) { tilePlan.xSlices[it].dstStart / scale }
         val x1Slices = IntArray(xCount) {
-            (tilePlan.xSlices[it].dstStart + tilePlan.xSlices[it].validLen + 1) / EnhanceConfig.FIXED_SCALE
+            (tilePlan.xSlices[it].dstStart + tilePlan.xSlices[it].validLen + scale - 1) / scale
         }
-        val y0Slices = IntArray(yCount) { tilePlan.ySlices[it].dstStart / EnhanceConfig.FIXED_SCALE }
+        val y0Slices = IntArray(yCount) { tilePlan.ySlices[it].dstStart / scale }
         val y1Slices = IntArray(yCount) {
-            (tilePlan.ySlices[it].dstStart + tilePlan.ySlices[it].validLen + 1) / EnhanceConfig.FIXED_SCALE
+            (tilePlan.ySlices[it].dstStart + tilePlan.ySlices[it].validLen + scale - 1) / scale
         }
 
         val mask = BooleanArray(tilePlan.tileCount)
@@ -597,12 +604,14 @@ object TemporalFrameAnalyzer {
         return GridDirtyResult(mask, count)
     }
 
+    @JvmOverloads
     internal fun tryBuildSingleTileRoi(
         diff: TemporalDiffResult,
         srcW: Int,
         srcH: Int,
         tileSize: Int,
         overlapIn: Int,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
     ): RoiPlan? {
         if (diff.isIdentical || srcW <= 0 || srcH <= 0 || tileSize < 32) {
             return null
@@ -634,14 +643,14 @@ object TemporalFrameAnalyzer {
 
         val roiSrcX = placeCropStart(needX0, needX1, srcW, tileSize)
         val roiSrcY = placeCropStart(needY0, needY1, srcH, tileSize)
-        val scale = EnhanceConfig.FIXED_SCALE
+        val cleanScale = scale.coerceIn(2, 4)
 
-        val validX0 = (innerX0 - roiSrcX) * scale
-        val validY0 = (innerY0 - roiSrcY) * scale
-        val validW = (innerX1 - innerX0) * scale
-        val validH = (innerY1 - innerY0) * scale
-        val dstX = innerX0 * scale
-        val dstY = innerY0 * scale
+        val validX0 = (innerX0 - roiSrcX) * cleanScale
+        val validY0 = (innerY0 - roiSrcY) * cleanScale
+        val validW = (innerX1 - innerX0) * cleanScale
+        val validH = (innerY1 - innerY0) * cleanScale
+        val dstX = innerX0 * cleanScale
+        val dstY = innerY0 * cleanScale
 
         val coreSrcX0 = if (featherLeft) innerX0 + overlapIn else innerX0
         val coreSrcY0 = if (featherTop) innerY0 + overlapIn else innerY0
@@ -1210,11 +1219,15 @@ internal object KotlinTileBlender {
         nchw: FloatArray,
         srcBitmap: Bitmap,
         dstBitmap: Bitmap,
+        scale: Int = (dstBitmap.width / srcBitmap.width.coerceAtLeast(1)).coerceIn(2, 4),
+        overlapIn: Int = EnhanceModelSpec.DEFAULT_OVERLAP,
     ) {
         val outW = dstBitmap.width
         val outH = dstBitmap.height
-        val tileOutSize = tileSize * EnhanceConfig.FIXED_SCALE
-        val overlapOut = EnhanceModelSpec.DEFAULT_OVERLAP * EnhanceConfig.FIXED_SCALE
+        val clampedOverlap = overlapIn.coerceIn(4, tileSize / 6)
+        val effOverlapIn = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+        val tileOutSize = tileSize * scale
+        val overlapOut = effOverlapIn * scale
         val invOverlap = 1.0f / overlapOut.toFloat()
         val plane = tileOutSize * tileOutSize
 
@@ -1275,6 +1288,9 @@ internal object KotlinTileBlender {
             null
         }
 
+        val invScaleX = if (outW > 0) srcW.toFloat() / outW.toFloat() else 0.5f
+        val invScaleY = if (outH > 0) srcH.toFloat() / outH.toFloat() else 0.5f
+
         for (y in 0 until outH) {
             for (x in 0 until outW) {
                 val idx = y * outW + x
@@ -1297,7 +1313,7 @@ internal object KotlinTileBlender {
                     255
                 } else {
                     val oldA = (old ushr 24) and 0xFF
-                    val aNew = sampleBilinearAlpha(srcPx, srcW, srcH, x, y)
+                    val aNew = sampleBilinearAlpha(srcPx, srcW, srcH, x, y, invScaleX, invScaleY)
                     (oneMinusW * oldA + w * aNew + 0.5f).toInt().coerceIn(0, 255)
                 }
                 dstPx[idx] = (outA shl 24) or (outR shl 16) or (outG shl 8) or outB
@@ -1306,9 +1322,17 @@ internal object KotlinTileBlender {
         dstBitmap.setPixels(dstPx, 0, outW, 0, 0, outW, outH)
     }
 
-    private fun sampleBilinearAlpha(srcPx: IntArray, srcW: Int, srcH: Int, dstX: Int, dstY: Int): Int {
-        val fx = (0.5f * dstX - 0.25f).coerceIn(0.0f, (srcW - 1).toFloat())
-        val fy = (0.5f * dstY - 0.25f).coerceIn(0.0f, (srcH - 1).toFloat())
+    private fun sampleBilinearAlpha(
+        srcPx: IntArray,
+        srcW: Int,
+        srcH: Int,
+        dstX: Int,
+        dstY: Int,
+        invScaleX: Float = 0.5f,
+        invScaleY: Float = 0.5f,
+    ): Int {
+        val fx = ((dstX + 0.5f) * invScaleX - 0.5f).coerceIn(0.0f, (srcW - 1).toFloat())
+        val fy = ((dstY + 0.5f) * invScaleY - 0.5f).coerceIn(0.0f, (srcH - 1).toFloat())
         val x0 = floor(fx).toInt()
         val y0 = floor(fy).toInt()
         val x1 = min(x0 + 1, srcW - 1)

@@ -16,6 +16,7 @@
 package com.hippo.lib.glgallery;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.hippo.lib.glview.image.ImageTexture;
 import com.hippo.lib.glview.image.ImageWrapper;
@@ -26,13 +27,30 @@ import java.util.List;
 
 public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvider.Listener {
 
+    public interface OnPageStateListener {
+        void onPageStateUpdated(int index);
+    }
+
     private final GalleryProvider mProvider;
     private final ImageTexture.Uploader mUploader;
     private boolean mShowIndex = true;
+    @Nullable
+    private OnPageStateListener mPageStateListener;
 
     public SimpleAdapter(@NonNull GLRootView glRootView, @NonNull GalleryProvider provider) {
         mProvider = provider;
         mUploader = new ImageTexture.Uploader(glRootView);
+    }
+
+    public void setOnPageStateListener(@Nullable OnPageStateListener listener) {
+        mPageStateListener = listener;
+    }
+
+    private void notifyPageStateUpdated(int index) {
+        OnPageStateListener listener = mPageStateListener;
+        if (listener != null) {
+            listener.onPageStateUpdated(index);
+        }
     }
 
     public void clearUploader() {
@@ -133,6 +151,7 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
                 }
                 page.setProgress(GalleryPageView.PROGRESS_GONE);
                 page.setError(null, null);
+                notifyPageStateUpdated(index);
             } else {
                 // The image is recycled, request again.
                 // TODO request loop ?
@@ -168,6 +187,7 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
                     if (mGalleryView != null) {
                         mGalleryView.onPageTextureReplaced(page, scaleFactor);
                     }
+                    notifyPageStateUpdated(index);
                 } else {
                     page.clearPendingEnhancedTextureIfMatch(texture);
                     texture.recycle();

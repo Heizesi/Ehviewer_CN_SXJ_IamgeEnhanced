@@ -35,6 +35,7 @@ import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.enhance.EnhanceBackend;
 import com.hippo.ehviewer.enhance.EnhanceConfig;
 import com.hippo.ehviewer.enhance.EnhanceDiagnosticsSnapshot;
+import com.hippo.ehviewer.enhance.EnhanceModelFamily;
 import com.hippo.ehviewer.enhance.EnhanceModelSpec;
 import com.hippo.ehviewer.enhance.ImageEnhanceManager;
 import com.hippo.ehviewer.enhance.ImageSizeGuard;
@@ -60,6 +61,14 @@ public class ReadFragment extends BasePreferenceFragmentCompat
     private SwitchPreference mEnhanceEnabledPref;
     @Nullable
     private ListPreference mEnhanceModelPref;
+    @Nullable
+    private ListPreference mEnhanceAnimModelPref;
+    @Nullable
+    private ListPreference mEnhanceScaleModePref;
+    @Nullable
+    private SwitchPreference mEnhanceShowBadgePref;
+    @Nullable
+    private SwitchPreference mEnhanceShowBadgeModelPref;
     @Nullable
     private Preference mImportModelPref;
     @Nullable
@@ -99,6 +108,10 @@ public class ReadFragment extends BasePreferenceFragmentCompat
 
         mEnhanceEnabledPref = findPreference(Settings.KEY_IMAGE_ENHANCE_ENABLED);
         mEnhanceModelPref = findPreference(Settings.KEY_IMAGE_ENHANCE_MODEL_ID);
+        mEnhanceAnimModelPref = findPreference(Settings.KEY_IMAGE_ENHANCE_ANIM_MODEL_ID);
+        mEnhanceScaleModePref = findPreference(Settings.KEY_IMAGE_ENHANCE_SCALE_MODE);
+        mEnhanceShowBadgePref = findPreference(Settings.KEY_IMAGE_ENHANCE_SHOW_BADGE);
+        mEnhanceShowBadgeModelPref = findPreference(Settings.KEY_IMAGE_ENHANCE_SHOW_BADGE_MODEL);
         mImportModelPref = findPreference(KEY_IMAGE_ENHANCE_IMPORT_MODEL);
         mEnhancePerfModePref = findPreference(Settings.KEY_IMAGE_ENHANCE_PERF_MODE);
         mEnhanceSkipThresholdPref = findPreference(Settings.KEY_IMAGE_ENHANCE_SKIP_HIGH_RES_THRESHOLD);
@@ -110,6 +123,18 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         }
         if (mEnhanceModelPref != null) {
             mEnhanceModelPref.setOnPreferenceChangeListener(this);
+        }
+        if (mEnhanceAnimModelPref != null) {
+            mEnhanceAnimModelPref.setOnPreferenceChangeListener(this);
+        }
+        if (mEnhanceScaleModePref != null) {
+            mEnhanceScaleModePref.setOnPreferenceChangeListener(this);
+        }
+        if (mEnhanceShowBadgePref != null) {
+            mEnhanceShowBadgePref.setOnPreferenceChangeListener(this);
+        }
+        if (mEnhanceShowBadgeModelPref != null) {
+            mEnhanceShowBadgeModelPref.setOnPreferenceChangeListener(this);
         }
         if (mEnhancePerfModePref != null) {
             mEnhancePerfModePref.setOnPreferenceChangeListener(this);
@@ -142,6 +167,10 @@ public class ReadFragment extends BasePreferenceFragmentCompat
     public void onDestroyView() {
         mEnhanceEnabledPref = null;
         mEnhanceModelPref = null;
+        mEnhanceAnimModelPref = null;
+        mEnhanceScaleModePref = null;
+        mEnhanceShowBadgePref = null;
+        mEnhanceShowBadgeModelPref = null;
         mImportModelPref = null;
         mEnhancePerfModePref = null;
         mEnhanceSkipThresholdPref = null;
@@ -156,6 +185,15 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         }
         refreshModelListPreference();
         // Work around com.hippo.preference.ListPreference.onSetInitialValue ignoring defaultValue when unset.
+        if (mEnhanceScaleModePref != null) {
+            mEnhanceScaleModePref.setValue(Settings.getImageEnhanceScaleMode());
+        }
+        if (mEnhanceShowBadgePref != null) {
+            mEnhanceShowBadgePref.setChecked(Settings.getImageEnhanceShowBadge());
+        }
+        if (mEnhanceShowBadgeModelPref != null) {
+            mEnhanceShowBadgeModelPref.setChecked(Settings.getImageEnhanceShowBadgeModel());
+        }
         if (mEnhancePerfModePref != null) {
             mEnhancePerfModePref.setValue(Settings.getImageEnhancePerfMode());
         }
@@ -170,38 +208,55 @@ public class ReadFragment extends BasePreferenceFragmentCompat
 
     private void refreshModelListPreference() {
         Context context = getContext();
-        if (context == null || mEnhanceModelPref == null) {
+        if (context == null || (mEnhanceModelPref == null && mEnhanceAnimModelPref == null)) {
             return;
         }
         ImageEnhanceManager manager = ImageEnhanceManager.getInstance(context);
-        List<EnhanceModelSpec> models = manager.getAvailableModels();
-        if (models.isEmpty()) {
-            mEnhanceModelPref.setEnabled(false);
+        List<EnhanceModelFamily> families = manager.getModelFamilies();
+        if (families.isEmpty()) {
+            if (mEnhanceModelPref != null) mEnhanceModelPref.setEnabled(false);
+            if (mEnhanceAnimModelPref != null) mEnhanceAnimModelPref.setEnabled(false);
             return;
         }
-        mEnhanceModelPref.setEnabled(true);
 
-        CharSequence[] entries = new CharSequence[models.size()];
-        CharSequence[] entryValues = new CharSequence[models.size()];
-        String currentId = Settings.getImageEnhanceModelId();
-        boolean foundCurrent = false;
-        for (int i = 0; i < models.size(); i++) {
-            EnhanceModelSpec spec = models.get(i);
-            entries[i] = spec.localizedNameForLocale();
-            entryValues[i] = spec.getId();
-            if (TextUtils.equals(spec.getId(), currentId)) {
-                foundCurrent = true;
+        CharSequence[] entries = new CharSequence[families.size()];
+        CharSequence[] entryValues = new CharSequence[families.size()];
+        String currentStaticId = manager.normalizeModelId(Settings.getImageEnhanceModelId());
+        String currentAnimId = manager.normalizeModelId(Settings.getImageEnhanceAnimModelId());
+        boolean foundStatic = false;
+        boolean foundAnim = false;
+        for (int i = 0; i < families.size(); i++) {
+            EnhanceModelFamily family = families.get(i);
+            entries[i] = family.localizedNameForLocale();
+            entryValues[i] = family.getId();
+            if (TextUtils.equals(family.getId(), currentStaticId)) {
+                foundStatic = true;
+            }
+            if (TextUtils.equals(family.getId(), currentAnimId)) {
+                foundAnim = true;
             }
         }
-        if (!foundCurrent) {
-            EnhanceModelSpec fallback = manager.resolveActiveModelSpec(null);
-            currentId = fallback != null ? fallback.getId() : EnhanceConfig.DEFAULT_MODEL_ID;
-            Settings.putImageEnhanceModelId(currentId);
+        if (!foundStatic) {
+            currentStaticId = families.get(0).getId();
+            Settings.putImageEnhanceModelId(currentStaticId);
+        }
+        if (!foundAnim) {
+            currentAnimId = families.get(0).getId();
+            Settings.putImageEnhanceAnimModelId(currentAnimId);
         }
 
-        mEnhanceModelPref.setEntries(entries);
-        mEnhanceModelPref.setEntryValues(entryValues);
-        mEnhanceModelPref.setValue(currentId);
+        if (mEnhanceModelPref != null) {
+            mEnhanceModelPref.setEnabled(true);
+            mEnhanceModelPref.setEntries(entries);
+            mEnhanceModelPref.setEntryValues(entryValues);
+            mEnhanceModelPref.setValue(currentStaticId);
+        }
+        if (mEnhanceAnimModelPref != null) {
+            mEnhanceAnimModelPref.setEnabled(true);
+            mEnhanceAnimModelPref.setEntries(entries);
+            mEnhanceAnimModelPref.setEntryValues(entryValues);
+            mEnhanceAnimModelPref.setValue(currentAnimId);
+        }
     }
 
     private void refreshStatusSummary() {
@@ -238,6 +293,24 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         if (Settings.KEY_IMAGE_ENHANCE_MODEL_ID.equals(key) && newValue instanceof String) {
             Settings.putImageEnhanceModelId((String) newValue);
             refreshStatusSummary();
+            return true;
+        }
+        if (Settings.KEY_IMAGE_ENHANCE_ANIM_MODEL_ID.equals(key) && newValue instanceof String) {
+            Settings.putImageEnhanceAnimModelId((String) newValue);
+            refreshStatusSummary();
+            return true;
+        }
+        if (Settings.KEY_IMAGE_ENHANCE_SCALE_MODE.equals(key) && newValue instanceof String) {
+            Settings.putImageEnhanceScaleMode((String) newValue);
+            refreshStatusSummary();
+            return true;
+        }
+        if (Settings.KEY_IMAGE_ENHANCE_SHOW_BADGE.equals(key) && newValue instanceof Boolean) {
+            Settings.putImageEnhanceShowBadge((Boolean) newValue);
+            return true;
+        }
+        if (Settings.KEY_IMAGE_ENHANCE_SHOW_BADGE_MODEL.equals(key) && newValue instanceof Boolean) {
+            Settings.putImageEnhanceShowBadgeModel((Boolean) newValue);
             return true;
         }
         if (Settings.KEY_IMAGE_ENHANCE_PERF_MODE.equals(key) && newValue instanceof String) {
@@ -398,8 +471,7 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         String activeModelId = !TextUtils.isEmpty(snapshot.getActiveModelId())
                 ? snapshot.getActiveModelId()
                 : Settings.getImageEnhanceModelId();
-        EnhanceModelSpec spec = manager.resolveActiveModelSpec(activeModelId);
-        String modelLabel = spec != null ? spec.localizedNameForLocale() : String.valueOf(activeModelId);
+        String modelLabel = manager.resolveModelFamilyName(activeModelId);
 
         String initText = snapshot.getLastInitMs() > 0L
                 ? getString(
