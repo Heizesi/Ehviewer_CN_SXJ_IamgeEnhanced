@@ -18,6 +18,7 @@ package com.hippo.lib.glview.image;
 
 import android.graphics.RectF;
 import android.graphics.drawable.Animatable;
+import android.opengl.GLES20;
 import android.os.Process;
 import android.os.SystemClock;
 
@@ -699,6 +700,8 @@ public class ImageTexture implements Texture, Animatable {
 
     private static final int TILE_SMALL = 0;
     private static final int TILE_LARGE = 1;
+    private static final int TILE_FULL = 2;
+    private static volatile int sMaxGlTextureSize = 4096;
     private static final int SMALL_CONTENT_SIZE = 254;
     private static final int SMALL_BORDER_SIZE = 1;
     private static final int SMALL_TILE_SIZE = SMALL_CONTENT_SIZE + 2 * SMALL_BORDER_SIZE;
@@ -719,6 +722,16 @@ public class ImageTexture implements Texture, Animatable {
         sThreadExecutor = new InfiniteThreadExecutor(10 * 1000, new LinkedList<Runnable>(),
                 new PriorityThreadFactory("ImageTexture$AnimateTask", Process.THREAD_PRIORITY_BACKGROUND));
         sPVLock = new PVLock(3);
+    }
+
+    public static void updateMaxGlTextureSize(int maxSize) {
+        if (maxSize >= 2048) {
+            sMaxGlTextureSize = maxSize;
+        }
+    }
+
+    public static int getMaxGlTextureSize() {
+        return sMaxGlTextureSize;
     }
 
     private final ImageWrapper mImage;
@@ -749,64 +762,87 @@ public class ImageTexture implements Texture, Animatable {
         int width = mWidth = image.getWidth();
         int height = mHeight = image.getHeight();
         boolean opaque = mOpaque = image.isOpaque();
+        if (image.hasNativeAnimPlayer() && sMaxGlTextureSize <= 4096) {
+            try {
+                int[] maxTex = new int[1];
+                GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0);
+                updateMaxGlTextureSize(maxTex[0]);
+            } catch (Throwable ignored) {
+            }
+        }
         ArrayList<Tile> list = new ArrayList<>();
 
-        for (int x = 0; x < width; x += LARGE_CONTENT_SIZE) {
-            for (int y = 0; y < height; y += LARGE_CONTENT_SIZE) {
-                int w = Math.min(LARGE_CONTENT_SIZE, width - x);
-                int h = Math.min(LARGE_CONTENT_SIZE, height - y);
+        if (image.hasNativeAnimPlayer() && width > 0 && height > 0
+                && width <= sMaxGlTextureSize && height <= sMaxGlTextureSize) {
+            Tile fullTile = new Tile();
+            fullTile.offsetX = 0;
+            fullTile.offsetY = 0;
+            fullTile.image = image;
+            fullTile.setSize(TILE_FULL, width, height);
+            fullTile.setOpaque(opaque);
+            list.add(fullTile);
+        } else {
+            for (int x = 0; x < width; x += LARGE_CONTENT_SIZE) {
+                for (int y = 0; y < height; y += LARGE_CONTENT_SIZE) {
+                    int w = Math.min(LARGE_CONTENT_SIZE, width - x);
+                    int h = Math.min(LARGE_CONTENT_SIZE, height - y);
 
-                if (w <= SMALL_CONTENT_SIZE) {
-                    Tile tile = obtainSmallTile();
-                    tile.offsetX = x;
-                    tile.offsetY = y;
-                    tile.image = image;
-                    tile.setSize(TILE_SMALL, w, Math.min(SMALL_CONTENT_SIZE, h));
-                    tile.setOpaque(opaque);
-                    list.add(tile);
+                    if (w <= SMALL_CONTENT_SIZE) {
+                        Tile tile = obtainSmallTile();
+                        tile.offsetX = x;
+                        tile.offsetY = y;
+                        tile.image = image;
+                        tile.setSize(TILE_SMALL, w, Math.min(SMALL_CONTENT_SIZE, h));
+                        tile.setOpaque(opaque);
+                        list.add(tile);
 
-                    int nextHeight = h - SMALL_CONTENT_SIZE;
-                    if (nextHeight > 0) {
-                        Tile nextTile = obtainSmallTile();
-                        nextTile.offsetX = x;
-                        nextTile.offsetY = y + SMALL_CONTENT_SIZE;
-                        nextTile.image = image;
-                        nextTile.setSize(TILE_SMALL, w, nextHeight);
-                        nextTile.setOpaque(opaque);
-                        list.add(nextTile);
+                        int nextHeight = h - SMALL_CONTENT_SIZE;
+                        if (nextHeight > 0) {
+                            Tile nextTile = obtainSmallTile();
+                            nextTile.offsetX = x;
+                            nextTile.offsetY = y + SMALL_CONTENT_SIZE;
+                            nextTile.image = image;
+                            nextTile.setSize(TILE_SMALL, w, nextHeight);
+                            nextTile.setOpaque(opaque);
+                            list.add(nextTile);
+                        }
+                    } else if (h <= SMALL_CONTENT_SIZE) {
+                        Tile tile = obtainSmallTile();
+                        tile.offsetX = x;
+                        tile.offsetY = y;
+                        tile.image = image;
+                        tile.setSize(TILE_SMALL, Math.min(SMALL_CONTENT_SIZE, w), h);
+                        tile.setOpaque(opaque);
+                        list.add(tile);
+
+                        int nextWidth = w - SMALL_CONTENT_SIZE;
+                        if (nextWidth > 0) {
+                            Tile nextTile = obtainSmallTile();
+                            nextTile.offsetX = x + SMALL_CONTENT_SIZE;
+                            nextTile.offsetY = y;
+                            nextTile.image = image;
+                            nextTile.setSize(TILE_SMALL, nextWidth, h);
+                            nextTile.setOpaque(opaque);
+                            list.add(nextTile);
+                        }
+                    } else {
+                        Tile tile = obtainLargeTile();
+                        tile.offsetX = x;
+                        tile.offsetY = y;
+                        tile.image = image;
+                        tile.setSize(TILE_LARGE, w, h);
+                        tile.setOpaque(opaque);
+                        list.add(tile);
                     }
-                } else if (h <= SMALL_CONTENT_SIZE) {
-                    Tile tile = obtainSmallTile();
-                    tile.offsetX = x;
-                    tile.offsetY = y;
-                    tile.image = image;
-                    tile.setSize(TILE_SMALL, Math.min(SMALL_CONTENT_SIZE, w), h);
-                    tile.setOpaque(opaque);
-                    list.add(tile);
-
-                    int nextWidth = w - SMALL_CONTENT_SIZE;
-                    if (nextWidth > 0) {
-                        Tile nextTile = obtainSmallTile();
-                        nextTile.offsetX = x + SMALL_CONTENT_SIZE;
-                        nextTile.offsetY = y;
-                        nextTile.image = image;
-                        nextTile.setSize(TILE_SMALL, nextWidth, h);
-                        nextTile.setOpaque(opaque);
-                        list.add(nextTile);
-                    }
-                } else {
-                    Tile tile = obtainLargeTile();
-                    tile.offsetX = x;
-                    tile.offsetY = y;
-                    tile.image = image;
-                    tile.setSize(TILE_LARGE, w, h);
-                    tile.setOpaque(opaque);
-                    list.add(tile);
                 }
             }
         }
 
         mTiles = list.toArray(new Tile[list.size()]);
+    }
+
+    public int getTileCountForTest() {
+        return mTiles.length;
     }
 
     private static Tile obtainSmallTile() {
@@ -955,6 +991,9 @@ public class ImageTexture implements Texture, Animatable {
     @RenderThread
     private void syncFrame() {
         if (mFrameDirty.getAndSet(false)) {
+            if (!mRecycled.get() && !mReleased.get()) {
+                mImage.prepareFrameForRender();
+            }
             // invalid tiles
             for (Tile tile : mTiles) {
                 tile.invalidateContent();
@@ -1101,7 +1140,7 @@ public class ImageTexture implements Texture, Animatable {
         }
     }
 
-    @IntDef({TILE_SMALL, TILE_LARGE})
+    @IntDef({TILE_SMALL, TILE_LARGE, TILE_FULL})
     @Retention(RetentionPolicy.SOURCE)
     private @interface TileType {
     }
@@ -1286,6 +1325,16 @@ public class ImageTexture implements Texture, Animatable {
 
         public void setSize(@TileType int tileType, int width, int height) {
             mTileType = tileType;
+            if (tileType == TILE_FULL) {
+                borderSize = 0;
+                contentWidth = width;
+                contentHeight = height;
+                mWidth = width;
+                mHeight = height;
+                mTextureWidth = width;
+                mTextureHeight = height;
+                return;
+            }
             int tileSize;
             if (tileType == TILE_SMALL) {
                 borderSize = SMALL_BORDER_SIZE;
@@ -1333,6 +1382,10 @@ public class ImageTexture implements Texture, Animatable {
                 case TILE_LARGE:
                     freeLargeTile(this);
                     break;
+                case TILE_FULL:
+                    invalidate();
+                    super.recycle();
+                    break;
                 default:
                     throw new IllegalStateException("Not support tile type: " + mTileType);
             }
@@ -1342,66 +1395,151 @@ public class ImageTexture implements Texture, Animatable {
     private class AnimateRunnable implements Runnable {
 
         public void doRun() {
-            long lastTime = System.nanoTime();
-            long lastDelay = -1L;
-
-            synchronized (mImage) {
-                // Check released, image busy, Need release
-                if (mReleased.get() || mImage.isImageRecycled() || mImageBusy || mNeedRelease.get()) {
-                    mAnimateRunnable = null;
-                    return;
-                }
-                // Obtain image
-                mImageBusy = true;
-            }
-
-            synchronized (mImage) {
-                // Release image
-                mImageBusy = false;
-                // Check need release, frameCount <= 1
-                if (mNeedRelease.get() || !mImage.getAnimated()) {
-                    mAnimateRunnable = null;
-                    return;
-                }
-            }
-
-            if (mRequestAnimation.get()) {
-                mRunning.lazySet(true);
-            }
-
-            for (; ; ) {
-                // Obtain
+            boolean endedNaturally = false;
+            try {
                 synchronized (mImage) {
-                    // Check released, image busy, Need release, not running
-                    if (mReleased.get() || mImage.isImageRecycled() || mImageBusy || mNeedRelease.get() || !mRunning.get()) {
-                        mAnimateRunnable = null;
+                    // Check released, image busy, Need release
+                    if (mReleased.get() || mImage.isImageRecycled() || mImageBusy || mNeedRelease.get()) {
                         return;
                     }
-                    // Obtain image
-                    mImageBusy = true;
+                    if (mNeedRelease.get() || !mImage.getAnimated()) {
+                        return;
+                    }
                 }
 
-                mImage.start();
-                long delay = mImage.getDelay();
-                long time = System.nanoTime();
-                if (-1L != lastDelay) {
-                    delay -= (time - lastTime) / 1000000 - lastDelay;
+                if (mRequestAnimation.get()) {
+                    mRunning.lazySet(true);
                 }
-                lastTime = time;
-                lastDelay = delay;
-                mFrameDirty.lazySet(true);
-                invalidateSelf();
 
+                if (mImage.hasNativeAnimPlayer()) {
+                    long initialDelayMs;
+                    synchronized (mImage) {
+                        if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                                || mNeedRelease.get() || !mRunning.get()) {
+                            return;
+                        }
+                        mImageBusy = true;
+                        mImage.start();
+                        initialDelayMs = Math.max(16L, mImage.getDelay());
+                        mImageBusy = false;
+                    }
+
+                    long nextDeadlineNs = System.nanoTime() + initialDelayMs * 1_000_000L;
+                    for (; ; ) {
+                        synchronized (mImage) {
+                            if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                                    || mNeedRelease.get() || !mRunning.get()) {
+                                return;
+                            }
+                            mImageBusy = true;
+                        }
+
+                        int nextDelayMs;
+                        try {
+                            nextDelayMs = mImage.prepareNextAnimFrame();
+                        } finally {
+                            synchronized (mImage) {
+                                mImageBusy = false;
+                            }
+                        }
+
+                        if (nextDelayMs < 0) {
+                            mRunning.lazySet(false);
+                            endedNaturally = true;
+                            return;
+                        }
+
+                        for (; ; ) {
+                            if (!mRunning.get() || mNeedRelease.get() || mRecycled.get() || mReleased.get()) {
+                                return;
+                            }
+                            long remainMs = (nextDeadlineNs - System.nanoTime() + 500_000L) / 1_000_000L;
+                            if (remainMs <= 0L) {
+                                break;
+                            }
+                            try {
+                                Thread.sleep(Math.min(remainMs, 50L));
+                            } catch (InterruptedException e) {
+                                // Ignore
+                            }
+                        }
+
+                        synchronized (mImage) {
+                            if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                                    || mNeedRelease.get() || !mRunning.get()) {
+                                return;
+                            }
+                            mImageBusy = true;
+                        }
+
+                        boolean changed;
+                        try {
+                            changed = mImage.publishAnimFrame();
+                        } finally {
+                            synchronized (mImage) {
+                                mImageBusy = false;
+                            }
+                        }
+
+                        if (changed) {
+                            mFrameDirty.lazySet(true);
+                            invalidateSelf();
+                        }
+
+                        long nowNs = System.nanoTime();
+                        long stepNs = Math.max(16L, nextDelayMs) * 1_000_000L;
+                        nextDeadlineNs += stepNs;
+                        if (nextDeadlineNs < nowNs - stepNs) {
+                            nextDeadlineNs = nowNs + stepNs;
+                        }
+                    }
+                } else {
+                    long lastTime = System.nanoTime();
+                    long lastDelay = -1L;
+
+                    for (; ; ) {
+                        synchronized (mImage) {
+                            if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                                    || mNeedRelease.get() || !mRunning.get()) {
+                                return;
+                            }
+                            mImageBusy = true;
+                        }
+
+                        mImage.start();
+                        long delay = mImage.getDelay();
+                        long time = System.nanoTime();
+                        if (-1L != lastDelay) {
+                            delay -= (time - lastTime) / 1000000 - lastDelay;
+                        }
+                        lastTime = time;
+                        lastDelay = delay;
+                        mFrameDirty.lazySet(true);
+                        invalidateSelf();
+
+                        synchronized (mImage) {
+                            mImageBusy = false;
+                        }
+
+                        if (delay > 0) {
+                            try {
+                                Thread.sleep(delay);
+                            } catch (InterruptedException e) {
+                                // Ignore
+                            }
+                        }
+                    }
+                }
+            } finally {
                 synchronized (mImage) {
-                    // Release image
-                    mImageBusy = false;
-                }
-
-                if (delay > 0) {
-                    try {
-                        Thread.sleep(delay);
-                    } catch (InterruptedException e) {
-                        // Ignore
+                    if (mAnimateRunnable == this) {
+                        mAnimateRunnable = null;
+                        if (!endedNaturally && mRunning.get() && !mReleased.get()
+                                && !mNeedRelease.get() && !mImage.isImageRecycled()) {
+                            Runnable relaunch = new AnimateRunnable();
+                            mAnimateRunnable = relaunch;
+                            sThreadExecutor.execute(relaunch);
+                        }
                     }
                 }
             }

@@ -18,6 +18,8 @@ package com.hippo.ehviewer.enhance
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.AnimationDrawable
 import android.graphics.drawable.ColorDrawable
 import com.hippo.lib.glview.image.ImageTexture
 import com.hippo.lib.glview.image.ImageWrapper
@@ -149,5 +151,195 @@ class ImageLifecycleTest {
         origWrapper.obtain()
         origWrapper.release()
         assertTrue(origWrapper.isRecycled)
+    }
+
+    @Test
+    fun inMemoryAnimPlayerAccumulatesDirtyBandsSuppressesIdenticalFramesAndLoops() {
+        val w = 16
+        val h = 100
+        fun makeFrame(fill: Int, bands: List<Pair<IntRange, Int>>): IntArray {
+            val arr = IntArray(w * h) { fill }
+            for ((rows, color) in bands) {
+                for (y in rows) {
+                    val base = y * w
+                    for (x in 0 until w) {
+                        arr[base + x] = color
+                    }
+                }
+            }
+            return arr
+        }
+
+        val f0 = makeFrame(0xFF101010.toInt(), emptyList())
+        val f1 = makeFrame(0xFF101010.toInt(), listOf(10 until 20 to 0xFFFF0000.toInt()))
+        val f2 = makeFrame(0xFF101010.toInt(), listOf(10 until 20 to 0xFFFF0000.toInt(), 40 until 50 to 0xFF00FF00.toInt()))
+        val f3Identical = f2.copyOf()
+
+        val frames = listOf(
+            f0 to 50,
+            f1 to 60,
+            f2 to 40,
+            f3Identical to 80,
+        )
+
+        val player = NativeAnimBridge.InMemoryAnimPlayerSession(
+            width = w,
+            height = h,
+            loopCount = 0,
+            isOpaque = true,
+            frames = frames,
+        )
+        assertEquals(50, player.currentDelayMs)
+
+        // Initial full upload [0, 100)
+        player.uploadGl(true, 0, 0, w, h)
+        assertEquals(1, player.uploadHistory.size)
+        assertTrue(player.uploadHistory[0].init)
+        assertEquals(0, player.uploadHistory[0].dirtyY0)
+        assertEquals(100, player.uploadHistory[0].dirtyY1)
+
+        // Frame 1 dirty [10, 20) + Frame 2 dirty [40, 50) published before GL upload -> merged [10, 50)
+        assertEquals(60, player.prepareNextFrame())
+        assertTrue(player.publishFrame())
+        assertEquals(60, player.currentDelayMs)
+
+        assertEquals(40, player.prepareNextFrame())
+        assertTrue(player.publishFrame())
+        assertEquals(40, player.currentDelayMs)
+
+        player.uploadGl(false, 0, 0, w, h)
+        assertEquals(2, player.uploadHistory.size)
+        assertFalse(player.uploadHistory[1].init)
+        assertEquals(10, player.uploadHistory[1].dirtyY0)
+        assertEquals(50, player.uploadHistory[1].dirtyY1)
+
+        // Identical frame suppresses GL dirty upload
+        assertEquals(80, player.prepareNextFrame())
+        assertFalse(player.publishFrame())
+        player.uploadGl(false, 0, 0, w, h)
+        assertEquals(2, player.uploadHistory.size)
+
+        // Infinite loop wraps cleanly back to frame 0 (which differs on rows [10, 50) -> dirty)
+        assertEquals(50, player.prepareNextFrame())
+        assertTrue(player.publishFrame())
+        player.uploadGl(false, 0, 0, w, h)
+        assertEquals(3, player.uploadHistory.size)
+        assertEquals(10, player.uploadHistory[2].dirtyY0)
+        assertEquals(50, player.uploadHistory[2].dirtyY1)
+        player.close()
+
+        // Finite loopCount = 1 stops at end of frames
+        val finitePlayer = NativeAnimBridge.InMemoryAnimPlayerSession(
+            width = w,
+            height = h,
+            loopCount = 1,
+            isOpaque = true,
+            frames = listOf(f0 to 50, f1 to 60),
+        )
+        assertEquals(60, finitePlayer.prepareNextFrame())
+        assertTrue(finitePlayer.publishFrame())
+        assertEquals(-1, finitePlayer.prepareNextFrame())
+        finitePlayer.close()
+    }
+
+    @Test
+    fun nativeBackedAnimatedImageTextureUsesSingleFullTileAndFreesWithoutPooling() {
+        val w = 1920
+        val h = 2816
+        val tinyFrames = listOf(
+            IntArray(4) { 0xFF112233.toInt() } to 50,
+            IntArray(4) { 0xFF445566.toInt() } to 50,
+        )
+        // Wrap a lightweight delegate reporting 1920x2816 to keep Robolectric RAM tiny
+        val backing = NativeAnimBridge.InMemoryAnimPlayerSession(2, 2, 0, true, tinyFrames)
+        val player = object : NativeAnimBridge.AnimPlayerSession by backing {
+            override val width: Int = w
+            override val height: Int = h
+            override fun uploadGl(init: Boolean, offsetX: Int, offsetY: Int, width: Int, height: Int) {
+                backing.uploadGl(init, offsetX, offsetY, width, height)
+            }
+        }
+
+        ImageTexture.updateMaxGlTextureSize(16384)
+        val releasedCount = AtomicInteger(0)
+        val img = Image.createFromAnimPlayerForTest(player) {
+            releasedCount.incrementAndGet()
+        }
+        val wrapper = ImageWrapper(img, "animejanai_ultracompact", 4)
+        assertTrue(wrapper.animated)
+        assertTrue(wrapper.hasNativeAnimPlayer())
+        assertTrue(wrapper.isOpaque)
+        assertTrue(wrapper.obtain())
+
+        val texture = ImageTexture(wrapper)
+        assertEquals(1, texture.tileCountForTest)
+        assertEquals(w, texture.width)
+        assertEquals(h, texture.height)
+        assertTrue(texture.isOpaque)
+
+        wrapper.texImage(true, 0, 0, w, h)
+        assertEquals(1, backing.uploadHistory.size)
+        assertEquals(0, backing.uploadHistory[0].offsetX)
+        assertEquals(0, backing.uploadHistory[0].offsetY)
+        assertEquals(w, backing.uploadHistory[0].width)
+        assertEquals(h, backing.uploadHistory[0].height)
+
+        texture.recycle()
+        assertTrue(texture.isRecycled)
+        assertTrue(wrapper.isRecycled)
+        assertTrue(backing.closed)
+        assertEquals(1, releasedCount.get())
+    }
+
+    @Test
+    fun drawableAnimatedFallbackDrawsOncePerSyncFrameAcrossMultipleTiles() {
+        val drawCalls = AtomicInteger(0)
+        val countingDrawable = object : AnimationDrawable() {
+            override fun getIntrinsicWidth(): Int = 1200
+            override fun getIntrinsicHeight(): Int = 1200
+            override fun draw(canvas: Canvas) {
+                drawCalls.incrementAndGet()
+                super.draw(canvas)
+            }
+        }
+        countingDrawable.addFrame(ColorDrawable(0xFF111111.toInt()), 50)
+        countingDrawable.addFrame(ColorDrawable(0xFF222222.toInt()), 50)
+        countingDrawable.selectDrawable(0)
+
+        val image = Image.decode(countingDrawable, false)!!
+        val wrapper = ImageWrapper(image)
+        assertTrue(wrapper.animated)
+        assertFalse(wrapper.hasNativeAnimPlayer())
+        assertTrue(wrapper.obtain())
+
+        val texture = ImageTexture(wrapper)
+        // 1200x1200 splits into two 508px columns (1+1+2 small edge tiles each) plus edge column (2+2+1) = 13 tiles
+        assertEquals(13, texture.tileCountForTest)
+
+        val texUploads = AtomicInteger(0)
+        Image.testTexImageHook = { _, _, _, _, _, _ ->
+            texUploads.incrementAndGet()
+            Unit
+        }
+        try {
+            // Frame 1: prepareFrameForRender snapshots once, 13 tile uploads reuse it
+            wrapper.prepareFrameForRender()
+            repeat(13) {
+                wrapper.texImage(false, 0, 0, 508, 508)
+            }
+            assertEquals(1, drawCalls.get())
+            assertEquals(13, texUploads.get())
+
+            // Frame 2: next sync snapshots once, 13 more tile uploads reuse it
+            wrapper.prepareFrameForRender()
+            repeat(13) {
+                wrapper.texImage(false, 0, 0, 508, 508)
+            }
+            assertEquals(2, drawCalls.get())
+            assertEquals(26, texUploads.get())
+        } finally {
+            Image.testTexImageHook = null
+            texture.recycle()
+        }
     }
 }

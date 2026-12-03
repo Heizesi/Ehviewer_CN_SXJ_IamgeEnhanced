@@ -320,6 +320,8 @@ public class GLES20Canvas implements GLCanvas {
         mMeshProgram = assembleProgram(meshVertexShader, textureFragmentShader, mMeshParameters);
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
         checkError();
+        GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, mTempIntArray, 0);
+        com.hippo.lib.glview.image.ImageTexture.updateMaxGlTextureSize(mTempIntArray[0]);
     }
 
     private static FloatBuffer createBuffer(float[] values) {

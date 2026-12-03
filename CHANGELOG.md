@@ -6,9 +6,28 @@
 
 ---
 
+## [v2.0.2.10-enhance.6] - 2026-12-03
+
+- **versionCode**: `117`（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4/.5` 覆盖升级）
+
+### 修复与性能优化
+- **P0：单纹理 `TILE_FULL` 直传与连续脏行带 `glTexSubImage2D` 局部上传（消除 4× 动图撕裂）**：
+  - 在 `GLES20Canvas` 与 `ImageTexture` 探测设备 `GLES20.GL_MAX_TEXTURE_SIZE`，对使用原生动图播放器的动图启用单个无边框 `TILE_FULL` 整图纹理（回收时直接释放不回池），消除 4× 大尺寸动图跨 Tile 交错上传导致的画面撕裂
+  - 在 `sr_anim.cpp` `nativeAnimPlayerUploadGl` 精确追踪前后帧变化的连续脏行范围 `[dirtyY0, dirtyY1)`，仅上传脏行并集区间，大幅降低 1080p/2K 级动图每帧 GL 带宽
+- **P1：Native `-O3` 双缓冲 `AnimPlayerCtx` 与精确 PTS 调度（消除卡顿掉帧）**：
+  - 新增 `AnimPlayerCtx` / `NativeAnimBridge.AnimPlayerSession` 独立后台预解码缓冲与双缓冲发布（`PREMULTIPLIED` `MODE_rgbA` + 容器不透明度识别），将非降采样原生 GIF / Animated WebP 及超分产物接入原生播放器，摆脱 `ImageDecoder` / `AnimatedImageDrawable` 软件 Canvas 反复拷贝
+  - 重构 `ImageTexture.AnimateRunnable` 为绝对 PTS 截止时间调度循环（预解码下一帧 -> 精确等待 -> 原位发布）
+  - 兜底 `Drawable` 动图路径通过 `prepareFrameForRender()` 收敛为每帧仅绘制一次快照（多 Tile 复用）且默认轮询延迟改为 33 ms
+- **P2：`libwebp` 关键帧 GOP 收紧与不透明动图编码优化**：
+  - `>= 1920×1080` 输出自动收敛 `kmin = 7, kmax = 12`（其余 `kmin = 9, kmax = 17`），控制循环回跳重解码开销；无 Alpha 帧时自动关闭 `alpha_compression` 减小体积与解码负担
+
+### 验证结果
+- **JVM 单元测试**：`12` 个测试套件 / `57` 个用例全部通过（新增 `InMemoryAnimPlayerSession`、`TILE_FULL` 单纹理与 `prepareFrameForRender()` 回归测试）
+- **实机验证（骁龙 8 Gen 3 `SM8650`）**：`480×640 → 1920×2560`（4×）稳态 `20.00 fps` 零丢帧、局部 ROI 仅上传 `29.1%` 脏行、`avgUploadUs ~2.1 ms`、`dumpsys gfxinfo` 零卡顿（`0` Janky / `0` Missed Vsync / `0` 崩溃 / `0` GL 错误）
+
 ## [v2.0.2.10-enhance.5] - 2026-12-03
 
-- **versionCode**: `116`（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4` 覆盖升级）
+> `versionCode: 116` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.5)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4` 覆盖升级）
 
 ### 修复与体验优化
 - **离线超分真暂停与逐页断点续跑**：

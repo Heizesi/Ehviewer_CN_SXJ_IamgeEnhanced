@@ -336,6 +336,22 @@ public class ImageWrapper {
         return mImage.getAnimated();
     }
 
+    public boolean hasNativeAnimPlayer() {
+        return mImage.getHasNativeAnimPlayer();
+    }
+
+    public int prepareNextAnimFrame() {
+        return mImage.prepareNextAnimFrame();
+    }
+
+    public boolean publishAnimFrame() {
+        return mImage.publishAnimFrame();
+    }
+
+    public void prepareFrameForRender() {
+        mImage.prepareFrameForRender();
+    }
+
     /**
      * @see Image#getAnimated()
      */

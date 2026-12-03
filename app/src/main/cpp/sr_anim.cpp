@@ -16,15 +16,18 @@
 
 #include <android/bitmap.h>
 #include <android/log.h>
+#include <GLES2/gl2.h>
 #include <jni.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "ehviewer.h"
@@ -176,20 +179,18 @@ bool scanAnyTransparentPixel(const uint8_t *rgba, int width, int height, size_t 
     return false;
 }
 
-struct AnimDecoderCtx {
+struct RawAnimStreamState {
     AnimFormat format = AnimFormat::GIF;
     int width = 0;
     int height = 0;
     int frameCount = 0;
     int loopCount = 0;
+    int completedLoops = 0;
     int frameIndex = 0;
-    int emittedDistinctFrames = 0;
-    bool hasLastEmitted = false;
-    bool lastHasAlpha = false;
+    bool isOpaque = false;
     std::vector<uint8_t> rawBytes;
     std::vector<uint8_t> canvasRgba;
     std::vector<uint8_t> prevBackupRgba;
-    std::vector<uint8_t> lastEmittedRgba;
 
     // GIF state
     GifMemoryReader gifReader{};
@@ -204,7 +205,7 @@ struct AnimDecoderCtx {
     WebPAnimDecoder *webpDec = nullptr;
     int prevTimestampMs = 0;
 
-    ~AnimDecoderCtx() {
+    ~RawAnimStreamState() {
         if (gifFile != nullptr) {
             DGifCloseFile(gifFile);
             gifFile = nullptr;
@@ -216,6 +217,41 @@ struct AnimDecoderCtx {
     }
 };
 
+struct AnimDecoderCtx {
+    RawAnimStreamState stream{};
+    int emittedDistinctFrames = 0;
+    bool hasLastEmitted = false;
+    bool lastHasAlpha = false;
+    std::vector<uint8_t> lastEmittedRgba;
+};
+
+struct AnimPlayerCtx {
+    RawAnimStreamState stream{};
+    int firstFrameDelayMs = 100;
+    std::mutex swapMutex;
+    std::vector<uint8_t> buffers[2];
+    int frontIdx = 0;
+    uint64_t frontSeq = 1;
+    uint64_t uploadedSeq = 0;
+    int pendingDirtyY0 = 0;
+    int pendingDirtyY1 = 0;
+
+    // Staging fields mutated only by background decode thread.
+    bool hasStaged = false;
+    int stagedDelayMs = 100;
+    int stagedDirtyY0 = 0;
+    int stagedDirtyY1 = 0;
+
+    std::vector<uint8_t> tileScratch;
+    uint64_t statDecoded = 0;
+    uint64_t statPublished = 0;
+    uint64_t statUploads = 0;
+    uint64_t statDirtyRows = 0;
+    uint64_t statDecodeUs = 0;
+    uint64_t statUploadUs = 0;
+    uint64_t statMaxUploadUs = 0;
+};
+
 struct AnimEncoderCtx {
     int width = 0;
     int height = 0;
@@ -223,6 +259,7 @@ struct AnimEncoderCtx {
     WebPPicture pic{};
     bool picAllocated = false;
     bool hasPicInitialized = false;
+    bool anyAlphaSeen = false;
 
     ~AnimEncoderCtx() {
         if (picAllocated) {
@@ -235,6 +272,294 @@ struct AnimEncoderCtx {
         }
     }
 };
+
+bool isGifStreamFullyOpaque(const GifFileType *gif) {
+    if (gif == nullptr || gif->ImageCount < 1) {
+        return false;
+    }
+    const GifImageDesc &f0 = gif->SavedImages[0].ImageDesc;
+    if (f0.Left > 0 || f0.Top > 0 ||
+        f0.Left + f0.Width < gif->SWidth ||
+        f0.Top + f0.Height < gif->SHeight) {
+        return false;
+    }
+    for (int i = 0; i < gif->ImageCount; ++i) {
+        GraphicsControlBlock gcb{};
+        readFrameGcb(gif->SavedImages[i], &gcb);
+        if (gcb.TransparentColor != NO_TRANSPARENT_COLOR ||
+            gcb.DisposalMode == DISPOSE_BACKGROUND) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *outStream) {
+    if (rawBytes == nullptr || outStream == nullptr) {
+        return false;
+    }
+    const jsize rawLen = env->GetArrayLength(rawBytes);
+    if (rawLen < 12) {
+        return false;
+    }
+
+    outStream->rawBytes.resize(static_cast<size_t>(rawLen));
+    env->GetByteArrayRegion(
+            rawBytes, 0, rawLen, reinterpret_cast<jbyte *>(outStream->rawBytes.data()));
+    if (env->ExceptionCheck()) {
+        return false;
+    }
+
+    if (isGifBytes(outStream->rawBytes.data(), outStream->rawBytes.size())) {
+        outStream->format = AnimFormat::GIF;
+        outStream->gifReader.data = outStream->rawBytes.data();
+        outStream->gifReader.size = outStream->rawBytes.size();
+        outStream->gifReader.pos = 0;
+
+        int gifErr = 0;
+        outStream->gifFile = DGifOpen(&outStream->gifReader, &gifReadFromMemory, &gifErr);
+        if (outStream->gifFile == nullptr) {
+            LOGW("openRawAnimStream: DGifOpen failed err=%d", gifErr);
+            return false;
+        }
+        if (DGifSlurp(outStream->gifFile) == GIF_ERROR) {
+            cleanupTrailingBrokenGifImages(outStream->gifFile);
+        }
+        if (outStream->gifFile->SWidth <= 0 || outStream->gifFile->SHeight <= 0 ||
+            outStream->gifFile->SWidth > 16384 || outStream->gifFile->SHeight > 16384 ||
+            outStream->gifFile->ImageCount < 2) {
+            LOGW("openRawAnimStream: unsupported GIF %dx%d frames=%d",
+                 outStream->gifFile->SWidth, outStream->gifFile->SHeight,
+                 outStream->gifFile->ImageCount);
+            return false;
+        }
+        outStream->width = outStream->gifFile->SWidth;
+        outStream->height = outStream->gifFile->SHeight;
+        outStream->frameCount = outStream->gifFile->ImageCount;
+        outStream->loopCount = extractGifLoopCount(outStream->gifFile);
+        outStream->isOpaque = isGifStreamFullyOpaque(outStream->gifFile);
+    } else if (isWebpBytes(outStream->rawBytes.data(), outStream->rawBytes.size())) {
+        outStream->format = AnimFormat::WEBP;
+        WebPData webpData{};
+        webpData.bytes = outStream->rawBytes.data();
+        webpData.size = outStream->rawBytes.size();
+
+        WebPAnimDecoderOptions decOpts{};
+        if (!WebPAnimDecoderOptionsInit(&decOpts)) {
+            return false;
+        }
+        decOpts.color_mode = MODE_rgbA;
+        decOpts.use_threads = 1;
+
+        outStream->webpDec = WebPAnimDecoderNew(&webpData, &decOpts);
+        if (outStream->webpDec == nullptr) {
+            LOGW("openRawAnimStream: WebPAnimDecoderNew failed");
+            return false;
+        }
+        WebPAnimInfo info{};
+        if (!WebPAnimDecoderGetInfo(outStream->webpDec, &info)) {
+            return false;
+        }
+        if (info.canvas_width == 0 || info.canvas_height == 0 ||
+            info.canvas_width > 16384U || info.canvas_height > 16384U ||
+            info.frame_count < 2U) {
+            LOGW("openRawAnimStream: unsupported WebP %ux%u frames=%u",
+                 info.canvas_width, info.canvas_height, info.frame_count);
+            return false;
+        }
+        outStream->width = static_cast<int>(info.canvas_width);
+        outStream->height = static_cast<int>(info.canvas_height);
+        outStream->frameCount = static_cast<int>(info.frame_count);
+        outStream->loopCount = static_cast<int>(std::min<uint32_t>(
+                info.loop_count, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+        const WebPDemuxer *demux = WebPAnimDecoderGetDemuxer(outStream->webpDec);
+        const uint32_t flags = (demux != nullptr)
+                ? WebPDemuxGetI(demux, WEBP_FF_FORMAT_FLAGS)
+                : ALPHA_FLAG;
+        outStream->isOpaque = ((flags & ALPHA_FLAG) == 0U);
+    } else {
+        return false;
+    }
+
+    const uint64_t canvasBytes64 =
+            static_cast<uint64_t>(outStream->width) * static_cast<uint64_t>(outStream->height) * 4ULL;
+    if (canvasBytes64 == 0ULL || canvasBytes64 > 256ULL * 1024ULL * 1024ULL) {
+        return false;
+    }
+    if (outStream->format == AnimFormat::GIF) {
+        outStream->canvasRgba.assign(static_cast<size_t>(canvasBytes64), 0U);
+    }
+    return true;
+}
+
+bool decodeRawAnimNextFrame(
+        RawAnimStreamState *stream,
+        bool allowLoop,
+        const uint8_t **outFrameRgba,
+        int *outDelayMs) {
+    if (stream == nullptr || outFrameRgba == nullptr || outDelayMs == nullptr) {
+        return false;
+    }
+
+    if (stream->frameIndex >= stream->frameCount) {
+        if (!allowLoop) {
+            return false;
+        }
+        if (stream->loopCount > 0 && stream->completedLoops + 1 >= stream->loopCount) {
+            return false;
+        }
+        stream->completedLoops++;
+        stream->frameIndex = 0;
+        stream->prevTimestampMs = 0;
+        if (stream->format == AnimFormat::WEBP) {
+            WebPAnimDecoderReset(stream->webpDec);
+        } else {
+            std::memset(stream->canvasRgba.data(), 0, stream->canvasRgba.size());
+            stream->prevDisposal = DISPOSAL_UNSPECIFIED;
+            stream->prevLeft = 0;
+            stream->prevTop = 0;
+            stream->prevWidth = 0;
+            stream->prevHeight = 0;
+            stream->prevBackupRgba.clear();
+        }
+    }
+
+    const uint8_t *frameRgba = nullptr;
+    int delayMs = 100;
+
+    if (stream->format == AnimFormat::GIF) {
+        const int idx = stream->frameIndex;
+        const SavedImage &frame = stream->gifFile->SavedImages[idx];
+        if (frame.RasterBits == nullptr) {
+            return false;
+        }
+
+        if (idx > 0) {
+            if (stream->prevDisposal == DISPOSE_BACKGROUND) {
+                zeroFillCanvasRect(
+                        stream->canvasRgba.data(),
+                        stream->width,
+                        stream->prevLeft,
+                        stream->prevTop,
+                        stream->prevWidth,
+                        stream->prevHeight);
+            } else if (stream->prevDisposal == DISPOSE_PREVIOUS &&
+                       stream->prevBackupRgba.size() == stream->canvasRgba.size()) {
+                std::memcpy(
+                        stream->canvasRgba.data(),
+                        stream->prevBackupRgba.data(),
+                        stream->canvasRgba.size());
+            }
+        }
+
+        GraphicsControlBlock gcb{};
+        readFrameGcb(frame, &gcb);
+        delayMs = gcb.DelayTime * 10;
+        if (delayMs <= 10) {
+            delayMs = 100;
+        }
+
+        if (gcb.DisposalMode == DISPOSE_PREVIOUS) {
+            stream->prevBackupRgba = stream->canvasRgba;
+        }
+
+        const int fLeft = frame.ImageDesc.Left;
+        const int fTop = frame.ImageDesc.Top;
+        const int fW = frame.ImageDesc.Width;
+        const int fH = frame.ImageDesc.Height;
+        const int x0 = std::max(0, fLeft);
+        const int y0 = std::max(0, fTop);
+        const int x1 = (fW > 0) ? std::min(stream->width, fLeft + fW) : x0;
+        const int y1 = (fH > 0) ? std::min(stream->height, fTop + fH) : y0;
+
+        stream->prevDisposal = gcb.DisposalMode;
+        stream->prevLeft = x0;
+        stream->prevTop = y0;
+        stream->prevWidth = std::max(0, x1 - x0);
+        stream->prevHeight = std::max(0, y1 - y0);
+
+        const ColorMapObject *cmap = frame.ImageDesc.ColorMap != nullptr
+                ? frame.ImageDesc.ColorMap
+                : stream->gifFile->SColorMap;
+        const size_t canvasStride = static_cast<size_t>(stream->width) * 4U;
+
+        if (cmap != nullptr && cmap->Colors != nullptr && fW > 0 && fH > 0) {
+            for (int y = y0; y < y1; ++y) {
+                const uint8_t *srcRow = frame.RasterBits +
+                                        static_cast<size_t>(y - fTop) * static_cast<size_t>(fW);
+                uint8_t *dstRow = stream->canvasRgba.data() + static_cast<size_t>(y) * canvasStride;
+                for (int x = x0; x < x1; ++x) {
+                    const int colorIdx = static_cast<int>(srcRow[x - fLeft]);
+                    if (gcb.TransparentColor >= 0 && colorIdx == gcb.TransparentColor) {
+                        continue;
+                    }
+                    uint8_t *px = dstRow + static_cast<size_t>(x) * 4U;
+                    if (colorIdx >= 0 && colorIdx < cmap->ColorCount) {
+                        const GifColorType &c = cmap->Colors[colorIdx];
+                        px[0] = c.Red;
+                        px[1] = c.Green;
+                        px[2] = c.Blue;
+                        px[3] = 255U;
+                    } else {
+                        px[0] = 0U;
+                        px[1] = 0U;
+                        px[2] = 0U;
+                        px[3] = 255U;
+                    }
+                }
+            }
+        }
+
+        stream->frameIndex++;
+        frameRgba = stream->canvasRgba.data();
+    } else {
+        if (!WebPAnimDecoderHasMoreFrames(stream->webpDec)) {
+            return false;
+        }
+        uint8_t *decodedPtr = nullptr;
+        int timestampMs = 0;
+        if (!WebPAnimDecoderGetNext(stream->webpDec, &decodedPtr, &timestampMs) ||
+            decodedPtr == nullptr) {
+            LOGW("decodeRawAnimNextFrame: WebPAnimDecoderGetNext failed at frame=%d",
+                 stream->frameIndex);
+            return false;
+        }
+        delayMs = timestampMs - stream->prevTimestampMs;
+        stream->prevTimestampMs = timestampMs;
+        if (delayMs <= 10) {
+            delayMs = 100;
+        }
+        stream->frameIndex++;
+        frameRgba = decodedPtr;
+    }
+
+    *outFrameRgba = frameRgba;
+    *outDelayMs = delayMs;
+    return true;
+}
+
+void logAnimPlayerStats(const AnimPlayerCtx *ctx, const char *phase) {
+    if (ctx == nullptr || ctx->statUploads == 0ULL) {
+        return;
+    }
+    const uint64_t avgDecUs = ctx->statDecoded > 0ULL ? (ctx->statDecodeUs / ctx->statDecoded) : 0ULL;
+    const uint64_t avgUpUs = ctx->statUploadUs / ctx->statUploads;
+    const uint64_t fullRows = ctx->statUploads * static_cast<uint64_t>(ctx->stream.height);
+    LOGI("AnimPlayer stats (%s): %dx%d opaque=%d decoded=%llu published=%llu uploads=%llu "
+         "dirtyRows=%llu/%llu avgDecodeUs=%llu avgUploadUs=%llu maxUploadUs=%llu",
+         phase,
+         ctx->stream.width,
+         ctx->stream.height,
+         ctx->stream.isOpaque ? 1 : 0,
+         static_cast<unsigned long long>(ctx->statDecoded),
+         static_cast<unsigned long long>(ctx->statPublished),
+         static_cast<unsigned long long>(ctx->statUploads),
+         static_cast<unsigned long long>(ctx->statDirtyRows),
+         static_cast<unsigned long long>(fullRows),
+         static_cast<unsigned long long>(avgDecUs),
+         static_cast<unsigned long long>(avgUpUs),
+         static_cast<unsigned long long>(ctx->statMaxUploadUs));
+}
 
 bool lockReadableRgbaBitmap(
         JNIEnv *env,
@@ -258,7 +583,7 @@ bool lockReadableRgbaBitmap(
     return true;
 }
 
-void swizzleAndroidRgbaToWebpArgbRegion(
+bool swizzleAndroidRgbaToWebpArgbRegion(
         const uint8_t *srcBase,
         uint32_t srcStride,
         WebPPicture *pic,
@@ -267,8 +592,9 @@ void swizzleAndroidRgbaToWebpArgbRegion(
         int x1,
         int y1) {
     if (pic == nullptr || pic->argb == nullptr || x0 >= x1 || y0 >= y1) {
-        return;
+        return false;
     }
+    bool anyAlpha = false;
     const int argbStride = pic->argb_stride;
     for (int y = y0; y < y1; ++y) {
         const uint8_t *sRow = srcBase + static_cast<size_t>(y) * srcStride;
@@ -282,8 +608,10 @@ void swizzleAndroidRgbaToWebpArgbRegion(
                           (static_cast<uint32_t>(sp[1]) << 8U) |
                           static_cast<uint32_t>(sp[2]);
             } else if (a == 0U) {
+                anyAlpha = true;
                 dRow[x] = 0U;
             } else {
+                anyAlpha = true;
                 const uint32_t halfA = static_cast<uint32_t>(a) / 2U;
                 const uint32_t r = std::min<uint32_t>(
                         255U, (static_cast<uint32_t>(sp[0]) * 255U + halfA) / a);
@@ -295,6 +623,7 @@ void swizzleAndroidRgbaToWebpArgbRegion(
             }
         }
     }
+    return anyAlpha;
 }
 
 inline int pixelLuma(const uint8_t *px) {
@@ -313,103 +642,25 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderOpen(
         jclass,
         jbyteArray rawBytes,
         jintArray outHeader) {
-    if (rawBytes == nullptr || outHeader == nullptr) {
+    if (outHeader == nullptr || env->GetArrayLength(outHeader) < 4) {
         return 0;
     }
-    const jsize rawLen = env->GetArrayLength(rawBytes);
     const jsize headerLen = env->GetArrayLength(outHeader);
-    if (rawLen < 12 || headerLen < 4) {
-        return 0;
-    }
-
     auto ctx = std::make_unique<AnimDecoderCtx>();
-    ctx->rawBytes.resize(static_cast<size_t>(rawLen));
-    env->GetByteArrayRegion(rawBytes, 0, rawLen, reinterpret_cast<jbyte *>(ctx->rawBytes.data()));
-    if (env->ExceptionCheck()) {
+    if (!openRawAnimStream(env, rawBytes, &ctx->stream)) {
         return 0;
     }
 
-    if (isGifBytes(ctx->rawBytes.data(), ctx->rawBytes.size())) {
-        ctx->format = AnimFormat::GIF;
-        ctx->gifReader.data = ctx->rawBytes.data();
-        ctx->gifReader.size = ctx->rawBytes.size();
-        ctx->gifReader.pos = 0;
-
-        int gifErr = 0;
-        ctx->gifFile = DGifOpen(&ctx->gifReader, &gifReadFromMemory, &gifErr);
-        if (ctx->gifFile == nullptr) {
-            LOGW("animDecoderOpen: DGifOpen failed err=%d", gifErr);
-            return 0;
-        }
-        if (DGifSlurp(ctx->gifFile) == GIF_ERROR) {
-            cleanupTrailingBrokenGifImages(ctx->gifFile);
-        }
-        if (ctx->gifFile->SWidth <= 0 || ctx->gifFile->SHeight <= 0 ||
-            ctx->gifFile->SWidth > 16384 || ctx->gifFile->SHeight > 16384 ||
-            ctx->gifFile->ImageCount < 2) {
-            LOGW("animDecoderOpen: unsupported GIF %dx%d frames=%d",
-                 ctx->gifFile->SWidth, ctx->gifFile->SHeight, ctx->gifFile->ImageCount);
-            return 0;
-        }
-        ctx->width = ctx->gifFile->SWidth;
-        ctx->height = ctx->gifFile->SHeight;
-        ctx->frameCount = ctx->gifFile->ImageCount;
-        ctx->loopCount = extractGifLoopCount(ctx->gifFile);
-    } else if (isWebpBytes(ctx->rawBytes.data(), ctx->rawBytes.size())) {
-        ctx->format = AnimFormat::WEBP;
-        WebPData webpData{};
-        webpData.bytes = ctx->rawBytes.data();
-        webpData.size = ctx->rawBytes.size();
-
-        WebPAnimDecoderOptions decOpts{};
-        if (!WebPAnimDecoderOptionsInit(&decOpts)) {
-            return 0;
-        }
-        decOpts.color_mode = MODE_rgbA;
-        decOpts.use_threads = 1;
-
-        ctx->webpDec = WebPAnimDecoderNew(&webpData, &decOpts);
-        if (ctx->webpDec == nullptr) {
-            LOGW("animDecoderOpen: WebPAnimDecoderNew failed");
-            return 0;
-        }
-        WebPAnimInfo info{};
-        if (!WebPAnimDecoderGetInfo(ctx->webpDec, &info)) {
-            return 0;
-        }
-        if (info.canvas_width == 0 || info.canvas_height == 0 ||
-            info.canvas_width > 16384U || info.canvas_height > 16384U ||
-            info.frame_count < 2U) {
-            LOGW("animDecoderOpen: unsupported WebP %ux%u frames=%u",
-                 info.canvas_width, info.canvas_height, info.frame_count);
-            return 0;
-        }
-        ctx->width = static_cast<int>(info.canvas_width);
-        ctx->height = static_cast<int>(info.canvas_height);
-        ctx->frameCount = static_cast<int>(info.frame_count);
-        ctx->loopCount = static_cast<int>(std::min<uint32_t>(
-                info.loop_count, static_cast<uint32_t>(std::numeric_limits<int>::max())));
-    } else {
-        return 0;
-    }
-
-    const uint64_t canvasBytes64 =
-            static_cast<uint64_t>(ctx->width) * static_cast<uint64_t>(ctx->height) * 4ULL;
-    if (canvasBytes64 == 0ULL || canvasBytes64 > 256ULL * 1024ULL * 1024ULL) {
-        return 0;
-    }
-    const size_t canvasBytes = static_cast<size_t>(canvasBytes64);
-    if (ctx->format == AnimFormat::GIF) {
-        ctx->canvasRgba.assign(canvasBytes, 0U);
-    }
+    const size_t canvasBytes =
+            static_cast<size_t>(ctx->stream.width) * static_cast<size_t>(ctx->stream.height) * 4U;
     ctx->lastEmittedRgba.resize(canvasBytes);
 
     jint header[5] = {
-            static_cast<jint>(ctx->width),
-            static_cast<jint>(ctx->height),
-            static_cast<jint>(ctx->frameCount),
-            static_cast<jint>(ctx->loopCount),
-            static_cast<jint>(ctx->format == AnimFormat::GIF ? 1 : 2),
+            static_cast<jint>(ctx->stream.width),
+            static_cast<jint>(ctx->stream.height),
+            static_cast<jint>(ctx->stream.frameCount),
+            static_cast<jint>(ctx->stream.loopCount),
+            static_cast<jint>(ctx->stream.format == AnimFormat::GIF ? 1 : 2),
     };
     const jsize writeLen = headerLen >= 5 ? 5 : 4;
     env->SetIntArrayRegion(outHeader, 0, writeLen, header);
@@ -435,117 +686,15 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderNextFrame(
     }
 
     auto *ctx = reinterpret_cast<AnimDecoderCtx *>(handle);
-    if (ctx->frameIndex >= ctx->frameCount) {
+    const uint8_t *frameRgba = nullptr;
+    int delayMs = 100;
+    if (!decodeRawAnimNextFrame(&ctx->stream, false, &frameRgba, &delayMs) || frameRgba == nullptr) {
         return JNI_FALSE;
     }
 
-    const uint8_t *frameRgba = nullptr;
-    int delayMs = 100;
-
-    if (ctx->format == AnimFormat::GIF) {
-        const int idx = ctx->frameIndex;
-        const SavedImage &frame = ctx->gifFile->SavedImages[idx];
-        if (frame.RasterBits == nullptr) {
-            return JNI_FALSE;
-        }
-
-        if (idx > 0) {
-            if (ctx->prevDisposal == DISPOSE_BACKGROUND) {
-                zeroFillCanvasRect(
-                        ctx->canvasRgba.data(),
-                        ctx->width,
-                        ctx->prevLeft,
-                        ctx->prevTop,
-                        ctx->prevWidth,
-                        ctx->prevHeight);
-            } else if (ctx->prevDisposal == DISPOSE_PREVIOUS &&
-                       ctx->prevBackupRgba.size() == ctx->canvasRgba.size()) {
-                std::memcpy(ctx->canvasRgba.data(), ctx->prevBackupRgba.data(), ctx->canvasRgba.size());
-            }
-        }
-
-        GraphicsControlBlock gcb{};
-        readFrameGcb(frame, &gcb);
-        delayMs = gcb.DelayTime * 10;
-        if (delayMs <= 10) {
-            delayMs = 100;
-        }
-
-        if (gcb.DisposalMode == DISPOSE_PREVIOUS) {
-            ctx->prevBackupRgba = ctx->canvasRgba;
-        }
-
-        const int fLeft = frame.ImageDesc.Left;
-        const int fTop = frame.ImageDesc.Top;
-        const int fW = frame.ImageDesc.Width;
-        const int fH = frame.ImageDesc.Height;
-        const int x0 = std::max(0, fLeft);
-        const int y0 = std::max(0, fTop);
-        const int x1 = (fW > 0) ? std::min(ctx->width, fLeft + fW) : x0;
-        const int y1 = (fH > 0) ? std::min(ctx->height, fTop + fH) : y0;
-
-        ctx->prevDisposal = gcb.DisposalMode;
-        ctx->prevLeft = x0;
-        ctx->prevTop = y0;
-        ctx->prevWidth = std::max(0, x1 - x0);
-        ctx->prevHeight = std::max(0, y1 - y0);
-
-        const ColorMapObject *cmap = frame.ImageDesc.ColorMap != nullptr
-                ? frame.ImageDesc.ColorMap
-                : ctx->gifFile->SColorMap;
-        const size_t canvasStride = static_cast<size_t>(ctx->width) * 4U;
-
-        if (cmap != nullptr && cmap->Colors != nullptr && fW > 0 && fH > 0) {
-            for (int y = y0; y < y1; ++y) {
-                const uint8_t *srcRow = frame.RasterBits +
-                                        static_cast<size_t>(y - fTop) * static_cast<size_t>(fW);
-                uint8_t *dstRow = ctx->canvasRgba.data() + static_cast<size_t>(y) * canvasStride;
-                for (int x = x0; x < x1; ++x) {
-                    const int colorIdx = static_cast<int>(srcRow[x - fLeft]);
-                    if (gcb.TransparentColor >= 0 && colorIdx == gcb.TransparentColor) {
-                        continue;
-                    }
-                    uint8_t *px = dstRow + static_cast<size_t>(x) * 4U;
-                    if (colorIdx >= 0 && colorIdx < cmap->ColorCount) {
-                        const GifColorType &c = cmap->Colors[colorIdx];
-                        px[0] = c.Red;
-                        px[1] = c.Green;
-                        px[2] = c.Blue;
-                        px[3] = 255U;
-                    } else {
-                        px[0] = 0U;
-                        px[1] = 0U;
-                        px[2] = 0U;
-                        px[3] = 255U;
-                    }
-                }
-            }
-        }
-
-        ctx->frameIndex++;
-        frameRgba = ctx->canvasRgba.data();
-    } else {
-        if (!WebPAnimDecoderHasMoreFrames(ctx->webpDec)) {
-            return JNI_FALSE;
-        }
-        uint8_t *decodedPtr = nullptr;
-        int timestampMs = 0;
-        if (!WebPAnimDecoderGetNext(ctx->webpDec, &decodedPtr, &timestampMs) ||
-            decodedPtr == nullptr) {
-            LOGW("animDecoderNextFrame: WebPAnimDecoderGetNext failed at frame=%d", ctx->frameIndex);
-            return JNI_FALSE;
-        }
-        delayMs = timestampMs - ctx->prevTimestampMs;
-        ctx->prevTimestampMs = timestampMs;
-        if (delayMs <= 10) {
-            delayMs = 100;
-        }
-        ctx->frameIndex++;
-        frameRgba = decodedPtr;
-    }
-
-    const size_t frameBytes = static_cast<size_t>(ctx->width) * static_cast<size_t>(ctx->height) * 4U;
-    const bool isLastSourceFrame = (ctx->frameIndex >= ctx->frameCount);
+    const size_t frameBytes =
+            static_cast<size_t>(ctx->stream.width) * static_cast<size_t>(ctx->stream.height) * 4U;
+    const bool isLastSourceFrame = (ctx->stream.frameIndex >= ctx->stream.frameCount);
     bool sameAsPrev = false;
     if (ctx->hasLastEmitted && !(ctx->emittedDistinctFrames == 1 && isLastSourceFrame)) {
         sameAsPrev = (std::memcmp(frameRgba, ctx->lastEmittedRgba.data(), frameBytes) == 0);
@@ -557,14 +706,15 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderNextFrame(
         ctx->hasLastEmitted = true;
         std::memcpy(ctx->lastEmittedRgba.data(), frameRgba, frameBytes);
         hasAlpha = scanAnyTransparentPixel(
-                frameRgba, ctx->width, ctx->height, static_cast<size_t>(ctx->width) * 4U);
+                frameRgba, ctx->stream.width, ctx->stream.height,
+                static_cast<size_t>(ctx->stream.width) * 4U);
         ctx->lastHasAlpha = hasAlpha;
 
         AndroidBitmapInfo dstInfo{};
         if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
             dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-            static_cast<int>(dstInfo.width) != ctx->width ||
-            static_cast<int>(dstInfo.height) != ctx->height ||
+            static_cast<int>(dstInfo.width) != ctx->stream.width ||
+            static_cast<int>(dstInfo.height) != ctx->stream.height ||
             dstInfo.stride < dstInfo.width * 4U) {
             LOGE("animDecoderNextFrame: dstBitmap mismatch %ux%u fmt=%d",
                  dstInfo.width, dstInfo.height, dstInfo.format);
@@ -577,12 +727,12 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderNextFrame(
             return JNI_FALSE;
         }
 
-        const size_t srcStride = static_cast<size_t>(ctx->width) * 4U;
+        const size_t srcStride = static_cast<size_t>(ctx->stream.width) * 4U;
         auto *dstBase = static_cast<uint8_t *>(dstPixels);
         if (dstInfo.stride == srcStride) {
             std::memcpy(dstBase, frameRgba, frameBytes);
         } else {
-            for (int y = 0; y < ctx->height; ++y) {
+            for (int y = 0; y < ctx->stream.height; ++y) {
                 std::memcpy(
                         dstBase + static_cast<size_t>(y) * dstInfo.stride,
                         frameRgba + static_cast<size_t>(y) * srcStride,
@@ -612,6 +762,258 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderClose(
 }
 
 JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpen(
+        JNIEnv *env,
+        jclass,
+        jbyteArray rawBytes,
+        jintArray outHeader) {
+    if (outHeader == nullptr || env->GetArrayLength(outHeader) < 6) {
+        return 0;
+    }
+
+    auto ctx = std::make_unique<AnimPlayerCtx>();
+    if (!openRawAnimStream(env, rawBytes, &ctx->stream)) {
+        return 0;
+    }
+
+    const int w = ctx->stream.width;
+    const int h = ctx->stream.height;
+    const size_t canvasBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4U;
+    ctx->buffers[0].resize(canvasBytes);
+    ctx->buffers[1].resize(canvasBytes);
+
+    const uint8_t *firstPtr = nullptr;
+    int firstDelay = 100;
+    if (!decodeRawAnimNextFrame(&ctx->stream, true, &firstPtr, &firstDelay) || firstPtr == nullptr) {
+        return 0;
+    }
+    std::memcpy(ctx->buffers[0].data(), firstPtr, canvasBytes);
+    ctx->firstFrameDelayMs = firstDelay;
+    ctx->frontIdx = 0;
+    ctx->frontSeq = 1ULL;
+    ctx->uploadedSeq = 0ULL;
+    ctx->pendingDirtyY0 = 0;
+    ctx->pendingDirtyY1 = h;
+
+    jint header[6] = {
+            static_cast<jint>(w),
+            static_cast<jint>(h),
+            static_cast<jint>(ctx->stream.frameCount),
+            static_cast<jint>(ctx->stream.loopCount),
+            ctx->stream.isOpaque ? 1 : 0,
+            static_cast<jint>(firstDelay),
+    };
+    env->SetIntArrayRegion(outHeader, 0, 6, header);
+    if (env->ExceptionCheck()) {
+        return 0;
+    }
+    return reinterpret_cast<jlong>(ctx.release());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFrame(
+        JNIEnv *,
+        jclass,
+        jlong handle) {
+    if (handle == 0) {
+        return -1;
+    }
+    auto *ctx = reinterpret_cast<AnimPlayerCtx *>(handle);
+    if (ctx->hasStaged) {
+        return static_cast<jint>(ctx->stagedDelayMs);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint8_t *framePtr = nullptr;
+    int delayMs = 100;
+    if (!decodeRawAnimNextFrame(&ctx->stream, true, &framePtr, &delayMs) || framePtr == nullptr) {
+        return -1;
+    }
+
+    const int w = ctx->stream.width;
+    const int h = ctx->stream.height;
+    const size_t rowBytes = static_cast<size_t>(w) * 4U;
+    const size_t canvasBytes = rowBytes * static_cast<size_t>(h);
+    const int curFront = ctx->frontIdx;
+    const int backIdx = curFront ^ 1;
+    const uint8_t *frontBase = ctx->buffers[curFront].data();
+
+    int y0 = 0;
+    while (y0 < h &&
+           std::memcmp(
+                   frontBase + static_cast<size_t>(y0) * rowBytes,
+                   framePtr + static_cast<size_t>(y0) * rowBytes,
+                   rowBytes) == 0) {
+        ++y0;
+    }
+
+    int y1 = 0;
+    if (y0 < h) {
+        int r = h - 1;
+        while (r > y0 &&
+               std::memcmp(
+                       frontBase + static_cast<size_t>(r) * rowBytes,
+                       framePtr + static_cast<size_t>(r) * rowBytes,
+                       rowBytes) == 0) {
+            --r;
+        }
+        y1 = r + 1;
+    } else {
+        y0 = h;
+        y1 = 0;
+    }
+
+    std::memcpy(ctx->buffers[backIdx].data(), framePtr, canvasBytes);
+    ctx->stagedDelayMs = delayMs;
+    ctx->stagedDirtyY0 = y0;
+    ctx->stagedDirtyY1 = y1;
+    ctx->hasStaged = true;
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto elapsedUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    ctx->statDecoded++;
+    ctx->statDecodeUs += elapsedUs;
+    return static_cast<jint>(delayMs);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPublishFrame(
+        JNIEnv *,
+        jclass,
+        jlong handle) {
+    if (handle == 0) {
+        return JNI_FALSE;
+    }
+    auto *ctx = reinterpret_cast<AnimPlayerCtx *>(handle);
+    std::lock_guard<std::mutex> lock(ctx->swapMutex);
+    if (!ctx->hasStaged) {
+        return JNI_FALSE;
+    }
+    ctx->hasStaged = false;
+    ctx->frontIdx ^= 1;
+    ctx->statPublished++;
+    if (ctx->stagedDirtyY0 < ctx->stagedDirtyY1) {
+        ctx->pendingDirtyY0 = std::min(ctx->pendingDirtyY0, ctx->stagedDirtyY0);
+        ctx->pendingDirtyY1 = std::max(ctx->pendingDirtyY1, ctx->stagedDirtyY1);
+        ctx->frontSeq++;
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerUploadGl(
+        JNIEnv *,
+        jclass,
+        jlong handle,
+        jboolean init,
+        jint offsetX,
+        jint offsetY,
+        jint width,
+        jint height) {
+    if (handle == 0 || width <= 0 || height <= 0) {
+        return;
+    }
+    auto *ctx = reinterpret_cast<AnimPlayerCtx *>(handle);
+    bool shouldLogPeriodic = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx->swapMutex);
+        const auto t0 = std::chrono::steady_clock::now();
+        const int imgW = ctx->stream.width;
+        const int imgH = ctx->stream.height;
+        const uint8_t *frontBase = ctx->buffers[ctx->frontIdx].data();
+        const size_t imgStride = static_cast<size_t>(imgW) * 4U;
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+        if (offsetX == 0 && offsetY == 0 && width == imgW && height == imgH) {
+            if (init == JNI_TRUE) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, imgW, imgH, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, frontBase);
+                ctx->pendingDirtyY0 = imgH;
+                ctx->pendingDirtyY1 = 0;
+                ctx->uploadedSeq = ctx->frontSeq;
+                ctx->statUploads++;
+                ctx->statDirtyRows += static_cast<uint64_t>(imgH);
+            } else if (ctx->uploadedSeq != ctx->frontSeq && ctx->pendingDirtyY0 < ctx->pendingDirtyY1) {
+                const int y0 = std::clamp(ctx->pendingDirtyY0, 0, imgH);
+                const int y1 = std::clamp(ctx->pendingDirtyY1, y0, imgH);
+                const int hBand = y1 - y0;
+                if (hBand > 0) {
+                    const uint8_t *bandPtr = frontBase + static_cast<size_t>(y0) * imgStride;
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, imgW, hBand,
+                                    GL_RGBA, GL_UNSIGNED_BYTE, bandPtr);
+                    ctx->statUploads++;
+                    ctx->statDirtyRows += static_cast<uint64_t>(hBand);
+                }
+                ctx->pendingDirtyY0 = imgH;
+                ctx->pendingDirtyY1 = 0;
+                ctx->uploadedSeq = ctx->frontSeq;
+            }
+        } else {
+            const size_t tileBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
+            ctx->tileScratch.assign(tileBytes, 0U);
+            const int x0 = std::max(0, static_cast<int>(offsetX));
+            const int y0 = std::max(0, static_cast<int>(offsetY));
+            const int x1 = std::min(imgW, static_cast<int>(offsetX) + static_cast<int>(width));
+            const int y1 = std::min(imgH, static_cast<int>(offsetY) + static_cast<int>(height));
+            if (x0 < x1 && y0 < y1) {
+                const size_t copyRowBytes = static_cast<size_t>(x1 - x0) * 4U;
+                const size_t dstStride = static_cast<size_t>(width) * 4U;
+                const int dstX0 = x0 - static_cast<int>(offsetX);
+                const int dstY0 = y0 - static_cast<int>(offsetY);
+                for (int y = y0; y < y1; ++y) {
+                    std::memcpy(
+                            ctx->tileScratch.data() +
+                                    static_cast<size_t>(dstY0 + (y - y0)) * dstStride +
+                                    static_cast<size_t>(dstX0) * 4U,
+                            frontBase + static_cast<size_t>(y) * imgStride +
+                                    static_cast<size_t>(x0) * 4U,
+                            copyRowBytes);
+                }
+            }
+            if (init == JNI_TRUE) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, ctx->tileScratch.data());
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height,
+                                GL_RGBA, GL_UNSIGNED_BYTE, ctx->tileScratch.data());
+            }
+            ctx->pendingDirtyY0 = imgH;
+            ctx->pendingDirtyY1 = 0;
+            ctx->uploadedSeq = ctx->frontSeq;
+            ctx->statUploads++;
+            ctx->statDirtyRows += static_cast<uint64_t>(std::max(0, y1 - y0));
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto elapsedUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        ctx->statUploadUs += elapsedUs;
+        if (elapsedUs > ctx->statMaxUploadUs) {
+            ctx->statMaxUploadUs = elapsedUs;
+        }
+        shouldLogPeriodic = (ctx->statUploads > 0ULL && (ctx->statUploads % 60ULL) == 0ULL);
+    }
+    if (shouldLogPeriodic) {
+        logAnimPlayerStats(ctx, "periodic");
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerClose(
+        JNIEnv *,
+        jclass,
+        jlong handle) {
+    if (handle != 0) {
+        auto *ctx = reinterpret_cast<AnimPlayerCtx *>(handle);
+        logAnimPlayerStats(ctx, "close");
+        delete ctx;
+    }
+}
+
+JNIEXPORT jlong JNICALL
 Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpen(
         JNIEnv *,
         jclass,
@@ -625,9 +1027,12 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpen(
     if (!WebPAnimEncoderOptionsInit(&encOpts)) {
         return 0;
     }
+    const int64_t pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
     encOpts.anim_params.loop_count = std::max(0, static_cast<int>(loopCount));
     encOpts.anim_params.bgcolor = 0;
     encOpts.minimize_size = 0;
+    encOpts.kmin = (pixels >= 1920LL * 1080LL) ? 7 : 9;
+    encOpts.kmax = (pixels >= 1920LL * 1080LL) ? 12 : 17;
     encOpts.allow_mixed = 0;
 
     WebPAnimEncoder *enc = WebPAnimEncoderNew(width, height, &encOpts);
@@ -711,7 +1116,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         }
     }
 
-    swizzleAndroidRgbaToWebpArgbRegion(
+    const bool regionAlpha = swizzleAndroidRgbaToWebpArgbRegion(
             static_cast<const uint8_t *>(srcPixels),
             srcInfo.stride,
             &ctx->pic,
@@ -719,6 +1124,9 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
             y0,
             x1,
             y1);
+    if (regionAlpha) {
+        ctx->anyAlphaSeen = true;
+    }
     AndroidBitmap_unlockPixels(env, frameBitmap);
     ctx->hasPicInitialized = true;
 
@@ -730,7 +1138,8 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
     cfg.quality = static_cast<float>(std::clamp(static_cast<int>(quality), 1, 100));
     cfg.method = (dirtyArea > 512LL * 512LL) ? 0 : 1;
     cfg.thread_level = 1;
-    cfg.alpha_quality = 90;
+    cfg.alpha_compression = ctx->anyAlphaSeen ? 1 : 0;
+    cfg.alpha_quality = ctx->anyAlphaSeen ? 90 : 100;
 
     const int ok = WebPAnimEncoderAdd(ctx->enc, &ctx->pic, static_cast<int>(timestampMs), &cfg);
     if (!ok) {

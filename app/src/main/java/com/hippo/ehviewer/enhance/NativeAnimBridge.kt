@@ -139,8 +139,253 @@ object NativeAnimBridge {
     }
 
     @JvmStatic
+    fun openAnimPlayer(rawBytes: ByteArray): AnimPlayerSession? {
+        if (rawBytes.size < 12) {
+            return null
+        }
+        if (isAvailable() && !AnimatedImageDetector.isJvmAnimPayload(rawBytes)) {
+            val outHeader = IntArray(6)
+            val handle = nativeAnimPlayerOpen(rawBytes, outHeader)
+            if (handle != 0L) {
+                return NativeAnimPlayerSession(
+                    handle = handle,
+                    width = outHeader[0],
+                    height = outHeader[1],
+                    frameCount = outHeader[2],
+                    loopCount = outHeader[3],
+                    isOpaque = outHeader[4] != 0,
+                    initialDelayMs = outHeader[5],
+                )
+            }
+        }
+        return null
+    }
+
+    @JvmStatic
     fun decodeJvmAnimDrawable(bytes: ByteArray): AnimationDrawable? {
         return JvmAnimCodec.decodeJvmAnimDrawable(bytes)
+    }
+
+    interface AnimPlayerSession : Closeable {
+        val width: Int
+        val height: Int
+        val frameCount: Int
+        val loopCount: Int
+        val isOpaque: Boolean
+        val currentDelayMs: Int
+        fun prepareNextFrame(): Int
+        fun publishFrame(): Boolean
+        fun uploadGl(init: Boolean, offsetX: Int, offsetY: Int, width: Int, height: Int)
+    }
+
+    internal data class InMemoryGlUpload(
+        val init: Boolean,
+        val dirtyY0: Int,
+        val dirtyY1: Int,
+        val offsetX: Int,
+        val offsetY: Int,
+        val width: Int,
+        val height: Int,
+    )
+
+    internal class InMemoryAnimPlayerSession(
+        override val width: Int,
+        override val height: Int,
+        override val loopCount: Int,
+        override val isOpaque: Boolean,
+        private val frames: List<Pair<IntArray, Int>>,
+        private val uploadRecorder: ((InMemoryGlUpload) -> Unit)? = null,
+    ) : AnimPlayerSession {
+        init {
+            require(width > 0 && height > 0 && frames.size >= 2)
+        }
+
+        override val frameCount: Int = frames.size
+        private val swapLock = Any()
+        private val buffers = arrayOf(
+            frames[0].first.copyOf(),
+            IntArray(width * height),
+        )
+        private var frontIdx = 0
+        private var frontSeq = 1L
+        private var uploadedSeq = 0L
+        private var pendingDirtyY0 = 0
+        private var pendingDirtyY1 = height
+        private var frameIndex = 1
+        private var completedLoops = 0
+
+        private var hasStaged = false
+        private var stagedDelayMs = normalizeDelay(frames[0].second)
+        private var stagedDirtyY0 = height
+        private var stagedDirtyY1 = 0
+
+        @Volatile
+        override var currentDelayMs: Int = normalizeDelay(frames[0].second)
+            private set
+
+        @Volatile
+        var closed: Boolean = false
+            private set
+
+        val uploadHistory: MutableList<InMemoryGlUpload> = ArrayList()
+
+        override fun prepareNextFrame(): Int {
+            if (closed) return -1
+            if (hasStaged) return stagedDelayMs
+            if (frameIndex >= frames.size) {
+                if (loopCount > 0 && completedLoops + 1 >= loopCount) {
+                    return -1
+                }
+                completedLoops++
+                frameIndex = 0
+            }
+            val (nextPixels, rawDelay) = frames[frameIndex++]
+            val delayMs = normalizeDelay(rawDelay)
+            val curFront = frontIdx
+            val backIdx = curFront xor 1
+            val frontPixels = buffers[curFront]
+
+            var y0 = 0
+            while (y0 < height && rowEquals(frontPixels, nextPixels, y0, width)) {
+                y0++
+            }
+            var y1 = 0
+            if (y0 < height) {
+                var r = height - 1
+                while (r > y0 && rowEquals(frontPixels, nextPixels, r, width)) {
+                    r--
+                }
+                y1 = r + 1
+            } else {
+                y0 = height
+                y1 = 0
+            }
+
+            System.arraycopy(nextPixels, 0, buffers[backIdx], 0, width * height)
+            stagedDelayMs = delayMs
+            stagedDirtyY0 = y0
+            stagedDirtyY1 = y1
+            hasStaged = true
+            return delayMs
+        }
+
+        override fun publishFrame(): Boolean {
+            synchronized(swapLock) {
+                if (closed || !hasStaged) {
+                    return false
+                }
+                hasStaged = false
+                frontIdx = frontIdx xor 1
+                currentDelayMs = stagedDelayMs
+                if (stagedDirtyY0 < stagedDirtyY1) {
+                    pendingDirtyY0 = minOf(pendingDirtyY0, stagedDirtyY0)
+                    pendingDirtyY1 = maxOf(pendingDirtyY1, stagedDirtyY1)
+                    frontSeq++
+                    return true
+                }
+                return false
+            }
+        }
+
+        override fun uploadGl(init: Boolean, offsetX: Int, offsetY: Int, width: Int, height: Int) {
+            synchronized(swapLock) {
+                if (closed) return
+                if (init) {
+                    val rec = InMemoryGlUpload(true, 0, this.height, offsetX, offsetY, width, height)
+                    uploadHistory.add(rec)
+                    uploadRecorder?.invoke(rec)
+                    pendingDirtyY0 = this.height
+                    pendingDirtyY1 = 0
+                    uploadedSeq = frontSeq
+                } else if (uploadedSeq != frontSeq && pendingDirtyY0 < pendingDirtyY1) {
+                    val rec = InMemoryGlUpload(
+                        false,
+                        pendingDirtyY0.coerceIn(0, this.height),
+                        pendingDirtyY1.coerceIn(0, this.height),
+                        offsetX,
+                        offsetY,
+                        width,
+                        height,
+                    )
+                    uploadHistory.add(rec)
+                    uploadRecorder?.invoke(rec)
+                    pendingDirtyY0 = this.height
+                    pendingDirtyY1 = 0
+                    uploadedSeq = frontSeq
+                }
+            }
+        }
+
+        override fun close() {
+            closed = true
+        }
+
+        private fun normalizeDelay(ms: Int): Int = if (ms <= 10) 100 else ms
+
+        private fun rowEquals(a: IntArray, b: IntArray, row: Int, stride: Int): Boolean {
+            val base = row * stride
+            for (x in 0 until stride) {
+                if (a[base + x] != b[base + x]) return false
+            }
+            return true
+        }
+    }
+
+    private class NativeAnimPlayerSession(
+        handle: Long,
+        override val width: Int,
+        override val height: Int,
+        override val frameCount: Int,
+        override val loopCount: Int,
+        override val isOpaque: Boolean,
+        initialDelayMs: Int,
+    ) : AnimPlayerSession {
+        @Volatile
+        private var nativeHandle: Long = handle
+
+        @Volatile
+        private var pendingDelayMs: Int = initialDelayMs
+
+        @Volatile
+        override var currentDelayMs: Int = initialDelayMs
+            private set
+
+        override fun prepareNextFrame(): Int {
+            val h = nativeHandle
+            if (h == 0L) {
+                return -1
+            }
+            val nextDelay = nativeAnimPlayerPrepareNextFrame(h)
+            if (nextDelay >= 0) {
+                pendingDelayMs = nextDelay
+            }
+            return nextDelay
+        }
+
+        override fun publishFrame(): Boolean {
+            val h = nativeHandle
+            if (h == 0L) {
+                return false
+            }
+            val changed = nativeAnimPlayerPublishFrame(h)
+            currentDelayMs = pendingDelayMs
+            return changed
+        }
+
+        override fun uploadGl(init: Boolean, offsetX: Int, offsetY: Int, width: Int, height: Int) {
+            val h = nativeHandle
+            if (h != 0L) {
+                nativeAnimPlayerUploadGl(h, init, offsetX, offsetY, width, height)
+            }
+        }
+
+        override fun close() {
+            val h = nativeHandle
+            nativeHandle = 0L
+            if (h != 0L) {
+                nativeAnimPlayerClose(h)
+            }
+        }
     }
 
     interface AnimDecoderSession : Closeable {
@@ -249,6 +494,28 @@ object NativeAnimBridge {
 
     @JvmStatic
     private external fun nativeAnimDecoderClose(handle: Long)
+
+    @JvmStatic
+    private external fun nativeAnimPlayerOpen(rawBytes: ByteArray, outHeader: IntArray): Long
+
+    @JvmStatic
+    private external fun nativeAnimPlayerPrepareNextFrame(handle: Long): Int
+
+    @JvmStatic
+    private external fun nativeAnimPlayerPublishFrame(handle: Long): Boolean
+
+    @JvmStatic
+    private external fun nativeAnimPlayerUploadGl(
+        handle: Long,
+        init: Boolean,
+        offsetX: Int,
+        offsetY: Int,
+        width: Int,
+        height: Int,
+    )
+
+    @JvmStatic
+    private external fun nativeAnimPlayerClose(handle: Long)
 
     @JvmStatic
     private external fun nativeAnimEncoderOpen(width: Int, height: Int, loopCount: Int): Long

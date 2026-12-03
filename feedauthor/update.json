@@ -1,15 +1,15 @@
 {
-  "version": "2.0.2.10-enhance.5",
-  "versionCode": 116,
+  "version": "2.0.2.10-enhance.6",
+  "versionCode": 117,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.5/EhViewer-Enhanced-v2.0.2.10-enhance.5-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.5",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.6/EhViewer-Enhanced-v2.0.2.10-enhance.6-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.6",
     "content": [
-      "离线超分暂停/断点续跑：暂停任务改为保留已生成页与 enhance_meta.json 增量记录，恢复时自动跳过已完成页不重复计算",
-      "部分产物直读预览：只要离线任务已生成至少 1 张超分图（含暂停/运行中/失败态），单击卡片即可直接阅读已超分页面",
-      "超分区长按多选与隔离删除：参考下载页引入 FabLayout 批量全选/继续/暂停/删除，删除仅清理 ehviewer_enhanced/ 产物不伤原图",
-      "批量进度弹窗语义修正：下载页离线超分弹窗按钮改为「暂停」，与超分区暂停/继续语义一致"
+      "TILE_FULL 单纹理直传与脏行带 glTexSubImage2D 局部更新，彻底消除 4× 动图超分跨 Tile 交错撕裂",
+      "Native -O3 双缓冲 AnimPlayerCtx 播放器与精确 PTS 截止时间调度，消除播放掉帧卡顿与高频轮询",
+      "libwebp >=1080p 关键帧 GOP 收紧（kmin=7, kmax=12）及不透明动图自动关闭冗余 alpha 压缩",
+      "兜底 Drawable 动图优化为每脏帧 prepareFrameForRender() 单次绘制快照，避免多 Tile 重复渲染"
     ]
   }
 }
