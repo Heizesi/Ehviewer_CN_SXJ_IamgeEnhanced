@@ -344,8 +344,8 @@ class DownloadBatchActions(private val mHost: Host) {
             .setNeutralButton(R.string.offline_enhance_go_to_zone) { _, _ ->
                 (activity as? MainActivity)?.startScene(Announcer(OfflineEnhanceScene::class.java))
             }
-            .setNegativeButton(R.string.offline_enhance_cancel_task) { _, _ ->
-                manager.cancelBatch(batchGids)
+            .setNegativeButton(R.string.offline_enhance_pause) { _, _ ->
+                manager.pauseBatch(batchGids)
             }
             .create()
 
@@ -356,11 +356,25 @@ class DownloadBatchActions(private val mHost: Host) {
                 ?: subset.firstOrNull { it.status == OfflineEnhanceStatus.QUEUED }
                 ?: subset.first()
 
+            val allCompleted = subset.all { it.status == OfflineEnhanceStatus.COMPLETED }
+            val hasActive = subset.any {
+                it.status == OfflineEnhanceStatus.RUNNING || it.status == OfflineEnhanceStatus.QUEUED
+            }
+            dialog.setTitle(
+                if (allCompleted) {
+                    R.string.offline_enhance_progress_done_title
+                } else {
+                    R.string.offline_enhance_progress_title
+                }
+            )
+            dialog.getButton(DialogInterface.BUTTON_NEGATIVE)?.visibility =
+                if (hasActive) android.view.View.VISIBLE else android.view.View.GONE
+
             titleView.text = active.suitableTitle().ifBlank { "Gallery ${active.gid}" }
             val finishedGalleries = subset.count {
                 it.status == OfflineEnhanceStatus.COMPLETED ||
                     it.status == OfflineEnhanceStatus.FAILED ||
-                    it.status == OfflineEnhanceStatus.CANCELLED
+                    it.status == OfflineEnhanceStatus.PAUSED
             }
             if (active.totalPages > 0) {
                 progressBar.isIndeterminate = false
@@ -379,8 +393,16 @@ class DownloadBatchActions(private val mHost: Host) {
                     context.getString(R.string.offline_enhance_status_completed, "${subset.size}/${subset.size}")
                 OfflineEnhanceStatus.FAILED ->
                     context.getString(R.string.offline_enhance_status_failed, active.errorMessage)
-                OfflineEnhanceStatus.CANCELLED ->
-                    context.getString(R.string.offline_enhance_status_cancelled)
+                OfflineEnhanceStatus.PAUSED ->
+                    if (active.totalPages > 0) {
+                        context.getString(
+                            R.string.offline_enhance_status_paused_progress,
+                            active.completedPages.coerceIn(0, active.totalPages),
+                            active.totalPages,
+                        )
+                    } else {
+                        context.getString(R.string.offline_enhance_status_paused)
+                    }
             }
         }
 
@@ -388,11 +410,11 @@ class DownloadBatchActions(private val mHost: Host) {
             render(records)
         }
         manager.addListener(listener)
-        render(manager.getAllRecords())
         dialog.setOnDismissListener {
             manager.removeListener(listener)
         }
         dialog.show()
+        render(manager.getAllRecords())
     }
 
     fun setDragEnable(fab: FloatingActionButton) {

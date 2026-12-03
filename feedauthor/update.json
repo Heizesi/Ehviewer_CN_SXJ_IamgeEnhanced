@@ -1,16 +1,15 @@
 {
-  "version": "2.0.2.10-enhance.4",
-  "versionCode": 115,
+  "version": "2.0.2.10-enhance.5",
+  "versionCode": 116,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.4/EhViewer-Enhanced-v2.0.2.10-enhance.4-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.4",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.5/EhViewer-Enhanced-v2.0.2.10-enhance.5-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.5",
     "content": [
-      "静态图与动图超分模型支持独立配置，新增 2-Slot LRU 推理会话缓存减少切换开销",
-      "新增智能自适应超分档位（Auto 2×–4×）与手动固定 2× / 3× / 4× 档位，静/动图统一倍率策略与多级防 OOM 降级",
-      "内置 7 大模型家族共 12 款静态 Shape .onnx 超分模型（AnimeVideo v3 2×/3×/4×、Real-CUGAN 保守版 2×/3×/4×、APISR RRDB 2×/4×、RealESRGAN Anime 6B 4×、AnimeJaNai Compact / UltraCompact / SuperUltraCompact 2×），重写 6D PixelUnshuffle 为 4D 跨步卷积以全面通过高通 QNN HTP 加速",
-      "新增手动离线批量超分与侧边栏“超分区”：下载页长按选中画廊可发起后台离线超分，超分区支持零重算直读预超分图册与隔离删除（保留原下载画廊）",
-      "阅读器右上角新增实时超分倍率角标（如“超分 4×”），支持可选显示具体模型名称"
+      "离线超分暂停/断点续跑：暂停任务改为保留已生成页与 enhance_meta.json 增量记录，恢复时自动跳过已完成页不重复计算",
+      "部分产物直读预览：只要离线任务已生成至少 1 张超分图（含暂停/运行中/失败态），单击卡片即可直接阅读已超分页面",
+      "超分区长按多选与隔离删除：参考下载页引入 FabLayout 批量全选/继续/暂停/删除，删除仅清理 ehviewer_enhanced/ 产物不伤原图",
+      "批量进度弹窗语义修正：下载页离线超分弹窗按钮改为「暂停」，与超分区暂停/继续语义一致"
     ]
   }
 }

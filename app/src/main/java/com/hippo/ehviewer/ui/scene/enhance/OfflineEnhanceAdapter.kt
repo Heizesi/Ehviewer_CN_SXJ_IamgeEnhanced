@@ -33,7 +33,6 @@ import com.hippo.android.resource.AttrResources
 import com.hippo.ehviewer.R
 import com.hippo.ehviewer.client.EhCacheKeyFactory
 import com.hippo.ehviewer.client.EhUtils
-import com.hippo.ehviewer.client.data.GalleryInfo
 import com.hippo.ehviewer.enhance.EnhanceConfig
 import com.hippo.ehviewer.enhance.ImageEnhanceManager
 import com.hippo.ehviewer.enhance.offline.OfflineEnhanceRecord
@@ -46,17 +45,17 @@ import com.hippo.ripple.Ripple
 import com.hippo.unifile.UniFile
 import com.hippo.util.IoThreadPoolExecutor
 import com.hippo.widget.LoadImageView
-import java.util.Locale
 
 class OfflineEnhanceAdapter(
     private val context: Context,
     private val actionListener: ActionListener,
+    private val isInChoiceMode: () -> Boolean = { false },
 ) : RecyclerView.Adapter<OfflineEnhanceAdapter.Holder>() {
 
     interface ActionListener {
         fun onReadRecord(record: OfflineEnhanceRecord)
-        fun onCancelRecord(record: OfflineEnhanceRecord)
-        fun onRetryRecord(record: OfflineEnhanceRecord)
+        fun onPauseRecord(record: OfflineEnhanceRecord)
+        fun onResumeRecord(record: OfflineEnhanceRecord)
     }
 
     private val inflater: LayoutInflater = LayoutInflater.from(context)
@@ -132,7 +131,13 @@ class OfflineEnhanceAdapter(
                     holder.progressBar.isIndeterminate = false
                     holder.progressBar.max = total
                     holder.progressBar.progress = done
-                    holder.percent.text = context.getString(R.string.offline_enhance_status_running, done, total)
+                    holder.percent.text = if (rec.status == OfflineEnhanceStatus.RUNNING) {
+                        context.getString(R.string.offline_enhance_status_running, done, total)
+                    } else if (done > 0) {
+                        "${context.getString(R.string.offline_enhance_status_queued)} ($done/$total)"
+                    } else {
+                        context.getString(R.string.offline_enhance_status_queued)
+                    }
                 } else {
                     holder.progressBar.isIndeterminate = true
                     holder.percent.text = context.getString(R.string.offline_enhance_status_queued)
@@ -161,9 +166,15 @@ class OfflineEnhanceAdapter(
                 holder.stop.visibility = View.GONE
             }
 
-            OfflineEnhanceStatus.CANCELLED -> {
+            OfflineEnhanceStatus.PAUSED -> {
                 showDetailFields(holder)
-                holder.state.text = context.getString(R.string.offline_enhance_status_cancelled)
+                val total = rec.totalPages.coerceAtLeast(0)
+                val done = rec.completedPages.coerceIn(0, maxOf(1, total))
+                holder.state.text = if (total > 0) {
+                    context.getString(R.string.offline_enhance_status_paused_progress, done, total)
+                } else {
+                    context.getString(R.string.offline_enhance_status_paused)
+                }
                 holder.start.visibility = View.VISIBLE
                 holder.stop.visibility = View.GONE
             }
@@ -257,15 +268,16 @@ class OfflineEnhanceAdapter(
         }
 
         override fun onClick(v: View?) {
+            if (isInChoiceMode()) return
             val pos = bindingAdapterPosition
             val rec = items.getOrNull(pos) ?: return
             if (v === stop) {
-                actionListener.onCancelRecord(rec)
+                actionListener.onPauseRecord(rec)
             } else if (v === start) {
                 if (rec.status == OfflineEnhanceStatus.COMPLETED) {
                     actionListener.onReadRecord(rec)
                 } else {
-                    actionListener.onRetryRecord(rec)
+                    actionListener.onResumeRecord(rec)
                 }
             }
         }

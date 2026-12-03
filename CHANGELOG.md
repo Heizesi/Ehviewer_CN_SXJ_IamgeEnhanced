@@ -6,6 +6,20 @@
 
 ---
 
+## [v2.0.2.10-enhance.5] - 2026-12-03
+
+- **versionCode**: `116`（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4` 覆盖升级）
+
+### 修复与体验优化
+- **离线超分真暂停与逐页断点续跑**：
+  - 将原先中止即清空产物的 `CANCELLED` 状态重构为可恢复的 `PAUSED`（`已暂停 (done/total)`），兼容迁移旧版持久化记录与异常中断任务
+  - 每完成 1 页即原子化增量写入增强产物、`enhance_meta.json` 与 `.thumb` 封面；暂停时完整保留已完成页，点击继续仅处理未完成页，不重复推理
+- **部分产物可随时预览**：只要对应 `outputDirUri` 已生成至少 1 张超分图（含 `PAUSED` / `RUNNING` / `FAILED` 状态），在超分区单击卡片即可直接打开阅读器查看当前已超分页面
+- **超分区交互对齐下载页**：
+  - 接入长按多选与底部 `FabLayout`（全选 / 继续 / 暂停 / 删除）批量操作，多选模式下自动屏蔽卡片快捷按钮误触
+  - 移除单卡垃圾桶按钮，将删除统一收口至长按多选批量确认，并严格限制仅清理 `ehviewer_enhanced/` 产物，绝不修改或误删原始下载原图
+- **批量进度弹窗同步优化**：下载页离线超分弹窗负按钮改为「暂停」，支持直接暂停批次并保留已完成进度
+
 ## [v2.0.2.10-enhance.4] - 2026-12-03
 
 > `versionCode: 115` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.4)

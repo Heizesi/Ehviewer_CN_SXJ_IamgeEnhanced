@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_start_all"
+        android:icon="@drawable/v_play_dark_x24"
+        android:title="@string/download_start_all"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_stop_all"
+        android:icon="@drawable/v_pause_dark_x24"
+        android:title="@string/offline_enhance_pause_all"
+        app:showAsAction="ifRoom" />
+
+</menu>

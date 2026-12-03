@@ -50,6 +50,8 @@ import com.hippo.unifile.UniFile
 import com.hippo.unifile.UniRandomAccessFile
 import com.hippo.util.NaturalComparator
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ExecutorService
@@ -57,7 +59,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Background foreground-service worker executing queued offline super-resolution jobs page-by-page.
+ * Background foreground-service worker executing queued offline super-resolution jobs page-by-page
+ * with per-page checkpointing and resumable pause support.
  */
 class OfflineEnhanceService : Service() {
 
@@ -132,8 +135,8 @@ class OfflineEnhanceService : Service() {
         val enhanceManager = ImageEnhanceManager.getInstance(this)
         while (true) {
             val record = manager.nextQueuedRecord() ?: break
-            if (manager.isCancelled(record.gid)) {
-                manager.updateRecord(record.gid, status = OfflineEnhanceStatus.CANCELLED)
+            if (manager.isPaused(record.gid)) {
+                manager.updateRecord(record.gid, status = OfflineEnhanceStatus.PAUSED)
                 continue
             }
             processSingleGallery(manager, enhanceManager, record)
@@ -160,7 +163,6 @@ class OfflineEnhanceService : Service() {
         manager.updateRecord(
             initialRecord.gid,
             status = OfflineEnhanceStatus.RUNNING,
-            completedPages = 0,
             outputDirUri = outUriStr,
             errorMessage = "",
         )
@@ -294,7 +296,6 @@ class OfflineEnhanceService : Service() {
         pageNameAt: (Int) -> String,
         pageBytesAt: (Int) -> ByteArray,
     ) {
-        manager.updateRecord(record.gid, totalPages = total, completedPages = 0, outputDirUri = outUriStr)
         val offlineStaticCfg = EnhanceConfig(
             enabled = true,
             modelId = record.staticModelId,
@@ -303,165 +304,132 @@ class OfflineEnhanceService : Service() {
             scaleMode = record.scaleMode,
         ).normalized()
 
-        val pageMetas = ArrayList<PageEnhanceMeta>(total)
-        var thumbWritten = false
-
-        try {
-            for (idx in 0 until total) {
-                if (manager.isCancelled(record.gid)) {
-                    manager.updateRecord(record.gid, status = OfflineEnhanceStatus.CANCELLED)
-                    return
-                }
-                updateNotification(title, idx, total)
-
-                val rawName = pageNameAt(idx)
-                val rawBytes = try {
-                    pageBytesAt(idx)
-                } catch (t: Throwable) {
-                    EnhanceLog.w("Failed reading page $idx of gid=${record.gid}", t)
-                    null
-                }
-                if (rawBytes == null || rawBytes.isEmpty()) {
-                    continue
-                }
-
-                val isAnim = AnimatedImageDetector.isAnimatedGifOrWebp(rawBytes)
-                var meta: PageEnhanceMeta? = null
-
-                if (isAnim) {
-                    val outcome = enhanceManager.upscaleAnimatedForOfflineSync(
-                        sourceBytes = rawBytes,
-                        animModelId = record.animatedModelId,
-                        scaleMode = record.scaleMode,
-                        isCancelled = { manager.isCancelled(record.gid) },
-                    )
-                    if (outcome is AnimatedUpscaleOutcome.Cancelled || manager.isCancelled(record.gid)) {
-                        manager.updateRecord(record.gid, status = OfflineEnhanceStatus.CANCELLED)
-                        return
-                    }
-                    if (outcome is AnimatedUpscaleOutcome.Success) {
-                        val outName = String.format(Locale.US, "%08d.webp", idx + 1)
-                        writeUniFileBytes(outputDir, outName, outcome.encodedBytes)
-                        meta = PageEnhanceMeta(outName, outcome.modelId, outcome.scale, true)
-                    }
-                } else {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-                    val decision = ImageSizeGuard.evaluate(
-                        config = offlineStaticCfg,
-                        width = bounds.outWidth,
-                        height = bounds.outHeight,
-                        animated = false,
-                        wasDownsampled = false,
-                        maxCacheBytes = 0L,
-                    )
-                    if (decision.allowed) {
-                        val decodeOpts = BitmapFactory.Options().apply {
-                            inPreferredConfig = Bitmap.Config.ARGB_8888
-                            inScaled = false
-                        }
-                        val decoded = try {
-                            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-                        } catch (_: OutOfMemoryError) {
-                            null
-                        }
-                        if (decoded != null) {
-                            val srcBmp = if (decoded.config == Bitmap.Config.ARGB_8888) {
-                                decoded
-                            } else {
-                                decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
-                            }
-                            if (srcBmp != null) {
-                                val outcome = try {
-                                    enhanceManager.upscaleBitmapForOfflineSync(
-                                        srcBitmap = srcBmp,
-                                        modelId = record.staticModelId,
-                                        targetScale = decision.resolvedScale,
-                                        isCancelled = { manager.isCancelled(record.gid) },
-                                    )
-                                } finally {
-                                    if (!srcBmp.isRecycled) srcBmp.recycle()
-                                }
-                                if (outcome is UpscaleOutcome.Cancelled || manager.isCancelled(record.gid)) {
-                                    if (outcome is UpscaleOutcome.Success && !outcome.bitmap.isRecycled) {
-                                        outcome.bitmap.recycle()
-                                    }
-                                    manager.updateRecord(record.gid, status = OfflineEnhanceStatus.CANCELLED)
-                                    return
-                                }
-                                if (outcome is UpscaleOutcome.Success) {
-                                    val outBmp = outcome.bitmap
-                                    try {
-                                        val outName = String.format(Locale.US, "%08d.webp", idx + 1)
-                                        val webpBytes = encodeBitmapWebp(outBmp, WEBP_STATIC_QUALITY)
-                                        if (webpBytes != null) {
-                                            writeUniFileBytes(outputDir, outName, webpBytes)
-                                            meta = PageEnhanceMeta(outName, outcome.modelId, outcome.scale, true)
-                                            if (!thumbWritten) {
-                                                writeThumbFromBitmap(outputDir, outBmp)
-                                                thumbWritten = true
-                                            }
-                                        }
-                                    } finally {
-                                        if (!outBmp.isRecycled) outBmp.recycle()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Fallback: copy original bytes verbatim when page was skipped or failed.
-                if (meta == null) {
-                    val ext = FileUtils.getExtensionFromFilename(rawName)?.takeIf {
-                        StringUtils.endsWith(".$it".lowercase(Locale.US), GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS)
-                    } ?: "bin"
-                    val outName = String.format(Locale.US, "%08d.%s", idx + 1, ext)
-                    writeUniFileBytes(outputDir, outName, rawBytes)
-                    meta = PageEnhanceMeta(outName, "", 1, false)
-                    if (!thumbWritten) {
-                        writeThumbFromBytes(outputDir, rawBytes)
-                        thumbWritten = true
-                    }
-                } else if (!thumbWritten) {
-                    writeThumbFromBytes(outputDir, rawBytes)
-                    thumbWritten = true
-                }
-
-                pageMetas.add(meta)
-                manager.updateRecord(
-                    record.gid,
-                    completedPages = idx + 1,
-                    totalPages = total,
-                    outputDirUri = outUriStr,
+        executeCheckpointedPageLoop(
+            manager = manager,
+            record = record,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = total,
+            pageNameAt = pageNameAt,
+            pageBytesAt = pageBytesAt,
+            onProgress = { completed, totalCount ->
+                updateNotification(title, completed, totalCount)
+            },
+            pageProcessor = { _, _, rawBytes, needThumb, isPaused ->
+                processSinglePage(
+                    enhanceManager = enhanceManager,
+                    offlineStaticCfg = offlineStaticCfg,
+                    record = record,
+                    rawBytes = rawBytes,
+                    needThumb = needThumb,
+                    isPaused = isPaused,
                 )
-                updateNotification(title, idx + 1, total)
-            }
+            },
+        )
+    }
 
-            if (manager.isCancelled(record.gid)) {
-                manager.updateRecord(record.gid, status = OfflineEnhanceStatus.CANCELLED)
-                return
-            }
-
-            val metaJson = OfflineEnhanceRecord.serializeEnhanceMeta(record, pageMetas)
-            writeUniFileBytes(outputDir, OfflineEnhanceRecord.META_FILENAME, metaJson.toByteArray(StandardCharsets.UTF_8))
-
-            manager.updateRecord(
-                record.gid,
-                status = OfflineEnhanceStatus.COMPLETED,
-                completedPages = total,
-                totalPages = total,
-                outputDirUri = outUriStr,
-                errorMessage = "",
+    private fun processSinglePage(
+        enhanceManager: ImageEnhanceManager,
+        offlineStaticCfg: EnhanceConfig,
+        record: OfflineEnhanceRecord,
+        rawBytes: ByteArray,
+        needThumb: Boolean,
+        isPaused: () -> Boolean,
+    ): PageProcessOutcome {
+        val isAnim = AnimatedImageDetector.isAnimatedGifOrWebp(rawBytes)
+        if (isAnim) {
+            val outcome = enhanceManager.upscaleAnimatedForOfflineSync(
+                sourceBytes = rawBytes,
+                animModelId = record.animatedModelId,
+                scaleMode = record.scaleMode,
+                isCancelled = isPaused,
             )
-        } catch (t: Throwable) {
-            EnhanceLog.e("Offline SR failed for gid=${record.gid}", t)
-            manager.updateRecord(
-                record.gid,
-                status = OfflineEnhanceStatus.FAILED,
-                errorMessage = t.message ?: t.javaClass.simpleName,
-            )
+            if (outcome is AnimatedUpscaleOutcome.Cancelled || isPaused()) {
+                return PageProcessOutcome.Paused
+            }
+            if (outcome is AnimatedUpscaleOutcome.Success) {
+                val thumbBytes = if (needThumb) encodeThumbFromBytes(rawBytes) else null
+                return PageProcessOutcome.Enhanced(
+                    bytes = outcome.encodedBytes,
+                    modelId = outcome.modelId,
+                    scale = outcome.scale,
+                    thumbJpegBytes = thumbBytes,
+                )
+            }
+            val thumbBytes = if (needThumb) encodeThumbFromBytes(rawBytes) else null
+            return PageProcessOutcome.FallbackOriginal(thumbJpegBytes = thumbBytes)
         }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val decision = ImageSizeGuard.evaluate(
+            config = offlineStaticCfg,
+            width = bounds.outWidth,
+            height = bounds.outHeight,
+            animated = false,
+            wasDownsampled = false,
+            maxCacheBytes = 0L,
+        )
+        if (decision.allowed) {
+            val decodeOpts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inScaled = false
+            }
+            val decoded = try {
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            if (decoded != null) {
+                val srcBmp = if (decoded.config == Bitmap.Config.ARGB_8888) {
+                    decoded
+                } else {
+                    decoded.copy(Bitmap.Config.ARGB_8888, false).also { decoded.recycle() }
+                }
+                if (srcBmp != null) {
+                    val outcome = try {
+                        enhanceManager.upscaleBitmapForOfflineSync(
+                            srcBitmap = srcBmp,
+                            modelId = record.staticModelId,
+                            targetScale = decision.resolvedScale,
+                            isCancelled = isPaused,
+                        )
+                    } finally {
+                        if (!srcBmp.isRecycled) srcBmp.recycle()
+                    }
+                    if (outcome is UpscaleOutcome.Cancelled || isPaused()) {
+                        if (outcome is UpscaleOutcome.Success && !outcome.bitmap.isRecycled) {
+                            outcome.bitmap.recycle()
+                        }
+                        return PageProcessOutcome.Paused
+                    }
+                    if (outcome is UpscaleOutcome.Success) {
+                        val outBmp = outcome.bitmap
+                        try {
+                            val webpBytes = encodeBitmapWebp(outBmp, WEBP_STATIC_QUALITY)
+                            if (webpBytes != null) {
+                                val thumbBytes = if (needThumb) {
+                                    encodeThumbFromBitmap(outBmp) ?: encodeThumbFromBytes(rawBytes)
+                                } else {
+                                    null
+                                }
+                                return PageProcessOutcome.Enhanced(
+                                    bytes = webpBytes,
+                                    modelId = outcome.modelId,
+                                    scale = outcome.scale,
+                                    thumbJpegBytes = thumbBytes,
+                                )
+                            }
+                        } finally {
+                            if (!outBmp.isRecycled) outBmp.recycle()
+                        }
+                    }
+                }
+            }
+        }
+
+        val thumbBytes = if (needThumb) encodeThumbFromBytes(rawBytes) else null
+        return PageProcessOutcome.FallbackOriginal(thumbJpegBytes = thumbBytes)
     }
 
     @Suppress("DEPRECATION")
@@ -479,8 +447,8 @@ class OfflineEnhanceService : Service() {
         }
     }
 
-    private fun writeThumbFromBytes(outputDir: UniFile, rawBytes: ByteArray) {
-        try {
+    private fun encodeThumbFromBytes(rawBytes: ByteArray): ByteArray? {
+        return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
             var sample = 1
@@ -491,18 +459,19 @@ class OfflineEnhanceService : Service() {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
             try {
-                writeThumbFromBitmap(outputDir, bmp)
+                encodeThumbFromBitmap(bmp)
             } finally {
                 if (!bmp.isRecycled) bmp.recycle()
             }
         } catch (_: Throwable) {
+            null
         }
     }
 
-    private fun writeThumbFromBitmap(outputDir: UniFile, src: Bitmap) {
-        try {
+    private fun encodeThumbFromBitmap(src: Bitmap): ByteArray? {
+        return try {
             val maxDim = 360
             val scale = minOf(1f, minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height))
             val w = (src.width * scale).toInt().coerceAtLeast(1)
@@ -510,25 +479,16 @@ class OfflineEnhanceService : Service() {
             val thumb = Bitmap.createScaledBitmap(src, w, h, true)
             try {
                 val baos = ByteArrayOutputStream(32 * 1024)
-                if (thumb.compress(Bitmap.CompressFormat.JPEG, 85, baos)) {
-                    writeUniFileBytes(outputDir, ".thumb", baos.toByteArray())
+                if (thumb.compress(Bitmap.CompressFormat.JPEG, 85, baos) && baos.size() > 0) {
+                    baos.toByteArray()
+                } else {
+                    null
                 }
             } finally {
                 if (thumb !== src && !thumb.isRecycled) thumb.recycle()
             }
         } catch (_: Throwable) {
-        }
-    }
-
-    private fun writeUniFileBytes(dir: UniFile, fileName: String, bytes: ByteArray) {
-        val existing = dir.findFile(fileName)
-        if (existing != null) {
-            existing.delete()
-        }
-        val file = dir.createFile(fileName) ?: throw IllegalStateException("Cannot create $fileName")
-        file.openOutputStream().use { out ->
-            out.write(bytes)
-            out.flush()
+            null
         }
     }
 
@@ -588,9 +548,321 @@ class OfflineEnhanceService : Service() {
         stopSelf()
     }
 
+    internal sealed interface PageProcessOutcome {
+        data class Enhanced(
+            val bytes: ByteArray,
+            val modelId: String,
+            val scale: Int,
+            val thumbJpegBytes: ByteArray? = null,
+        ) : PageProcessOutcome
+
+        data class FallbackOriginal(
+            val thumbJpegBytes: ByteArray? = null,
+        ) : PageProcessOutcome
+
+        data object Paused : PageProcessOutcome
+    }
+
     companion object {
         const val ACTION_START_QUEUE = "com.hippo.ehviewer.enhance.offline.START_QUEUE"
         private const val NOTIFICATION_ID = 19001
         private const val WEBP_STATIC_QUALITY = 92
+
+        internal fun executeCheckpointedPageLoop(
+            manager: OfflineEnhanceManager,
+            record: OfflineEnhanceRecord,
+            outputDir: UniFile,
+            outUriStr: String,
+            total: Int,
+            pageNameAt: (Int) -> String,
+            pageBytesAt: (Int) -> ByteArray,
+            onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
+            pageProcessor: (
+                idx: Int,
+                rawName: String,
+                rawBytes: ByteArray,
+                needThumb: Boolean,
+                isPaused: () -> Boolean,
+            ) -> PageProcessOutcome,
+        ) {
+            val filesByName = LinkedHashMap<String, UniFile>()
+            outputDir.listFiles()?.forEach { child ->
+                val name = child.name ?: return@forEach
+                if (name.endsWith(".tmp")) {
+                    child.delete()
+                } else {
+                    filesByName[name] = child
+                }
+            }
+
+            val metaFile = filesByName[OfflineEnhanceRecord.META_FILENAME]
+            val snapshot = if (metaFile != null && metaFile.exists()) {
+                try {
+                    metaFile.openInputStream().use { OfflineEnhanceRecord.parseEnhanceMetaSnapshot(it) }
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+
+            val normScale = EnhanceConfig.normalizeScaleMode(record.scaleMode)
+            val headerMatches = snapshot != null &&
+                EnhanceConfig.normalizeScaleMode(snapshot.scaleMode) == normScale &&
+                snapshot.staticModelId == record.staticModelId &&
+                snapshot.animatedModelId == record.animatedModelId
+
+            val pageMetas = arrayOfNulls<PageEnhanceMeta>(total)
+            if (headerMatches && snapshot != null) {
+                for ((fileName, meta) in snapshot.pages) {
+                    val idx = OfflineEnhanceRecord.pageIndexOfOutputFileName(fileName) ?: continue
+                    if (idx in 0 until total && pageMetas[idx] == null) {
+                        val f = filesByName[fileName]
+                        if (f != null && isNonEmptyUniFile(f)) {
+                            pageMetas[idx] = meta
+                        }
+                    }
+                }
+            } else {
+                // Config changed or no valid checkpoint metadata: clear stale outputs so partial re-runs stay consistent.
+                val staleKeys = filesByName.keys.filter { name ->
+                    name == OfflineEnhanceRecord.META_FILENAME ||
+                        name == ".thumb" ||
+                        OfflineEnhanceRecord.pageIndexOfOutputFileName(name) != null
+                }
+                for (stale in staleKeys) {
+                    filesByName.remove(stale)?.delete()
+                }
+            }
+
+            var completedCount = pageMetas.count { it != null }
+            var thumbWritten = filesByName[".thumb"]?.let { isNonEmptyUniFile(it) } == true
+
+            manager.updateRecord(
+                record.gid,
+                totalPages = total,
+                completedPages = completedCount,
+                outputDirUri = outUriStr,
+            )
+            onProgress(completedCount, total)
+
+            try {
+                for (idx in 0 until total) {
+                    if (manager.isPaused(record.gid)) {
+                        flushEnhanceMetaIfAny(outputDir, record, pageMetas)
+                        manager.updateRecord(
+                            record.gid,
+                            status = OfflineEnhanceStatus.PAUSED,
+                            completedPages = completedCount,
+                            totalPages = total,
+                            outputDirUri = outUriStr,
+                        )
+                        return
+                    }
+
+                    if (pageMetas[idx] != null) {
+                        continue
+                    }
+
+                    val rawName = pageNameAt(idx)
+                    val rawBytes = try {
+                        pageBytesAt(idx)
+                    } catch (t: Throwable) {
+                        EnhanceLog.w("Failed reading page $idx of gid=${record.gid}", t)
+                        null
+                    }
+                    if (rawBytes == null || rawBytes.isEmpty()) {
+                        continue
+                    }
+
+                    val outcome = pageProcessor(idx, rawName, rawBytes, !thumbWritten) {
+                        manager.isPaused(record.gid)
+                    }
+                    if (outcome is PageProcessOutcome.Paused || manager.isPaused(record.gid)) {
+                        flushEnhanceMetaIfAny(outputDir, record, pageMetas)
+                        manager.updateRecord(
+                            record.gid,
+                            status = OfflineEnhanceStatus.PAUSED,
+                            completedPages = completedCount,
+                            totalPages = total,
+                            outputDirUri = outUriStr,
+                        )
+                        return
+                    }
+
+                    val outName: String
+                    val outBytes: ByteArray
+                    val meta: PageEnhanceMeta
+                    val thumbBytes: ByteArray?
+                    when (outcome) {
+                        is PageProcessOutcome.Enhanced -> {
+                            outName = String.format(Locale.US, "%08d.webp", idx + 1)
+                            outBytes = outcome.bytes
+                            meta = PageEnhanceMeta(outName, outcome.modelId, outcome.scale, true)
+                            thumbBytes = outcome.thumbJpegBytes
+                        }
+
+                        is PageProcessOutcome.FallbackOriginal -> {
+                            val ext = FileUtils.getExtensionFromFilename(rawName)?.takeIf {
+                                StringUtils.endsWith(".$it".lowercase(Locale.US), GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS)
+                            } ?: "bin"
+                            outName = String.format(Locale.US, "%08d.%s", idx + 1, ext)
+                            outBytes = rawBytes
+                            meta = PageEnhanceMeta(outName, "", 1, false)
+                            thumbBytes = outcome.thumbJpegBytes
+                        }
+
+                        PageProcessOutcome.Paused -> {
+                            flushEnhanceMetaIfAny(outputDir, record, pageMetas)
+                            manager.updateRecord(
+                                record.gid,
+                                status = OfflineEnhanceStatus.PAUSED,
+                                completedPages = completedCount,
+                                totalPages = total,
+                                outputDirUri = outUriStr,
+                            )
+                            return
+                        }
+                    }
+
+                    // Delete any stale sibling file sharing this 1-based page slot before writing the new one.
+                    val slotPrefix = String.format(Locale.US, "%08d.", idx + 1)
+                    val staleSiblings = filesByName.keys.filter { it.startsWith(slotPrefix) && it != outName }
+                    for (stale in staleSiblings) {
+                        filesByName.remove(stale)?.delete()
+                    }
+
+                    val writtenFile = writeUniFileBytesAtomic(outputDir, outName, outBytes)
+                    filesByName[outName] = writtenFile
+
+                    if (!thumbWritten && thumbBytes != null && thumbBytes.isNotEmpty()) {
+                        filesByName[".thumb"] = writeUniFileBytesAtomic(outputDir, ".thumb", thumbBytes)
+                        thumbWritten = true
+                    }
+
+                    pageMetas[idx] = meta
+                    completedCount++
+                    writeEnhanceMeta(outputDir, record, pageMetas.filterNotNull())
+
+                    manager.updateRecord(
+                        record.gid,
+                        completedPages = completedCount,
+                        totalPages = total,
+                        outputDirUri = outUriStr,
+                    )
+                    onProgress(completedCount, total)
+                }
+
+                if (completedCount < total && manager.isPaused(record.gid)) {
+                    flushEnhanceMetaIfAny(outputDir, record, pageMetas)
+                    manager.updateRecord(
+                        record.gid,
+                        status = OfflineEnhanceStatus.PAUSED,
+                        completedPages = completedCount,
+                        totalPages = total,
+                        outputDirUri = outUriStr,
+                    )
+                    return
+                }
+
+                writeEnhanceMeta(outputDir, record, pageMetas.filterNotNull())
+                manager.updateRecord(
+                    record.gid,
+                    status = OfflineEnhanceStatus.COMPLETED,
+                    completedPages = completedCount,
+                    totalPages = total,
+                    outputDirUri = outUriStr,
+                    errorMessage = "",
+                )
+            } catch (t: Throwable) {
+                EnhanceLog.e("Offline SR failed for gid=${record.gid}", t)
+                try {
+                    flushEnhanceMetaIfAny(outputDir, record, pageMetas)
+                } catch (_: Throwable) {
+                }
+                manager.updateRecord(
+                    record.gid,
+                    status = OfflineEnhanceStatus.FAILED,
+                    completedPages = completedCount,
+                    totalPages = total,
+                    outputDirUri = outUriStr,
+                    errorMessage = t.message ?: t.javaClass.simpleName,
+                )
+            }
+        }
+
+        private fun isNonEmptyUniFile(file: UniFile): Boolean {
+            if (!file.exists() || !file.isFile) return false
+            val len = file.length()
+            if (len > 0L) return true
+            return try {
+                file.openInputStream().use { it.read() != -1 }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        private fun flushEnhanceMetaIfAny(
+            outputDir: UniFile,
+            record: OfflineEnhanceRecord,
+            pageMetas: Array<PageEnhanceMeta?>,
+        ) {
+            val completed = pageMetas.filterNotNull()
+            if (completed.isNotEmpty()) {
+                writeEnhanceMeta(outputDir, record, completed)
+            }
+        }
+
+        private fun writeEnhanceMeta(
+            outputDir: UniFile,
+            record: OfflineEnhanceRecord,
+            pages: List<PageEnhanceMeta>,
+        ) {
+            val metaJson = OfflineEnhanceRecord.serializeEnhanceMeta(record, pages)
+            writeUniFileBytesAtomic(
+                outputDir,
+                OfflineEnhanceRecord.META_FILENAME,
+                metaJson.toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+
+        internal fun writeUniFileBytesAtomic(dir: UniFile, fileName: String, bytes: ByteArray): UniFile {
+            val dirUri = dir.uri
+            if (UniFile.isFileUri(dirUri)) {
+                val dirPath = dirUri.path?.takeIf { it.isNotBlank() } ?: dirUri.schemeSpecificPart
+                val parentFile = dirPath?.let { File(it) }
+                if (parentFile != null && (parentFile.isDirectory || parentFile.mkdirs())) {
+                    val tmpFile = File(parentFile, "$fileName.tmp")
+                    val targetFile = File(parentFile, fileName)
+                    try {
+                        FileOutputStream(tmpFile).use { out ->
+                            out.write(bytes)
+                            out.flush()
+                        }
+                        if (targetFile.exists()) {
+                            targetFile.delete()
+                        }
+                        if (tmpFile.renameTo(targetFile)) {
+                            return UniFile.fromFile(targetFile)
+                                ?: throw IllegalStateException("Cannot wrap $fileName")
+                        }
+                    } finally {
+                        if (tmpFile.exists()) {
+                            tmpFile.delete()
+                        }
+                    }
+                }
+            }
+            val existing = dir.findFile(fileName)
+            if (existing != null) {
+                existing.delete()
+            }
+            val file = dir.createFile(fileName) ?: throw IllegalStateException("Cannot create $fileName")
+            file.openOutputStream().use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            return file
+        }
     }
 }

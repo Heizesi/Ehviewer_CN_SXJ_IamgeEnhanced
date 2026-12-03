@@ -27,6 +27,7 @@ import com.alibaba.fastjson.JSONArray
 import com.alibaba.fastjson.serializer.SerializerFeature
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.dao.DownloadInfo
+import com.hippo.ehviewer.enhance.EnhanceConfig
 import com.hippo.ehviewer.enhance.EnhanceLog
 import com.hippo.lib.yorozuya.FileUtils
 import com.hippo.unifile.UniFile
@@ -74,7 +75,7 @@ class OfflineEnhanceManager internal constructor(
     )
 
     private val records = LinkedHashMap<Long, OfflineEnhanceRecord>()
-    private val cancelledGids: MutableSet<Long> =
+    private val pausedGids: MutableSet<Long> =
         Collections.newSetFromMap(ConcurrentHashMap<Long, Boolean>())
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val mainHandler: Handler? = try {
@@ -98,13 +99,17 @@ class OfflineEnhanceManager internal constructor(
                     for (i in 0 until arr.size) {
                         val obj = arr.getJSONObject(i) ?: continue
                         val rec = OfflineEnhanceRecord.fromJsonObject(obj) ?: continue
-                        // Recover stale active states left by a previous process kill.
+                        // Recover stale active states left by a previous process kill into resumable PAUSED.
+                        val rawStatus = obj.getString("status").orEmpty()
                         val normalized = if (rec.status == OfflineEnhanceStatus.RUNNING ||
                             rec.status == OfflineEnhanceStatus.QUEUED
                         ) {
                             dirty = true
-                            rec.copy(status = OfflineEnhanceStatus.CANCELLED)
+                            rec.copy(status = OfflineEnhanceStatus.PAUSED)
                         } else {
+                            if (rawStatus.equals("CANCELLED", ignoreCase = true)) {
+                                dirty = true
+                            }
                             rec
                         }
                         records[normalized.gid] = normalized
@@ -141,17 +146,40 @@ class OfflineEnhanceManager internal constructor(
         context: Context? = null,
     ): List<OfflineEnhanceRecord> {
         ensureLoaded()
+        val normScale = EnhanceConfig.normalizeScaleMode(scaleMode)
+        val normStatic = staticModelId.ifBlank { EnhanceConfig.DEFAULT_MODEL_ID }
+        val normAnim = animatedModelId.ifBlank { EnhanceConfig.DEFAULT_ANIM_MODEL_ID }
         val now = System.currentTimeMillis()
         val created = ArrayList<OfflineEnhanceRecord>(infos.size)
         for ((idx, info) in infos.withIndex()) {
-            cancelledGids.remove(info.gid)
-            val record = OfflineEnhanceRecord.fromDownloadInfo(
-                info = info,
-                scaleMode = scaleMode,
-                staticModelId = staticModelId,
-                animatedModelId = animatedModelId,
-                nowMs = now + idx,
-            )
+            pausedGids.remove(info.gid)
+            val existing = records[info.gid]
+            val sameConfigUnfinished = existing != null &&
+                existing.scaleMode == normScale &&
+                existing.staticModelId == normStatic &&
+                existing.animatedModelId == normAnim &&
+                existing.status != OfflineEnhanceStatus.COMPLETED
+            val record = if (sameConfigUnfinished) {
+                val safeExisting = existing!!
+                if (safeExisting.status == OfflineEnhanceStatus.RUNNING) {
+                    safeExisting
+                } else {
+                    safeExisting.copy(
+                        totalPages = maxOf(safeExisting.totalPages, info.total.coerceAtLeast(0)),
+                        status = OfflineEnhanceStatus.QUEUED,
+                        errorMessage = "",
+                        updatedTime = now + idx,
+                    )
+                }
+            } else {
+                OfflineEnhanceRecord.fromDownloadInfo(
+                    info = info,
+                    scaleMode = normScale,
+                    staticModelId = normStatic,
+                    animatedModelId = normAnim,
+                    nowMs = now + idx,
+                ).copy(outputDirUri = existing?.outputDirUri.orEmpty())
+            }
             records[info.gid] = record
             created.add(record)
         }
@@ -198,34 +226,25 @@ class OfflineEnhanceManager internal constructor(
         return updated
     }
 
-    fun isCancelled(gid: Long): Boolean = cancelledGids.contains(gid)
+    fun isPaused(gid: Long): Boolean = pausedGids.contains(gid)
 
     @Synchronized
-    fun cancelTask(gid: Long) {
-        ensureLoaded()
-        cancelledGids.add(gid)
-        val existing = records[gid] ?: return
-        if (existing.status == OfflineEnhanceStatus.QUEUED || existing.status == OfflineEnhanceStatus.RUNNING) {
-            records[gid] = existing.copy(
-                status = OfflineEnhanceStatus.CANCELLED,
-                updatedTime = System.currentTimeMillis(),
-            )
-            persistLocked()
-            notifyListeners(getAllRecords())
-        }
+    fun pauseTask(gid: Long) {
+        pauseBatch(listOf(gid))
     }
 
     @Synchronized
-    fun cancelBatch(gids: Collection<Long>) {
+    fun pauseBatch(gids: Collection<Long>) {
+        if (gids.isEmpty()) return
         ensureLoaded()
         var changed = false
         val now = System.currentTimeMillis()
         for (gid in gids) {
-            cancelledGids.add(gid)
+            pausedGids.add(gid)
             val existing = records[gid] ?: continue
             if (existing.status == OfflineEnhanceStatus.QUEUED || existing.status == OfflineEnhanceStatus.RUNNING) {
                 records[gid] = existing.copy(
-                    status = OfflineEnhanceStatus.CANCELLED,
+                    status = OfflineEnhanceStatus.PAUSED,
                     updatedTime = now,
                 )
                 changed = true
@@ -238,32 +257,49 @@ class OfflineEnhanceManager internal constructor(
     }
 
     @Synchronized
-    fun retryRecord(
-        context: Context,
-        gid: Long,
-        scaleMode: String? = null,
-        staticModelId: String? = null,
-        animatedModelId: String? = null,
-    ): OfflineEnhanceRecord? {
+    fun pauseAll() {
         ensureLoaded()
-        val existing = records[gid] ?: return null
-        cancelledGids.remove(gid)
+        pauseBatch(records.keys.toList())
+    }
+
+    @Synchronized
+    fun resumeTask(context: Context?, gid: Long): OfflineEnhanceRecord? {
+        resumeBatch(context, listOf(gid))
+        return records[gid]
+    }
+
+    @Synchronized
+    fun resumeBatch(context: Context?, gids: Collection<Long>): Int {
+        if (gids.isEmpty()) return 0
+        ensureLoaded()
+        var resumedCount = 0
         val now = System.currentTimeMillis()
-        val updated = existing.copy(
-            scaleMode = scaleMode ?: existing.scaleMode,
-            staticModelId = staticModelId ?: existing.staticModelId,
-            animatedModelId = animatedModelId ?: existing.animatedModelId,
-            completedPages = 0,
-            status = OfflineEnhanceStatus.QUEUED,
-            errorMessage = "",
-            createdTime = now,
-            updatedTime = now,
-        )
-        records[gid] = updated
-        persistLocked()
-        notifyListeners(getAllRecords())
-        serviceStarter?.invoke(context.applicationContext)
-        return updated
+        for ((idx, gid) in gids.withIndex()) {
+            pausedGids.remove(gid)
+            val existing = records[gid] ?: continue
+            if (existing.status == OfflineEnhanceStatus.PAUSED || existing.status == OfflineEnhanceStatus.FAILED) {
+                records[gid] = existing.copy(
+                    status = OfflineEnhanceStatus.QUEUED,
+                    errorMessage = "",
+                    updatedTime = now + idx,
+                )
+                resumedCount++
+            }
+        }
+        if (resumedCount > 0) {
+            persistLocked()
+            notifyListeners(getAllRecords())
+            if (context != null) {
+                serviceStarter?.invoke(context.applicationContext)
+            }
+        }
+        return resumedCount
+    }
+
+    @Synchronized
+    fun resumeAll(context: Context?): Int {
+        ensureLoaded()
+        return resumeBatch(context, records.keys.toList())
     }
 
     fun resolveOrCreateOutputDir(record: OfflineEnhanceRecord): UniFile? {
@@ -283,41 +319,51 @@ class OfflineEnhanceManager internal constructor(
     }
 
     fun deleteRecordAndArtifacts(context: Context?, gid: Long): Boolean {
-        val existing: OfflineEnhanceRecord?
+        return deleteBatchAndArtifacts(context, listOf(gid)) > 0
+    }
+
+    fun deleteBatchAndArtifacts(context: Context?, gids: Collection<Long>): Int {
+        if (gids.isEmpty()) return 0
+        val removed = ArrayList<OfflineEnhanceRecord>(gids.size)
         synchronized(this) {
             ensureLoaded()
-            cancelledGids.add(gid)
-            existing = records.remove(gid)
-            if (existing != null) {
+            for (gid in gids) {
+                pausedGids.add(gid)
+                records.remove(gid)?.let { removed.add(it) }
+            }
+            if (removed.isNotEmpty()) {
                 persistLocked()
             }
         }
-        if (existing != null && existing.outputDirUri.isNotBlank()) {
-            val uriStr = existing.outputDirUri
-            // Guard: delete ONLY enhanced output directories under ehviewer_enhanced.
-            if (uriStr.contains(OUTPUT_ROOT_DIR_NAME)) {
-                try {
-                    val dir = if (context != null) {
-                        UniFile.fromUri(context, Uri.parse(uriStr))
-                    } else if (uriStr.startsWith("file:")) {
-                        val parsed = Uri.parse(uriStr)
-                        val filePath = parsed.path?.takeIf { it.isNotBlank() }
-                            ?: parsed.schemeSpecificPart
-                        filePath?.let { UniFile.fromFile(File(it)) }
-                    } else {
-                        null
-                    }
-                    deleteUniFileTree(dir)
-                } catch (t: Throwable) {
-                    EnhanceLog.w("Failed deleting enhanced dir $uriStr", t)
-                }
-            }
+        for (existing in removed) {
+            deleteArtifactsForRecord(context, existing)
         }
-        if (existing != null) {
+        if (removed.isNotEmpty()) {
             notifyListeners(getAllRecords())
-            return true
         }
-        return false
+        return removed.size
+    }
+
+    private fun deleteArtifactsForRecord(context: Context?, existing: OfflineEnhanceRecord) {
+        val uriStr = existing.outputDirUri
+        if (uriStr.isBlank()) return
+        // Guard: delete ONLY enhanced output directories under ehviewer_enhanced.
+        if (!uriStr.contains(OUTPUT_ROOT_DIR_NAME)) return
+        try {
+            val dir = if (context != null) {
+                UniFile.fromUri(context, Uri.parse(uriStr))
+            } else if (uriStr.startsWith("file:")) {
+                val parsed = Uri.parse(uriStr)
+                val filePath = parsed.path?.takeIf { it.isNotBlank() }
+                    ?: parsed.schemeSpecificPart
+                filePath?.let { UniFile.fromFile(File(it)) }
+            } else {
+                null
+            }
+            deleteUniFileTree(dir)
+        } catch (t: Throwable) {
+            EnhanceLog.w("Failed deleting enhanced dir $uriStr", t)
+        }
     }
 
     fun addListener(listener: Listener) {

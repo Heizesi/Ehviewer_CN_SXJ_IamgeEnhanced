@@ -30,15 +30,19 @@ import java.nio.charset.StandardCharsets
 enum class OfflineEnhanceStatus {
     QUEUED,
     RUNNING,
+    PAUSED,
     COMPLETED,
-    FAILED,
-    CANCELLED;
+    FAILED;
 
     companion object {
         @JvmStatic
         fun fromName(raw: String?): OfflineEnhanceStatus {
             if (raw.isNullOrBlank()) return FAILED
-            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: FAILED
+            val trimmed = raw.trim()
+            if (trimmed.equals("CANCELLED", ignoreCase = true)) {
+                return PAUSED
+            }
+            return entries.firstOrNull { it.name.equals(trimmed, ignoreCase = true) } ?: FAILED
         }
     }
 }
@@ -48,6 +52,13 @@ data class PageEnhanceMeta(
     val modelId: String,
     val scale: Int,
     val enhanced: Boolean,
+)
+
+data class EnhanceMetaSnapshot(
+    val scaleMode: String,
+    val staticModelId: String,
+    val animatedModelId: String,
+    val pages: Map<String, PageEnhanceMeta>,
 )
 
 data class OfflineEnhanceRecord(
@@ -197,33 +208,62 @@ data class OfflineEnhanceRecord(
 
         @JvmStatic
         fun parseEnhanceMeta(stream: InputStream): Map<String, PageEnhanceMeta> {
-            return try {
-                val text = stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                parseEnhanceMetaJson(text)
-            } catch (_: Throwable) {
-                emptyMap()
-            }
+            return parseEnhanceMetaSnapshot(stream)?.pages ?: emptyMap()
         }
 
         @JvmStatic
         fun parseEnhanceMetaJson(jsonText: String): Map<String, PageEnhanceMeta> {
-            if (jsonText.isBlank()) return emptyMap()
+            return parseEnhanceMetaSnapshotJson(jsonText)?.pages ?: emptyMap()
+        }
+
+        @JvmStatic
+        fun parseEnhanceMetaSnapshot(stream: InputStream): EnhanceMetaSnapshot? {
             return try {
-                val root = JSON.parseObject(jsonText) ?: return emptyMap()
-                val arr = root.getJSONArray("pages") ?: return emptyMap()
-                val result = LinkedHashMap<String, PageEnhanceMeta>(arr.size)
-                for (i in 0 until arr.size) {
-                    val obj = arr.getJSONObject(i) ?: continue
-                    val fileName = obj.getString("fileName")?.takeIf { it.isNotBlank() } ?: continue
-                    val modelId = obj.getString("modelId").orEmpty()
-                    val scale = obj.getIntValue("scale").let { if (it in 2..4) it else 1 }
-                    val enhanced = obj.getBooleanValue("enhanced")
-                    result[fileName] = PageEnhanceMeta(fileName, modelId, scale, enhanced)
-                }
-                result
+                val text = stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                parseEnhanceMetaSnapshotJson(text)
             } catch (_: Throwable) {
-                emptyMap()
+                null
             }
+        }
+
+        @JvmStatic
+        fun parseEnhanceMetaSnapshotJson(jsonText: String): EnhanceMetaSnapshot? {
+            if (jsonText.isBlank()) return null
+            return try {
+                val root = JSON.parseObject(jsonText) ?: return null
+                val scaleMode = EnhanceConfig.normalizeScaleMode(root.getString("scaleMode"))
+                val staticModelId = root.getString("staticModelId").orEmpty()
+                val animatedModelId = root.getString("animatedModelId").orEmpty()
+                val arr = root.getJSONArray("pages")
+                val result = LinkedHashMap<String, PageEnhanceMeta>(arr?.size ?: 0)
+                if (arr != null) {
+                    for (i in 0 until arr.size) {
+                        val obj = arr.getJSONObject(i) ?: continue
+                        val fileName = obj.getString("fileName")?.takeIf { it.isNotBlank() } ?: continue
+                        val modelId = obj.getString("modelId").orEmpty()
+                        val scale = obj.getIntValue("scale").let { if (it in 2..4) it else 1 }
+                        val enhanced = obj.getBooleanValue("enhanced")
+                        result[fileName] = PageEnhanceMeta(fileName, modelId, scale, enhanced)
+                    }
+                }
+                EnhanceMetaSnapshot(
+                    scaleMode = scaleMode,
+                    staticModelId = staticModelId,
+                    animatedModelId = animatedModelId,
+                    pages = result,
+                )
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        @JvmStatic
+        fun pageIndexOfOutputFileName(fileName: String): Int? {
+            val dot = fileName.indexOf('.')
+            val base = if (dot > 0) fileName.substring(0, dot) else return null
+            if (base.isEmpty() || !base.all { it in '0'..'9' }) return null
+            val oneBased = base.toIntOrNull() ?: return null
+            return if (oneBased >= 1) oneBased - 1 else null
         }
     }
 }
