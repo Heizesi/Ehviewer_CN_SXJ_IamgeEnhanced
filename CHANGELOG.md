@@ -6,9 +6,22 @@
 
 ---
 
+## [v2.0.2.10-enhance.7] - 2026-12-04
+
+> `versionCode: 118` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.7)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4/.5/.6` 覆盖升级）
+
+### 修复与优化
+- **解除高帧数动图超分限制**：在 `EnhanceConfig.kt`（`ImageSizeGuard`）移除 `MAX_ANIMATED_FRAMES = 180` 与 `MAX_ANIMATED_TOTAL_OUTPUT_PIXELS = 240_000_000L` 跳过阈值，保留单帧防 OOM 硬上限（`16,777,216` 像素 / `8192 px`）与 `64 MiB` 动图容器流保护，使长帧多帧动图可正常完成超分与播放。
+- **Native GIF `O(1)` 帧内存流式解码**：重构 `sr_anim.cpp` GIF 解码管线（`probeGifStreamMetadata` + `reopenGifStream` + `decodeNextGifFrameStreaming`，基于 `DGifGetRecordType` / `DGifGetLine` 逐帧读取并合成），替代 `DGifSlurp` 全量预分配驻留；`NativeAnimBridge.kt` 同步提供惰性 `LazySyntheticGifDecoderSession` 测试回退。
+- **文档体系与交接手册同步**：补齐并同步 `.agents/docs/{ARCHITECTURE.md,DESIGN_IMAGE_ENHANCE_2X.md,IMPLEMENTATION_PLAN.md,HANDOFF.md}` 与 `AGENTS.md`。
+
+### 验证结果
+- **JVM 单元测试**：`12` 个测试套件 / `58` 个用例全部通过（新增无帧数上限回归用例与惰性 GIF 流验证）。
+- **实机验证（骁龙 8 Elite `HONOR PTP-AN70 / SM8750`）**：`240` 帧 GIF 与 `200` 帧 WebP `480×640 → 1920×2560`（4× `TwoPass2x`，`QNN_HTP`）均全量完成超分与循环播放，稳态 `25 fps` 零丢帧、局部脏行上传 `24.9%`、`dumpsys gfxinfo` 零卡顿（`0 (0.00%)` Janky / `0` Missed Vsync / `0` 崩溃 / `0` GL 错误）。
+
 ## [v2.0.2.10-enhance.6] - 2026-12-03
 
-- **versionCode**: `117`（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4/.5` 覆盖升级）
+> `versionCode: 117` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.6)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4/.5` 覆盖升级）
 
 ### 修复与性能优化
 - **P0：单纹理 `TILE_FULL` 直传与连续脏行带 `glTexSubImage2D` 局部上传（消除 4× 动图撕裂）**：

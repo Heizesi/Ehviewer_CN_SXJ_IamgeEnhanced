@@ -1,14 +1,15 @@
-# 2× NPU 图像增强功能分阶段实施计划
+# 2×–4× NPU 图像增强功能分阶段实施计划
 
-本文档跟踪 `DESIGN_IMAGE_ENHANCE_2X.md`（v1.2）的落地步骤、交付物与已锁定决策。每个阶段完成后须更新状态，并保持主分支随时可编译。
+本文档跟踪 `DESIGN_IMAGE_ENHANCE_2X.md`（v2.0，同步至 `v2.0.2.10-enhance.7` / `versionCode 118`）的落地步骤、交付物与已锁定决策。每个阶段完成后须更新状态，并保持主分支随时可编译。
 
 ---
 
-## 已确认的设计决策（2026-12-02 锁定）
+## 已确认的设计决策（2026-12-02 初版锁定 → 2026-12-03 v2.0 演进）
 
-1. **APK ABI 范围**：**仅构建 `arm64-v8a`**（将 `app/build.gradle` 的 `ndk.abiFilters` 收敛为 `"arm64-v8a"`，适配骁龙 8 Elite 及现代 64 位 Android 设备，QNN 打包最干净且包体最小）。
-2. **默认内置模型组合**：APK 内置 2 个精选轻量 2× 模型（`realesr-animevideov3-x2` 约 2.5MB + `2x-AnimeJaNai Compact` 约 2.5MB），同时支持从手机本地 SAF 导入任意满足契约的标准 2× `.onnx`（体积上限 `100 MB`）。
-3. **默认高清原图策略**：默认不做分辨率跳过（全部未降采样的静态图按固定 2× 执行，受硬性 `min(64 MB, mImageCache.maxSize() / 2)` 与单边 `8192 px` 防 OOM 上限保护），同时在设置页提供可选的 `短边 ≥ 1080px / 1440px 自动跳过` 省电档位。
+1. **APK ABI 范围**：**仅构建 `arm64-v8a`**（`app/build.gradle` 收敛 `ndk.abiFilters` 为 `"arm64-v8a"` 并开启 `useLegacyPackaging = true` 保障 FastRPC 落盘读取与全部 ARM64 `.so` 16KB 页对齐）。
+2. **全量内置模型矩阵 + SAF 外置扩展**：由初期 2 个 2× 模型演进为 **APK 内置 7 大模型家族共 12 个静态 Shape `.onnx` 模型**（支持 `2× / 3× / 4×`、`6D PixelUnshuffle → 4D 跨步卷积` `rank <= 5` 契约校验），静态图（`modelId`）与动图（`animatedModelId`）模型支持独立选择，同时保留 SAF 导入外部合规 `.onnx`（`≤ 100 MB`）。
+3. **智能自适应多倍率（Auto 2×–4×）与高清原图策略**：阅读器与离线批处理统一采用 `scaleMode = "auto"`（依据分辨率与防 OOM 硬边界在 `2× / 3× / 4×` 间自适应）或手动锁定 `2× / 3× / 4×`，默认不按分辨率阈值跳过（可选 `短边 ≥ 1080px / 1440px` 省电跳过），且与磁盘向后预超分（`preloadCount`）共用防 OOM 守卫。
+4. **动图无撕裂时序管线与离线超分区隔离**：动图采用 `TemporalFrameAnalyzer` + `sr_anim.cpp` 流式编解码、Native `-O3` 双缓冲 `AnimPlayerCtx`、`TILE_FULL` 单纹理与脏行带 `glTexSubImage2D` 局部上传；离线批量超分产物隔离存于 `ehviewer_enhanced/` 并支持真暂停逐页断点续跑与超分区直读/隔离删除。
 
 ---
 
@@ -92,3 +93,71 @@
 - [x] 使用含密集小号中日文对话（`10–14 px`）、平涂、网点、`32px` 重叠拼缝渐变与透明边缘的测试集在真机完成 `animevideo_v3_x2`、`animejanai_compact_x2` 与 SAF 导入 `realesr_animevideov3_x2_512` 对比评测，确认小号中日文零乱码、`animevideo_v3_x2` 清晰度达 `2.10× Bicubic`、拼缝不可见且透明图 `alpha=0` 零黑边。
 - [x] 验证 55 页连续快速翻页（`55/55` 页全数超分，峰值 `TOTAL PSS = 370.2 MB` 零 OOM）、条漫长图（同屏 8 条 `600×360` + `600×2400` 均增强且无滚动跳动）、边界拦截（GIF `ANIMATED_IMAGE`、4600×4600 `SKIPPED_TOO_LARGE_SIDE`、`≥1080px` `SKIPPED_HIGH_RES_THRESHOLD`）、ZIP 压缩包阅读源、阅读内快捷开关/切模型热切换（零 `4×` 叠加）、60s 空闲 Session 自动释放与 `onTrimMemory(15 / 40)` 内存回收、自定义模型删除自动回退与缓存清理 UI。
 - [x] 基于 `SM8750` 实测数据对比 `256` vs `512` Tile 与 `burst` vs `balanced` 性能模式，确认并锁定最优默认参数（`tileSize=256`, `overlap=16`, `perfMode=burst`, 默认 `animevideo_v3_x2`），同步清洗 `ADSP_LIBRARY_PATH` 分隔符并完成终版单测（`22 / 22` PASS）、Debug/Release 编译、Lint 与 16KB 对齐复查；真机验收报告已归档至 `.agents/docs/PHASE4_REPORT.md`。
+
+---
+
+### Phase 5：版本号比较修复与应用内更新链路适配（`v2.0.2.10-enhance.2` / 状态：`done`）
+
+**目标**：修复 `2.0.2.10-enhance.*` 版本后缀引发的启动检查更新崩溃并对接本仓库发布源。
+
+- [x] 重构 `app/src/main/java/com/hippo/util/AppHelper.kt` 的 `AppHelper.compareVersion`，支持 `v` 前缀、`+build`、`-enhance.N` 与 `-alpha/-beta/-rc` 等分段后缀比较及畸形输入兜底。
+- [x] 将 `R.array.update_metadata`（`app/src/main/res/values/arrays.xml`）及 `feedauthor/update.json` 指向 `Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced`，加固 `AppUpdater.kt` 与 `UpdateDialog.kt` 下载更新逻辑（commit `d140cd4`）。
+- [x] **验收**：新增 `AppHelperVersionTest`（3 用例），单测累计 `25 / 25` PASS。
+
+---
+
+### Phase 6：视频编码思想动图时序超分引擎与 64 MiB 容器适配（`v2.0.2.10-enhance.3` / 状态：`done`）
+
+**目标**：大幅降低动图帧间冗余 NPU 推理次数与编码耗时，解决高清动图容器 `> 10 MiB` 误降采样问题。
+
+- [x] 新增 `TemporalFrameAnalyzer.kt`、`NativeAnimBridge.kt`、`AnimatedPageUpscaler.kt`、`app/src/main/cpp/sr_anim.cpp` 及 `sr_tile.cpp` 局部融合路径，实现：
+  - 格式自适应 `8×8` 抗抖动块差分（GIF `2×2` Quad 均值去 Bayer 抖动 + 像素峰值/透明边缘触发）与无漂移 `anchorSrc`；
+  - `ReferenceFrameRing`（`≤ 48 MiB`, `K ≤ 4` 黄金 + 近期参考环）与 64-bit 帧签名快速去重/姿态复用；
+  - 全局整数平移估计（GME）、跨缝单块动态 `ROI`（`SingleTileRoi`）与 2D 单位分解局部网格融合（`PartialGridTiles`）；
+  - 为 `libwebp`、`sr_tile.cpp`、`sr_anim.cpp` 启用 `-O3` 编译，持久复用 `WebPPicture` 仅对脏区域 Swizzle 编码。
+- [x] 分离动图容器阈值 `ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES = 64 MiB` 与静态图 `10 MiB`，打通 `ArchiveGalleryProvider`、`DirGalleryProvider`、`EhGalleryProvider`、`GalleryProvider` 与 `Image.decodeAnimatedSourceBytes`。
+- [x] **验收**：新增 `TemporalAnimatedUpscalerTest` 等用例，单测累计 `38 / 38` PASS（commit `131cf83`）；在骁龙 8 Elite (`SM8750`) 上实测 4 组样张减少 `61.1%–93.9%` NPU 切片调用，PSNR 维持 `40.42–47.63 dB`。
+
+---
+
+### Phase 7：多模型全量内置、Auto 2×–4× 自适应、离线超分区与阅读角标（`v2.0.2.10-enhance.4` / 状态：`done`）
+
+**目标**：实现静/动图模型独立可选、2×–4× 智能自适应倍率、下载页批量离线超分/侧边栏超分区及阅读器角标。
+
+- [x] **工具链 QNN 6D 修复与全 12 模型打包**：在 `tools/export_sr_onnx/export_sr_2x.py` 实现 `rewrite_6d_pixel_unshuffle_to_conv`（6D `PixelUnshuffle` → 等价 4D 跨步卷积，`max_abs_diff = 0.000e+00`）与 `MAX_QNN_TENSOR_RANK = 5` 校验（根治 QNN 6007 报错）；导出 7 大家族共 12 个 `.onnx`（`AnimeVideo v3` 2×/3×/4×、`Real-CUGAN Conservative` 2×/3×/4×、`APISR RRDB` 2×/4×、`Real-ESRGAN Anime 6B` 4×、`AnimeJaNai Compact / UltraCompact / SuperUltraCompact` 2×）并更新 `manifest.json` (`schemaVersion: 2`) 与 `THIRD_PARTY_NOTICES.md`。
+- [x] **双模型与多倍率执行计划**：扩展 `Settings.java`、`EnhanceConfig.kt`（`scaleMode = "auto" / "2" / "3" / "4"`、`modelId`、`animatedModelId`、`showReaderBadge*`）、`EnhanceModelRegistry.resolveExecutionPlan`（`SinglePass` 重采样 + `TwoPass2x` 级联）与 `normalizeFamilyOrModelId`；`OrtQnnUpscaler` 扩展 2-Slot LRU 会话缓存；`EnhanceDiskCache` 升级为 `v2|...|s={scale}`。
+- [x] **离线批量超分与超分区 (`ehviewer_enhanced/`)**：新增 `OfflineEnhanceRecord.kt`、`OfflineEnhanceManager.kt`、`OfflineEnhanceService.kt`、`OfflineEnhanceScene.kt`、`OfflineEnhanceAdapter.kt`，集成至下载页多选 `DownloadBatchActions.kt` 与侧边栏 `@id/nav_enhanced`；`DirGalleryProvider` 解析 `enhance_meta.json` 走 `notifyPreEnhancedPageSucceed` 零重算直读。
+- [x] **阅读器角标与设置重构**：在 `activity_gallery.xml`、`GalleryActivity.java`、`dialog_gallery_menu.xml`、`ReadFragment.java` 添加 `@id/enhance_badge`、双模型与倍率控制项。
+- [x] **验收**：单测累计 `51 / 51` PASS（commit `20d7953`）；骁龙 8 Elite (`SM8750`) 上验证 `apisr_rrdb_x2` QNN_HTP 零 6007 报错、离线超分区直读零重算及隔离删除。
+
+---
+
+### Phase 8：离线超分真暂停断点续跑与超分区多选对齐下载页（`v2.0.2.10-enhance.5` / 状态：`done`）
+
+**目标**：修复暂停即清空已完成页的问题，对齐下载页多选操作体验，支持未完成任务已生成页预览。
+
+- [x] 重构 `OfflineEnhanceRecord.kt` 与 `OfflineEnhanceManager.kt`：引入可恢复 `PAUSED` 状态并自动兼容旧记录 `CANCELLED` 及异常遗留 `RUNNING / QUEUED` 状态恢复为 `PAUSED`；`OfflineEnhanceService.executeCheckpointedPageLoop` 每页原子写入输出、`enhance_meta.json` 与 `.thumb`，继续时跳过已完成非空页不重复计算。
+- [x] 改造 `OfflineEnhanceScene.kt`、`OfflineEnhanceAdapter.kt`、`DownloadBatchActions.kt`：支持已生成 `>= 1` 页即单击阅读（含暂停/运行/失败态）；引入 `MyEasyRecyclerView` 长按多选与 `FabLayout`（全选 / 继续 / 暂停 / 隔离删除）；批量进度弹窗负按钮改为「暂停」。
+- [x] **验收**：新增断点续跑与状态迁移单测，全部 `12` 套件 / `54 / 54` 用例 PASS（commit `cba15fc`）；在骁龙 8 Elite (`SM8750`) 实测 8 页画廊 `4/8` 暂停、直读预览 `1/4`、续跑至 `8/8` 及隔离删除不伤原图通过。
+
+---
+
+### Phase 9：高倍超分动图无撕裂播放与编码优化（`v2.0.2.10-enhance.6` / 状态：`done`）
+
+**目标**：彻底解决 480p 动图超分 4×（`1920×2560`）后播放画面撕裂与卡顿掉帧。
+
+- [x] **P0（单纹理 `TILE_FULL` + 脏行带 `glTexSubImage2D`）**：在 `GLES20Canvas` 与 `ImageTexture` 探测 `GL_MAX_TEXTURE_SIZE`，对 `hasNativeAnimPlayer()` 动图启用无边框整图单纹理 `TILE_FULL = 2`（回收直接 `super.recycle()` 不入池），并在 `sr_anim.cpp` `nativeAnimPlayerUploadGl` 按前后帧连续变化行区间 `[dirtyY0, dirtyY1)` 执行 `glTexSubImage2D` 局部上传与跳帧并集合并。
+- [x] **P1（Native `-O3` 双缓冲 `AnimPlayerCtx` + 精确 PTS 调度）**：在 `sr_anim.cpp` 与 `NativeAnimBridge.kt` 抽出共享 `RawAnimStreamState`（`MODE_rgbA` 预乘 + 容器不透明判定）并实现无锁后台预解码 + `<1 µs` 互斥切换的 `AnimPlayerCtx`；在 `Image.kt`、`ImageWrapper.java` 与 `ImageTexture.AnimateRunnable.doRun()` 接入原生播放器与绝对 PTS 调度；兜底 `Drawable` 路径通过 `prepareFrameForRender()` 收敛为每脏帧绘制一次且默认间隔调整为 `33 ms`。
+- [x] **P2（`libwebp` GOP 收紧与不透明编码优化）**：`>= 1920×1080` 输出设 `kmin = 7, kmax = 12`（其余 `9 / 17`），无透明帧自动关闭 `alpha_compression`。
+- [x] **验收**：在 `ImageLifecycleTest.kt` 新增 `InMemoryAnimPlayerSession`、`TILE_FULL` 单纹理与 `prepareFrameForRender()` 3 项回归测试，`12` 套件 / `57 / 57` 用例 `--rerun-tasks` 全部通过（commit `bcfe801`）；因骁龙 8 Elite 开发机暂不在本机，于骁龙 8 Gen 3 (`HONOR DNP-AN00 / SM8650`, `AX2CUT5513013693`) 实测 `480×640 → 1920×2560`（4×）通过：全幅测试 20.00 fps 零丢帧（`avgUploadUs = 2.18 ms`）、局部 ROI 仅上传 `29.1%` 脏行（`avgUploadUs = 2.09 ms`）、`dumpsys gfxinfo` 零卡顿（`0` Janky / `0` Missed Vsync / `0` 崩溃 / `0` GL 错误）；Release APK 全部 24 个 `arm64-v8a` `.so` 均满足 16KB 页对齐（`PT_LOAD >= 0x4000`）。
+
+---
+
+### Phase 10：取消动图高帧数限制与 GIF `O(1)` 流式解码（`v2.0.2.10-enhance.7` / 状态：`done`）
+
+**目标**：移除高帧数动图超分跳过上限，并将 GIF 解码从全量预分配重构成 `O(1)` 帧内存逐帧流式解码，保证长帧动图在 4× 超分与播放期间不卡顿、不 OOM。
+
+- [x] **取消高帧数/累计像素跳过阈值**：在 `EnhanceConfig.kt`（`ImageSizeGuard`）移除 `MAX_ANIMATED_FRAMES = 180` 与 `MAX_ANIMATED_TOTAL_OUTPUT_PIXELS = 240_000_000L` 限制，保留单帧 `16,777,216` 像素 / `8192 px` 防 OOM 硬边界与 `64 MiB` 容器流限额。
+- [x] **GIF `O(1)` 流式解码重构**：在 `sr_anim.cpp` 使用 `probeGifStreamMetadata`、`reopenGifStream` 与 `decodeNextGifFrameStreaming`（基于 `DGifGetRecordType` / `DGifGetLine` 逐帧读取并合成当前画布），替代 `DGifSlurp` 全帧驻留；`NativeAnimBridge.kt` 同步新增惰性 `LazySyntheticGifDecoderSession` 测试回退。
+- [x] **文档与交接手册同步**：补全项目交接文档 `.agents/docs/HANDOFF.md`，同步 `.agents/docs/{ARCHITECTURE.md,DESIGN_IMAGE_ENHANCE_2X.md,IMPLEMENTATION_PLAN.md}` 与 `AGENTS.md`。
+- [x] **验收**：扩展 `ImageSizeGuardTest.kt` 与 `AnimatedPageUpscalerTest.kt`，`12` 套件 / `58 / 58` JVM 单测通过；在骁龙 8 Elite (`HONOR PTP-AN70 / SM8750`, `A4LQ025820000030`) 实测 `240` 帧 GIF（`123.8 MB`）与 `200` 帧 WebP（`78.4 MB`）`480×640 → 1920×2560`（4× `TwoPass2x`, `QNN_HTP`）全量超分及循环缩放播放，稳态 `25 fps` 零丢帧、局部脏行上传 `24.9%`、`dumpsys gfxinfo` `0 (0.00%)` Janky、`0` 崩溃、`0` GL 错误。

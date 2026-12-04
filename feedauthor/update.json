@@ -1,15 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.6",
-  "versionCode": 117,
+  "version": "2.0.2.10-enhance.7",
+  "versionCode": 118,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.6/EhViewer-Enhanced-v2.0.2.10-enhance.6-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.6",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.7/EhViewer-Enhanced-v2.0.2.10-enhance.7-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.7",
     "content": [
-      "TILE_FULL 单纹理直传与脏行带 glTexSubImage2D 局部更新，彻底消除 4× 动图超分跨 Tile 交错撕裂",
-      "Native -O3 双缓冲 AnimPlayerCtx 播放器与精确 PTS 截止时间调度，消除播放掉帧卡顿与高频轮询",
-      "libwebp >=1080p 关键帧 GOP 收紧（kmin=7, kmax=12）及不透明动图自动关闭冗余 alpha 压缩",
-      "兜底 Drawable 动图优化为每脏帧 prepareFrameForRender() 单次绘制快照，避免多 Tile 重复渲染"
+      "移除高帧数动图（原 180 帧与 240M 累计输出像素上限）超分跳过限制，支持任意长帧动图流式超分与播放",
+      "重构 Native GIF 解码器为 O(1) 帧内存逐帧流式读取（替代 DGifSlurp 全量预分配），消除长帧 GIF 内存峰值",
+      "完成骁龙 8 Elite (SM8750) 240 帧 GIF / 200 帧 WebP 4× 无撕裂播放实机验收，并同步完整架构、设计与交接文档"
     ]
   }
 }

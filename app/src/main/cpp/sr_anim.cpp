@@ -78,81 +78,140 @@ bool isWebpBytes(const uint8_t *data, size_t size) {
            std::memcmp(data + 8, "WEBP", 4) == 0;
 }
 
-int scanNetscapeLoopCount(const ExtensionBlock *blocks, int count) {
-    if (blocks == nullptr || count <= 1) {
-        return -1;
-    }
-    for (int i = 0; i + 1 < count; ++i) {
-        const ExtensionBlock &app = blocks[i];
-        if (app.Function == APPLICATION_EXT_FUNC_CODE &&
-            app.ByteCount == 11 &&
-            app.Bytes != nullptr &&
-            (std::memcmp(app.Bytes, "NETSCAPE2.0", 11) == 0 ||
-             std::memcmp(app.Bytes, "ANIMEXTS1.0", 11) == 0)) {
-            const ExtensionBlock &sub = blocks[i + 1];
-            if (sub.Function == CONTINUE_EXT_FUNC_CODE &&
-                sub.ByteCount >= 3 &&
-                sub.Bytes != nullptr &&
-                sub.Bytes[0] == 1) {
-                return static_cast<int>(sub.Bytes[1]) | (static_cast<int>(sub.Bytes[2]) << 8);
-            }
-        }
-    }
-    return -1;
-}
-
-int extractGifLoopCount(const GifFileType *gif) {
-    if (gif == nullptr) {
-        return 0;
-    }
-    for (int i = 0; i < gif->ImageCount; ++i) {
-        const SavedImage &img = gif->SavedImages[i];
-        const int found = scanNetscapeLoopCount(img.ExtensionBlocks, img.ExtensionBlockCount);
-        if (found >= 0) {
-            return found;
-        }
-    }
-    const int trailing = scanNetscapeLoopCount(gif->ExtensionBlocks, gif->ExtensionBlockCount);
-    return trailing >= 0 ? trailing : 0;
-}
-
-void cleanupTrailingBrokenGifImages(GifFileType *gif) {
-    if (gif == nullptr) {
-        return;
-    }
-    while (gif->ImageCount > 0) {
-        SavedImage &last = gif->SavedImages[gif->ImageCount - 1];
-        if (last.RasterBits != nullptr) {
-            break;
-        }
-        gif->ImageCount--;
-        if (last.ImageDesc.ColorMap != nullptr) {
-            GifFreeMapObject(last.ImageDesc.ColorMap);
-            last.ImageDesc.ColorMap = nullptr;
-        }
-        GifFreeExtensions(&last.ExtensionBlockCount, &last.ExtensionBlocks);
-    }
-}
-
-bool readFrameGcb(const SavedImage &frame, GraphicsControlBlock *outGcb) {
-    if (outGcb == nullptr) {
+bool probeGifStreamMetadata(
+        const uint8_t *data,
+        size_t size,
+        int *outWidth,
+        int *outHeight,
+        int *outFrameCount,
+        int *outLoopCount,
+        bool *outIsOpaque) {
+    if (data == nullptr || size < 13U || !isGifBytes(data, size)) {
         return false;
     }
-    outGcb->DisposalMode = DISPOSAL_UNSPECIFIED;
-    outGcb->UserInputFlag = false;
-    outGcb->DelayTime = 0;
-    outGcb->TransparentColor = NO_TRANSPARENT_COLOR;
+    const int sWidth = static_cast<int>(data[6]) | (static_cast<int>(data[7]) << 8);
+    const int sHeight = static_cast<int>(data[8]) | (static_cast<int>(data[9]) << 8);
+    if (sWidth <= 0 || sHeight <= 0) {
+        return false;
+    }
 
-    bool found = false;
-    for (int i = 0; i < frame.ExtensionBlockCount; ++i) {
-        const ExtensionBlock &eb = frame.ExtensionBlocks[i];
-        if (eb.Function == GRAPHICS_EXT_FUNC_CODE && eb.Bytes != nullptr && eb.ByteCount >= 4) {
-            if (DGifExtensionToGCB(static_cast<size_t>(eb.ByteCount), eb.Bytes, outGcb) == GIF_OK) {
-                found = true;
+    const uint8_t packed = data[10];
+    size_t pos = 13U;
+    if ((packed & 0x80U) != 0U) {
+        const size_t gctBytes = 3U * (size_t(1) << ((packed & 0x07U) + 1U));
+        if (pos + gctBytes > size) {
+            return false;
+        }
+        pos += gctBytes;
+    }
+
+    int frameCount = 0;
+    int loopCount = 0;
+    bool isOpaque = true;
+    bool pendingHasTrans = false;
+    int pendingDisposal = DISPOSAL_UNSPECIFIED;
+
+    while (pos < size) {
+        const uint8_t sep = data[pos++];
+        if (sep == 0x3BU) {
+            break;
+        }
+        if (sep == 0x21U) {
+            if (pos >= size) {
+                break;
             }
+            const uint8_t extLabel = data[pos++];
+            bool isFirstSub = true;
+            bool isNetscapeExt = false;
+            while (pos < size) {
+                const uint8_t blockLen = data[pos++];
+                if (blockLen == 0U) {
+                    break;
+                }
+                if (pos + blockLen > size) {
+                    pos = size;
+                    break;
+                }
+                if (extLabel == 0xF9U && isFirstSub && blockLen >= 4U) {
+                    pendingHasTrans = (data[pos] & 0x01U) != 0U;
+                    pendingDisposal = (data[pos] >> 2U) & 0x07U;
+                } else if (extLabel == 0xFFU) {
+                    if (isFirstSub && blockLen == 11U &&
+                        (std::memcmp(data + pos, "NETSCAPE2.0", 11) == 0 ||
+                         std::memcmp(data + pos, "ANIMEXTS1.0", 11) == 0)) {
+                        isNetscapeExt = true;
+                    } else if (isNetscapeExt && !isFirstSub && blockLen >= 3U && data[pos] == 1U) {
+                        loopCount = static_cast<int>(data[pos + 1]) |
+                                    (static_cast<int>(data[pos + 2]) << 8);
+                        isNetscapeExt = false;
+                    }
+                }
+                pos += blockLen;
+                isFirstSub = false;
+            }
+        } else if (sep == 0x2CU) {
+            if (pos + 9U > size) {
+                break;
+            }
+            const int fLeft = static_cast<int>(data[pos]) | (static_cast<int>(data[pos + 1]) << 8);
+            const int fTop = static_cast<int>(data[pos + 2]) | (static_cast<int>(data[pos + 3]) << 8);
+            const int fW = static_cast<int>(data[pos + 4]) | (static_cast<int>(data[pos + 5]) << 8);
+            const int fH = static_cast<int>(data[pos + 6]) | (static_cast<int>(data[pos + 7]) << 8);
+            const uint8_t localPacked = data[pos + 8];
+            pos += 9U;
+
+            if ((localPacked & 0x80U) != 0U) {
+                const size_t lctBytes = 3U * (size_t(1) << ((localPacked & 0x07U) + 1U));
+                if (pos + lctBytes > size) {
+                    break;
+                }
+                pos += lctBytes;
+            }
+            if (pos >= size) {
+                break;
+            }
+            pos++; // LZW minimum code size
+
+            bool subOk = false;
+            while (pos < size) {
+                const uint8_t blockLen = data[pos++];
+                if (blockLen == 0U) {
+                    subOk = true;
+                    break;
+                }
+                if (pos + blockLen > size) {
+                    break;
+                }
+                pos += blockLen;
+            }
+            if (!subOk) {
+                break;
+            }
+
+            if (frameCount == 0) {
+                if (fLeft > 0 || fTop > 0 ||
+                    (static_cast<int64_t>(fLeft) + fW) < sWidth ||
+                    (static_cast<int64_t>(fTop) + fH) < sHeight) {
+                    isOpaque = false;
+                }
+            }
+            if (pendingHasTrans || pendingDisposal == DISPOSE_BACKGROUND) {
+                isOpaque = false;
+            }
+            pendingHasTrans = false;
+            pendingDisposal = DISPOSAL_UNSPECIFIED;
+            frameCount++;
+        } else {
+            break;
         }
     }
-    return found;
+
+    *outWidth = sWidth;
+    *outHeight = sHeight;
+    *outFrameCount = frameCount;
+    *outLoopCount = loopCount;
+    *outIsOpaque = isOpaque;
+    return true;
 }
 
 void zeroFillCanvasRect(uint8_t *canvas, int canvasWidth, int left, int top, int width, int height) {
@@ -195,6 +254,7 @@ struct RawAnimStreamState {
     // GIF state
     GifMemoryReader gifReader{};
     GifFileType *gifFile = nullptr;
+    std::vector<GifPixelType> gifFrameRaster;
     int prevDisposal = DISPOSAL_UNSPECIFIED;
     int prevLeft = 0;
     int prevTop = 0;
@@ -273,25 +333,117 @@ struct AnimEncoderCtx {
     }
 };
 
-bool isGifStreamFullyOpaque(const GifFileType *gif) {
-    if (gif == nullptr || gif->ImageCount < 1) {
+bool reopenGifStream(RawAnimStreamState *stream) {
+    if (stream == nullptr || stream->rawBytes.empty()) {
         return false;
     }
-    const GifImageDesc &f0 = gif->SavedImages[0].ImageDesc;
-    if (f0.Left > 0 || f0.Top > 0 ||
-        f0.Left + f0.Width < gif->SWidth ||
-        f0.Top + f0.Height < gif->SHeight) {
-        return false;
+    if (stream->gifFile != nullptr) {
+        DGifCloseFile(stream->gifFile);
+        stream->gifFile = nullptr;
     }
-    for (int i = 0; i < gif->ImageCount; ++i) {
-        GraphicsControlBlock gcb{};
-        readFrameGcb(gif->SavedImages[i], &gcb);
-        if (gcb.TransparentColor != NO_TRANSPARENT_COLOR ||
-            gcb.DisposalMode == DISPOSE_BACKGROUND) {
-            return false;
-        }
+    stream->gifReader.data = stream->rawBytes.data();
+    stream->gifReader.size = stream->rawBytes.size();
+    stream->gifReader.pos = 0U;
+    int gifErr = 0;
+    stream->gifFile = DGifOpen(&stream->gifReader, &gifReadFromMemory, &gifErr);
+    if (stream->gifFile == nullptr) {
+        LOGW("reopenGifStream: DGifOpen failed err=%d", gifErr);
+        return false;
     }
     return true;
+}
+
+bool decodeNextGifFrameStreaming(
+        RawAnimStreamState *stream,
+        GraphicsControlBlock *outGcb,
+        GifImageDesc *outDesc,
+        const ColorMapObject **outCmap) {
+    if (stream == nullptr || stream->gifFile == nullptr ||
+        outGcb == nullptr || outDesc == nullptr || outCmap == nullptr) {
+        return false;
+    }
+
+    outGcb->DisposalMode = DISPOSAL_UNSPECIFIED;
+    outGcb->UserInputFlag = false;
+    outGcb->DelayTime = 0;
+    outGcb->TransparentColor = NO_TRANSPARENT_COLOR;
+
+    GifRecordType recType = UNDEFINED_RECORD_TYPE;
+    while (DGifGetRecordType(stream->gifFile, &recType) != GIF_ERROR) {
+        switch (recType) {
+            case EXTENSION_RECORD_TYPE: {
+                int extFunc = 0;
+                GifByteType *extData = nullptr;
+                if (DGifGetExtension(stream->gifFile, &extFunc, &extData) == GIF_ERROR) {
+                    return false;
+                }
+                if (extData != nullptr) {
+                    if (extFunc == GRAPHICS_EXT_FUNC_CODE && extData[0] >= 4) {
+                        DGifExtensionToGCB(static_cast<size_t>(extData[0]), &extData[1], outGcb);
+                    }
+                    while (extData != nullptr) {
+                        if (DGifGetExtensionNext(stream->gifFile, &extData) == GIF_ERROR) {
+                            return false;
+                        }
+                    }
+                }
+                break;
+            }
+            case IMAGE_DESC_RECORD_TYPE: {
+                if (DGifGetImageDesc(stream->gifFile) == GIF_ERROR) {
+                    return false;
+                }
+                *outDesc = stream->gifFile->Image;
+                *outCmap = (outDesc->ColorMap != nullptr)
+                        ? outDesc->ColorMap
+                        : stream->gifFile->SColorMap;
+                const int fW = outDesc->Width;
+                const int fH = outDesc->Height;
+                if (fW < 0 || fH < 0) {
+                    return false;
+                }
+                const uint64_t imgPixels = static_cast<uint64_t>(fW) * static_cast<uint64_t>(fH);
+                if (imgPixels > 256ULL * 1024ULL * 1024ULL) {
+                    return false;
+                }
+                stream->gifFrameRaster.resize(static_cast<size_t>(imgPixels));
+                if (imgPixels == 0ULL) {
+                    GifByteType *dummy = nullptr;
+                    do {
+                        if (DGifGetCodeNext(stream->gifFile, &dummy) == GIF_ERROR) {
+                            return false;
+                        }
+                    } while (dummy != nullptr);
+                } else if (outDesc->Interlace) {
+                    static constexpr int kInterlaceOffsets[4] = {0, 4, 2, 1};
+                    static constexpr int kInterlaceJumps[4] = {8, 8, 4, 2};
+                    for (int pass = 0; pass < 4; ++pass) {
+                        for (int y = kInterlaceOffsets[pass]; y < fH; y += kInterlaceJumps[pass]) {
+                            if (DGifGetLine(
+                                    stream->gifFile,
+                                    stream->gifFrameRaster.data() +
+                                            static_cast<size_t>(y) * static_cast<size_t>(fW),
+                                    fW) == GIF_ERROR) {
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    if (DGifGetLine(
+                            stream->gifFile,
+                            stream->gifFrameRaster.data(),
+                            static_cast<int>(imgPixels)) == GIF_ERROR) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            case TERMINATE_RECORD_TYPE:
+            default:
+                return false;
+        }
+    }
+    return false;
 }
 
 bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *outStream) {
@@ -312,32 +464,34 @@ bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *out
 
     if (isGifBytes(outStream->rawBytes.data(), outStream->rawBytes.size())) {
         outStream->format = AnimFormat::GIF;
-        outStream->gifReader.data = outStream->rawBytes.data();
-        outStream->gifReader.size = outStream->rawBytes.size();
-        outStream->gifReader.pos = 0;
-
-        int gifErr = 0;
-        outStream->gifFile = DGifOpen(&outStream->gifReader, &gifReadFromMemory, &gifErr);
-        if (outStream->gifFile == nullptr) {
-            LOGW("openRawAnimStream: DGifOpen failed err=%d", gifErr);
-            return false;
-        }
-        if (DGifSlurp(outStream->gifFile) == GIF_ERROR) {
-            cleanupTrailingBrokenGifImages(outStream->gifFile);
-        }
-        if (outStream->gifFile->SWidth <= 0 || outStream->gifFile->SHeight <= 0 ||
-            outStream->gifFile->SWidth > 16384 || outStream->gifFile->SHeight > 16384 ||
-            outStream->gifFile->ImageCount < 2) {
+        int probedW = 0;
+        int probedH = 0;
+        int probedFrames = 0;
+        int probedLoop = 0;
+        bool probedOpaque = false;
+        if (!probeGifStreamMetadata(
+                outStream->rawBytes.data(),
+                outStream->rawBytes.size(),
+                &probedW,
+                &probedH,
+                &probedFrames,
+                &probedLoop,
+                &probedOpaque) ||
+            probedW <= 0 || probedH <= 0 ||
+            probedW > 16384 || probedH > 16384 ||
+            probedFrames < 2) {
             LOGW("openRawAnimStream: unsupported GIF %dx%d frames=%d",
-                 outStream->gifFile->SWidth, outStream->gifFile->SHeight,
-                 outStream->gifFile->ImageCount);
+                 probedW, probedH, probedFrames);
             return false;
         }
-        outStream->width = outStream->gifFile->SWidth;
-        outStream->height = outStream->gifFile->SHeight;
-        outStream->frameCount = outStream->gifFile->ImageCount;
-        outStream->loopCount = extractGifLoopCount(outStream->gifFile);
-        outStream->isOpaque = isGifStreamFullyOpaque(outStream->gifFile);
+        if (!reopenGifStream(outStream)) {
+            return false;
+        }
+        outStream->width = probedW;
+        outStream->height = probedH;
+        outStream->frameCount = probedFrames;
+        outStream->loopCount = probedLoop;
+        outStream->isOpaque = probedOpaque;
     } else if (isWebpBytes(outStream->rawBytes.data(), outStream->rawBytes.size())) {
         outStream->format = AnimFormat::WEBP;
         WebPData webpData{};
@@ -414,6 +568,9 @@ bool decodeRawAnimNextFrame(
         if (stream->format == AnimFormat::WEBP) {
             WebPAnimDecoderReset(stream->webpDec);
         } else {
+            if (!reopenGifStream(stream)) {
+                return false;
+            }
             std::memset(stream->canvasRgba.data(), 0, stream->canvasRgba.size());
             stream->prevDisposal = DISPOSAL_UNSPECIFIED;
             stream->prevLeft = 0;
@@ -429,11 +586,6 @@ bool decodeRawAnimNextFrame(
 
     if (stream->format == AnimFormat::GIF) {
         const int idx = stream->frameIndex;
-        const SavedImage &frame = stream->gifFile->SavedImages[idx];
-        if (frame.RasterBits == nullptr) {
-            return false;
-        }
-
         if (idx > 0) {
             if (stream->prevDisposal == DISPOSE_BACKGROUND) {
                 zeroFillCanvasRect(
@@ -453,7 +605,12 @@ bool decodeRawAnimNextFrame(
         }
 
         GraphicsControlBlock gcb{};
-        readFrameGcb(frame, &gcb);
+        GifImageDesc frameDesc{};
+        const ColorMapObject *cmap = nullptr;
+        if (!decodeNextGifFrameStreaming(stream, &gcb, &frameDesc, &cmap)) {
+            return false;
+        }
+
         delayMs = gcb.DelayTime * 10;
         if (delayMs <= 10) {
             delayMs = 100;
@@ -463,10 +620,10 @@ bool decodeRawAnimNextFrame(
             stream->prevBackupRgba = stream->canvasRgba;
         }
 
-        const int fLeft = frame.ImageDesc.Left;
-        const int fTop = frame.ImageDesc.Top;
-        const int fW = frame.ImageDesc.Width;
-        const int fH = frame.ImageDesc.Height;
+        const int fLeft = frameDesc.Left;
+        const int fTop = frameDesc.Top;
+        const int fW = frameDesc.Width;
+        const int fH = frameDesc.Height;
         const int x0 = std::max(0, fLeft);
         const int y0 = std::max(0, fTop);
         const int x1 = (fW > 0) ? std::min(stream->width, fLeft + fW) : x0;
@@ -478,14 +635,12 @@ bool decodeRawAnimNextFrame(
         stream->prevWidth = std::max(0, x1 - x0);
         stream->prevHeight = std::max(0, y1 - y0);
 
-        const ColorMapObject *cmap = frame.ImageDesc.ColorMap != nullptr
-                ? frame.ImageDesc.ColorMap
-                : stream->gifFile->SColorMap;
         const size_t canvasStride = static_cast<size_t>(stream->width) * 4U;
 
-        if (cmap != nullptr && cmap->Colors != nullptr && fW > 0 && fH > 0) {
+        if (cmap != nullptr && cmap->Colors != nullptr && fW > 0 && fH > 0 &&
+            stream->gifFrameRaster.size() >= static_cast<size_t>(fW) * static_cast<size_t>(fH)) {
             for (int y = y0; y < y1; ++y) {
-                const uint8_t *srcRow = frame.RasterBits +
+                const uint8_t *srcRow = stream->gifFrameRaster.data() +
                                         static_cast<size_t>(y - fTop) * static_cast<size_t>(fW);
                 uint8_t *dstRow = stream->canvasRgba.data() + static_cast<size_t>(y) * canvasStride;
                 for (int x = x0; x < x1; ++x) {

@@ -21,7 +21,7 @@
   - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并将产物持久化至磁盘缓存 `EnhanceDiskCache`。
 - **静态图 / 动图模型独立选择 + 视频编码级动图时序引擎**：
   - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **2-Slot LRU 会话缓存** 减少切换开销。
-  - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`K≤4` 参考环零重算复用、全局平移补偿（GME）、动态单 Tile ROI 与 `-O3` 增量脏区编码，并采用 Native 双缓冲 `AnimPlayerCtx`、单纹理 `TILE_FULL` 与脏行带 `glTexSubImage2D` 局部上传，实现 4× 超分动图无撕裂流畅播放。
+  - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` 逐帧流式解码（不限总帧数），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`K≤4` 参考环零重算复用、全局平移补偿（GME）、动态单 Tile ROI 与 `-O3` 增量脏区编码，并结合 Native 双缓冲 `AnimPlayerCtx`、单纹理 `TILE_FULL` 与脏行带 `glTexSubImage2D` 局部上传，实现 4× 超分动图无撕裂流畅播放。
 - **智能自适应倍率（`2× / 3× / 4×`）**：
   - 默认 **智能自适应（Auto 2×–4×）** 根据原图尺寸、防 OOM 像素预算与模型能力自动匹配倍率（小图最高 4×、中高分辨率 2×–3×），亦可在设置或阅读菜单手动锁定 `2×`、`3×`、`4×`。
 - **手动离线批量超分与「超分区」**：
@@ -73,6 +73,12 @@ APK 已内置 7 大模型家族共 **12 款静态 Shape `.onnx` 模型**（均�
 # Changelog
 
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
+
+## 2026/12/04
+### EhViewer Enhanced v2.0.2.10-enhance.7
+- **解除高帧数动图超分限制**：移除原 `MAX_ANIMATED_FRAMES = 180` 与 `240M` 累计输出像素跳过限制，保留单帧防 OOM 硬边界与 `64 MiB` 容器上限
+- **Native GIF `O(1)` 帧内存流式解码**：重构 `sr_anim.cpp` 为逐帧流式读取（替代 `DGifSlurp` 全量预分配），显著压低长帧 GIF 内存峰值；并在骁龙 8 Elite (`SM8750`) 实测通过 240 帧 GIF / 200 帧 WebP 4× 无撕裂流畅播放
+- **工程文档与交接体系同步**：更新全套架构、设计与交接文档（`.agents/docs/` 与 `AGENTS.md`）
 
 ## 2026/12/03
 ### EhViewer Enhanced v2.0.2.10-enhance.6

@@ -123,8 +123,6 @@ object ImageSizeGuard {
 
     const val MAX_UNSCALED_SOURCE_BYTES = 10_485_760
     const val MAX_ANIMATED_SOURCE_BYTES = 64 * 1024 * 1024
-    const val MAX_ANIMATED_FRAMES = 180
-    const val MAX_ANIMATED_TOTAL_OUTPUT_PIXELS = 240_000_000L
 
     @JvmStatic
     fun parseSkipThreshold(raw: String?): Int {
@@ -221,12 +219,6 @@ object ImageSizeGuard {
         if (wasDownsampled) {
             return SizeGuardDecision(false, GuardSkipReason.ALREADY_DOWNSAMPLED, 0, 0, 0L, 0)
         }
-        if (animated && frameCount > MAX_ANIMATED_FRAMES) {
-            val s = if (requestedScaleOverride in 2..4) requestedScaleOverride else desiredScaleFor(config.scaleMode, width, height)
-            val ow = (width.toLong() * s).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            val oh = (height.toLong() * s).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            return SizeGuardDecision(false, GuardSkipReason.SKIPPED_TOO_MANY_FRAMES, ow, oh, ow.toLong() * oh.toLong() * 4L, s)
-        }
 
         val desiredScale = if (requestedScaleOverride in 2..4) {
             requestedScaleOverride
@@ -280,9 +272,6 @@ object ImageSizeGuard {
         }
         if (outPixels > config.maxOutputPixels) {
             return SizeGuardDecision(false, GuardSkipReason.SKIPPED_TOO_LARGE_PIXELS, outW, outH, outBytes, scale)
-        }
-        if (animated && frameCount > 1 && outPixels > MAX_ANIMATED_TOTAL_OUTPUT_PIXELS / frameCount.toLong()) {
-            return SizeGuardDecision(false, GuardSkipReason.SKIPPED_TOO_MANY_FRAMES, outW, outH, outBytes, scale)
         }
         if (maxCacheBytes > 0L && outBytes > (maxCacheBytes / 2L)) {
             return SizeGuardDecision(false, GuardSkipReason.SKIPPED_EXCEEDS_HALF_CACHE, outW, outH, outBytes, scale)

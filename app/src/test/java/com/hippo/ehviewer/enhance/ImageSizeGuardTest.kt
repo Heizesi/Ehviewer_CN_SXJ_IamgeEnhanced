@@ -26,7 +26,7 @@ class ImageSizeGuardTest {
     private val enabledConfig = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X)
 
     @Test
-    fun rejectsDisabledInvalidTooManyFramesAndDownsampledPages() {
+    fun rejectsDisabledInvalidAndDownsampledWhileAllowingHighFrameCountAnimations() {
         assertEquals(
             GuardSkipReason.ENHANCE_DISABLED,
             ImageSizeGuard.evaluate(EnhanceConfig(enabled = false), 800, 1200, false, false).reason,
@@ -35,45 +35,35 @@ class ImageSizeGuardTest {
             GuardSkipReason.INVALID_DIMENSIONS,
             ImageSizeGuard.evaluate(enabledConfig, 0, 1200, false, false).reason,
         )
-        // Animated images are eligible within spatial, frame-count, and total-pixel limits
-        val animOk = ImageSizeGuard.evaluate(
-            enabledConfig,
-            400,
-            300,
+        // High-frame-count 4x animation (500 frames @ 480x640 -> 1920x2560) must be allowed
+        val cfg4x = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_4X)
+        val anim4xHighFrames = ImageSizeGuard.evaluate(
+            cfg4x,
+            480,
+            640,
             animated = true,
             wasDownsampled = false,
-            frameCount = 24,
+            maxCacheBytes = 256L * 1024L * 1024L,
+            frameCount = 500,
         )
-        assertTrue(animOk.allowed)
-        assertEquals(800, animOk.outputWidth)
-        assertEquals(600, animOk.outputHeight)
+        assertTrue(anim4xHighFrames.allowed)
+        assertEquals(GuardSkipReason.ELIGIBLE, anim4xHighFrames.reason)
+        assertEquals(1920, anim4xHighFrames.outputWidth)
+        assertEquals(2560, anim4xHighFrames.outputHeight)
+        assertEquals(4, anim4xHighFrames.resolvedScale)
 
-        // Exceeds MAX_ANIMATED_FRAMES (180)
-        assertEquals(
-            GuardSkipReason.SKIPPED_TOO_MANY_FRAMES,
-            ImageSizeGuard.evaluate(
-                enabledConfig,
-                200,
-                200,
-                animated = true,
-                wasDownsampled = false,
-                frameCount = ImageSizeGuard.MAX_ANIMATED_FRAMES + 1,
-            ).reason,
+        // Previously capped by cumulative 240M pixel check (1600x1600 -> 10.24M/frame * 300 = 3.07B) -> now allowed
+        val animHighCumPixels = ImageSizeGuard.evaluate(
+            enabledConfig,
+            1600,
+            1600,
+            animated = true,
+            wasDownsampled = false,
+            maxCacheBytes = 256L * 1024L * 1024L,
+            frameCount = 300,
         )
-
-        // Exceeds MAX_ANIMATED_TOTAL_OUTPUT_PIXELS (240M): 1600x1600 -> 10.24M/frame * 25 = 256M
-        assertEquals(
-            GuardSkipReason.SKIPPED_TOO_MANY_FRAMES,
-            ImageSizeGuard.evaluate(
-                enabledConfig,
-                1600,
-                1600,
-                animated = true,
-                wasDownsampled = false,
-                maxCacheBytes = 256L * 1024L * 1024L,
-                frameCount = 25,
-            ).reason,
-        )
+        assertTrue(animHighCumPixels.allowed)
+        assertEquals(GuardSkipReason.ELIGIBLE, animHighCumPixels.reason)
 
         assertEquals(
             GuardSkipReason.ALREADY_DOWNSAMPLED,

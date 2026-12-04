@@ -731,16 +731,28 @@ internal object JvmAnimCodec {
         if (frameCount < 2) {
             return null
         }
-        val palette = intArrayOf(Color.RED, Color.BLUE, Color.GREEN, Color.YELLOW)
-        val frames = List(frameCount) { idx ->
-            val argb = IntArray(width * height)
-            argb.fill(palette[idx % palette.size])
-            JvmDecodedFrame(argb, 100)
-        }
-        return FrameListDecoderSession(
+        return LazySyntheticGifDecoderSession(
             AnimHeader(width, height, frameCount, 0, AnimHeader.FORMAT_GIF),
-            frames,
         )
+    }
+
+    private class LazySyntheticGifDecoderSession(
+        override val header: AnimHeader,
+    ) : NativeAnimBridge.AnimDecoderSession {
+        private val palette = intArrayOf(Color.RED, Color.BLUE, Color.GREEN, Color.YELLOW)
+        private var index = 0
+
+        override fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta? {
+            if (index >= header.frameCount) {
+                return null
+            }
+            dstBitmap.eraseColor(palette[index % palette.size])
+            index++
+            return AnimFrameMeta(delayMs = 100, sameAsPrev = false, hasAlpha = false)
+        }
+
+        override fun close() {
+        }
     }
 
     private fun isGifSignature(bytes: ByteArray): Boolean {

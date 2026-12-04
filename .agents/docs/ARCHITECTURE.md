@@ -1,6 +1,6 @@
 # EhViewer 阅读器既有架构与源码地图
 
-本文档基于对当前仓库（分支 `BiLi_PC_Gamer`，版本 `2.0.2.10`）源码的逐行核查整理，供后续 Agent 会话快速定位阅读、解码、渲染、设置与原生层入口。
+本文档基于当前仓库（分支 `BiLi_PC_Gamer`，基线版本 `2.0.2.10-enhance.7` / `versionCode 118`）源码核查整理，供后续 Agent 会话快速定位阅读、端侧超分、离线批处理、设置、更新与原生层入口。
 
 ---
 
@@ -10,92 +10,113 @@
 | :--- | :--- |
 | 构建插件 | AGP `9.5.2`，Kotlin `2.2.10`，Java `21`（`build.gradle`、`app/build.gradle`） |
 | SDK 版本 | `compileSdk 35`、`minSdkVersion 23`、`targetSdkVersion 30` |
-| 包名 / Flavor | `namespace = com.hippo.ehviewer`，`applicationId = com.xjs.ehviewer`，单一有效 flavor `appRelease` |
-| ABI 配置 | `abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"`（`app/build.gradle:41`） |
-| Native 构建 | CMake (`app/src/main/cpp/CMakeLists.txt`)，主库 `libehviewer.so`，已启用 `-Wl,-z,max-page-size=16384` |
-| 内存策略 | `AndroidManifest.xml` 已开启 `android:largeHeap="true"` 与 `android:hardwareAccelerated="true"` |
+| 包名 / Flavor | `namespace = com.hippo.ehviewer`，`applicationId = com.xjs.ehviewer.enhanced`（Debug 后缀 `.debug`，与上游 `com.xjs.ehviewer` 同机并存），有效 flavor `appRelease` |
+| ABI 与 Native 打包 | `ndk.abiFilters "arm64-v8a"`；`packaging.jniLibs.useLegacyPackaging = true`（确保 FastRPC 可读 `nativeLibraryDir` 下的 `.so`），并排除不使用的 `libQnnDsp*.so` |
+| AI 推理运行时 | `com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0` + `com.qualcomm.qti:qnn-runtime:2.42.0`（Manifest 移除 `ai.onnxruntime.TelemetryInitializer` 并加 `<uses-sdk tools:overrideLibrary="ai.onnxruntime" />`） |
+| Native 构建 | CMake（`app/src/main/cpp/CMakeLists.txt`）构建 `libehviewer.so`（集成 `image.c`、`sr_tile.cpp`、`sr_anim.cpp`、`-O3` 编译 `libwebp`/`gif`）及 `jni/image/CMakeLists.txt` 构建 `libimage.so`，全量 ARM64 ELF `.so` 满足 `-Wl,-z,max-page-size=16384`（`0x4000` 16KB 页对齐） |
+| 内存策略 | `AndroidManifest.xml` 开启 `android:largeHeap="true"` 与 `android:hardwareAccelerated="true"`；`noCompress += 'onnx'` |
 
 ---
 
-## 2. 阅读器图像全链路数据流
+## 2. 阅读器、端侧超分与离线批处理全链路数据流
 
 ```mermaid
 flowchart LR
     subgraph Sources["三种阅读数据源"]
         EH["EhGalleryProvider\n(SpiderQueen + SpiderDen)"]
-        DIR["DirGalleryProvider\n(本地文件夹)"]
-        ARC["ArchiveGalleryProvider\n(7z/zip/rar 压缩包)"]
+        DIR["DirGalleryProvider\n(本地文件夹 / enhance_meta.json 零重算直读)"]
+        ARC["ArchiveGalleryProvider\n(7z/zip/rar 压缩包 / 动图字节流)"]
     end
 
-    DEC["Image.decode(stream, hardware=false)\n软件 BitmapDrawable (ARGB_8888)"]
-    GP["GalleryProvider\nnotifyPageSucceed(index, Image)\nImageCache (LRU 32~128MB)"]
-    SA["SimpleAdapter\nonPageSucceed(index, ImageWrapper)"]
-    UP["ImageTexture + Uploader\n(512x512 Tile 切片上传 GL 纹理)"]
-    GPV["GalleryPageView / ImageView\n(GLView 渲染 + 缩放/平移状态)"]
-    JNI["cpp/image.c\nnativeTexImage -> glTexImage2D"]
+    DEC["Image.kt\n静图软件 Bitmap / 动图 Native AnimPlayerSession\n(容器上限 64 MiB vs 静图 10 MiB)"]
+    GP["GalleryProvider\nnotifyPageSucceed / notifyPreEnhancedPageSucceed\nmImageCache + mOriginCache + EnhanceDiskCache (v2)"]
+    MGR["ImageEnhanceManager / EnhanceScheduler\nOrtQnnUpscaler (2-Slot LRU, QNN_HTP->GPU->CPU)\nAnimatedPageUpscaler + TemporalFrameAnalyzer"]
+    SA["SimpleAdapter / GalleryPageView\nonPageEnhanced + mPendingEnhancedTexture"]
+    ITEX["ImageTexture\n静图 512/256 Tile\n原生动图 TILE_FULL 单纹理 + 精确 PTS 调度"]
+    IV["GalleryPageView / ImageView\nreplaceImageTextureInPlace + @id/enhance_badge"]
+    GL["Native GL 上传\nsr_anim.cpp nativeAnimPlayerUploadGl ([dirtyY0,dirtyY1) glTexSubImage2D)\nimage.c nativeTexImage (Tile 上传)"]
 
     EH --> DEC
-    DIR --> DEC
+    DIR -->|普通图| DEC
+    DIR -->|含 enhance_meta.json| GP
     ARC --> DEC
     DEC --> GP
-    GP -->|GLRoot.addOnGLIdleListener| SA
-    SA --> UP
-    SA --> GPV
-    UP --> JNI
-    GPV --> JNI
+    GP -->|1. 原图先显| SA
+    GP -->|2. 后台 NPU 超分 / 向后预超分| MGR
+    MGR -->|3. 热替换结果| GP
+    GP -->|onPageEnhanced| SA
+    SA --> ITEX
+    ITEX --> GL
+    SA --> IV
 ```
 
 ### 关键源码位置与职责
 
 1. **阅读器宿主：`app/src/main/java/com/hippo/ehviewer/ui/GalleryActivity.java`**
-   - 根据 Intent Action 构造三种 `GalleryProvider2`：`ACTION_EH` → `EhGalleryProvider`、`ACTION_DIR` → `DirGalleryProvider`、`Intent.ACTION_VIEW` → `ArchiveGalleryProvider`（`buildProvider()`, L246–265）。
-   - 持有 `GLRootView`、`GalleryView`、`GalleryProvider2`、`GalleryAdapter`（继承 `SimpleAdapter`）。
-   - **快捷菜单入口**：点击屏幕中上区域触发 `onTapMenuArea()` → `GalleryMenuHelper`（L1161–1332），加载 `app/src/main/res/layout/dialog_gallery_menu.xml`。
-   - **当前页更新**：`onUpdateCurrentIndex(int index)`（L777）实时回调当前阅读页码。
-   - **长按菜单**：`showPageDialog(int page)`（L1126）提供刷新、分享、保存、另存为，其中“刷新”调用 `mGalleryProvider.removeCache(page)` + `mGalleryProvider.forceRequest(page)`。
+   - 根据 Intent Action 构造三种 `GalleryProvider2`：`ACTION_EH` → `EhGalleryProvider`、`ACTION_DIR` → `DirGalleryProvider`、`Intent.ACTION_VIEW` → `ArchiveGalleryProvider`。
+   - **生命周期与调度同步**：`onCreateView` 拿到 `startPage` 后立即调用 `ImageEnhanceManager.initStartPage(...)`，`onUpdateCurrentIndex(index)` 实时更新调度优先队列；`onResume` 感知配置变化热刷新（`readingFullscreen` 引发 `recreate()` 时跳过旧实例冗余刷新）。
+   - **右上角超分角标与快捷菜单**：布局 `app/src/main/res/layout/activity_gallery.xml` 内置 `@id/enhance_badge`（依据 `Settings` 显示倍率与可选模型名称）；点击中上区唤出 `GalleryMenuHelper`（`dialog_gallery_menu.xml`），可独立开关增强、选择 `auto / 2× / 3× / 4×` 倍率、分别切换**静态图模型**与**动图模型**、开关角标与角标模型名。
+   - **长按菜单**：`showPageDialog(int page)` 提供刷新、分享、保存等，刷新触发 `removeCache` + `forceRequest`。
 
-2. **统一页面提供与内存缓存：`app/src/main/java/com/hippo/lib/glgallery/GalleryProvider.java`**
-   - 持有 `ImageCache extends LruCache<Integer, ImageWrapper>`（L228–262）：
-     - 容量：`clamp(OSUtils.getTotalMemory() / 16, 32MB, 128MB)`。
-     - 计费：`sizeOf = width * height * 4`（按 ARGB_8888 字节数）。
-     - 过滤：动图（`value.getAnimated()`）不入缓存。
-     - 回收：被驱逐时在 `entryRemoved` 中调用 `oldValue.release()`。
-   - **单一汇流点**：`notifyPageSucceed(int index, Image image)`（L125–129）包装为 `ImageWrapper`、写入 `mImageCache`，并通过 `mGLRoot.addOnGLIdleListener(...)` 投递到 GL 线程回调 `Listener.onPageSucceed`。
-   - **请求流**：`request(index)` 先查 `mImageCache`，命中直接通知，未命中调用子类 `onRequest(index)`；离开可见/预载窗口时由 `SimpleAdapter.onUnbind` 调用 `cancelRequest(index)`。
+2. **统一页面提供、双缓存与增强拦截点：`app/src/main/java/com/hippo/lib/glgallery/GalleryProvider.java`**
+   - **统一汇流与热替换**：覆盖三种数据源，统一由 `notifyPageSucceed(int index, Image image)` 派发；离线超分区预超分产物走 `notifyPreEnhancedPageSucceed(index, image, modelId, scale)`，跳过 `maybeScheduleEnhance` 直接展示并显示角标。
+   - **双内存缓存**：
+     - `mImageCache`（LRU）：开启增强时动态扩展至 `clamp(totalMem / 16, 48MB, min(appMax / 4, 256MB))`；仍过滤动图（`!value.getAnimated()`）以避免巨型动图驻留 LRU，回收时 `entryRemoved` 调用 `release()`。
+     - `mOriginCache`（旁路缓存，`16~24 MB` LRU）：保留近期非降采样静态原图 `ImageWrapper`，供阅读内切模型 A → B 或关开关零等待回切并防止 2× 叠加 4×（动画通过 `mDisplayedPages` 状态追踪实现切模型/回切）。
+   - **引用计数与并发保护**：投递增强前先 `origWrapper.obtain()` 再入缓存；`NotifyTask`（`TYPE_SUCCEED` / `TYPE_ENHANCED` / `TYPE_REFRESH_BOUND`）入队前 `obtain()`、`onGLIdle` `finally` 或 `stop()` 取消时 `release()`；维护 `mEnhanceGeneration`（切配置/关页即作废旧任务）与向后预超分 `scheduleLookaheadPreEnhance()`（仅读磁盘已有静态与动图原图，结果落盘 `EnhanceDiskCache`，不向 `mImageCache` 塞入视口外大位图或动图对象）。
 
-3. **三大子类与解码线程**
-   - `EhGalleryProvider.java` → 委托 `SpiderQueen.java`（L1811 `SpiderDecoder`，2 条后台解码线程 `DECODE_THREAD_NUM = 2`，解码 `Image.decode((FileInputStream) is, false)`，支持网络预载 `mPreloadNumber`）。
-   - `DirGalleryProvider.java` → 单后台线程（L228 `Image.decode((FileInputStream) is, false)`）。
-   - `ArchiveGalleryProvider.java` → 解压线程 + 解码线程（L277 `Image.decode(BitmapDrawable.createFromStream(stream, null), false)`）。
+3. **三大数据源子类**
+   - `EhGalleryProvider.java` → `SpiderQueen`（`DECODE_THREAD_NUM = 2`，解码 `Image.decode((FileInputStream) is, false)`，支持 `mPreloadNumber` 网络预载与磁盘预超分回调 `onGalleryDataReady`）。
+   - `DirGalleryProvider.java` → 后台读取本地目录；若目录含 `enhance_meta.json`，按页解析 `PageEnhanceMeta` 直接以原分辨率解码静态 WebP（`inScaled = false`）或动图（`Image.decodeAnimatedPreScaled`）并调用 `notifyPreEnhancedPageSucceed`，实现零在线 NPU 重算。
+   - `ArchiveGalleryProvider.java` → `A7ZipArchive` 解压解码；对压缩包内 GIF / Animated WebP 通过 `Image.decodeAnimatedSourceBytes(bytes)` 保留原生多帧播放与超分支持。
 
-4. **图像对象与已知细节：`app/src/main/java/com/hippo/lib/image/Image.kt`**
-   - Android 9+ 使用 `ImageDecoder.decodeDrawable`，`hardware = false` 强制 `ALLOCATOR_SOFTWARE`（因 `glgallery` 需通过 `AndroidBitmap_lockPixels` 拷贝像素到 OpenGL 纹理）。
-   - **自带降采样逻辑（L43–66）**：单文件 > 10MB 或宽高均大于屏幕分辨率时设置 `targetSampleSize`。小图/常规漫画页（宽或高 ≤ 屏幕尺寸）`sampleSize = 1`，保留原始分辨率。
-   - **已有工厂方法**：`Image.create(bitmap: Bitmap): Image?`（L280）可直接用任意软件 `Bitmap` 构造 `Image` 对象。
-   - **⚠️ 源码隐患（必须注意）**：
-     - L126 `val isRecycled = mObtainedDrawable == null` 是**构造时求值一次的只读字段**，而非动态 getter（`get() = mObtainedDrawable == null`），导致 `recycle()` 后 `image.isRecycled` 仍返回 `false`。
-     - L171 `fun release()` 内条件写反为 `if (mReferences <= 0 && isRecycled) recycle()`，导致引用计数归零时未回收已释放引用对象（需改为 `!isRecycled`）。
-     - L33 构造参数 `val release: () -> Unit? = {}` 与 L169 成员函数 `fun release()` 同名遮蔽，致使 L145 `recycle()` 末尾的 `release()` 调用命中成员函数而非外部释放回调（需重命名构造回调参数）。
-     - 在图像增强异步读取 Bitmap 时，必须一并修复上述三处缺陷并增加像素读取与 `recycle()` 之间的 `@Synchronized` 互斥保护，防止使用已回收 `Bitmap` 崩溃。
+4. **图像对象与 Native 动图播放器：`app/src/main/java/com/hippo/lib/image/Image.kt`**
+   - **生命周期与安全修复（已完成）**：
+     - `isRecycled` 已重构为动态计算属性（`mNativeAnimPlayer == null && mObtainedDrawable == null`）；
+     - `release()` 修正为 `!isRecycled` 时回收，`onRelease` 回调参数重命名消除同名遮蔽；
+     - 新增 `wasDownsampled: Boolean`（记录降采样，避免已降采样超大图浪费 NPU）与 `@Synchronized withSoftwareBitmap(...)` 锁保护。
+   - **动静图差异化容器阈值与原生播放器接入**：
+     - 动图源容器字节上限放宽至 `ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES = 64 MiB`，静态图保持 `10 MiB`（`MAX_UNSCALED_SOURCE_BYTES`）。
+     - 未降采样 GIF / Animated WebP 与 `decodeAnimatedPreScaled(bytes)` 优先通过 `NativeAnimBridge.openAnimPlayer(bytes)` 打开 C++ 双缓冲 `AnimPlayerSession`（失败时自动回退 Android `ImageDecoder` / `AnimatedImageDrawable`）；`Drawable` 兜底路径新增 `prepareFrameForRender()` 使每脏帧仅 `Canvas.draw` 一次并把默认轮询间隔从 `10 ms` 调优至 `33 ms`。
 
-5. **GL 渲染与布局管理**
-   - `SimpleAdapter.java`：`onBind` 调用 `mProvider.request(index)`，`onUnbind` 调用 `mProvider.cancelRequest(index)`，`onPageSucceed` 创建 `ImageTexture`、加入 `ImageTexture.Uploader` 并调用 `page.setImage(imageTexture)`。
-   - `ImageTexture.java`：将图像按 512×512（Large）或 256×256（Small）切分为 OpenGL Tile 纹理；`Uploader` 在 `onGLIdle` 中每帧最多花 `4ms`（`UPLOAD_TILE_LIMIT`）渐进上传纹理块。
-   - `ImageView.java`（`com.hippo.lib.glgallery.ImageView`）：
-     - `setImageTexture(ImageTexture)`（L189–230）会启动 300ms `AlphaAnimation(0 → 1)`、置位 `mScaleOffsetDirty = true`（重置用户缩放和平移）、并在宽高变化时触发 `requestLayout()`。
-     - `onMeasure`（L113–149）仅依赖宽高比 `ratio = mTextureWidth / mTextureHeight`。因此 2× 放大保持宽高比不变时，测量尺寸理论上完全一致。
-   - `PagerLayoutManager.java`：同时维护 `mPrevious`、`mCurrent`、`mNext` 3 页。
-   - `ScrollLayoutManager.java`：维护可见屏上下各 `RESERVATION = 1.0f` 屏缓冲页面。
+5. **GL 渲染、单纹理直传与原地热替换**
+   - `GLES20Canvas.java`：使用预乘混合 `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`；构造时查询 `GLES20.GL_MAX_TEXTURE_SIZE` 并同步至 `ImageTexture.updateMaxGlTextureSize(...)`。
+   - `ImageTexture.java`：
+     - 静态图与未走 Native 播放器的图保持 512×512 (`TILE_LARGE`) / 256×256 (`TILE_SMALL`) 分块切片上传（`UPLOAD_TILE_LIMIT = 4ms`）。
+     - `image.hasNativeAnimPlayer()` 且宽高 `<= sMaxGlTextureSize` 时启用无边框整图单纹理 `TILE_FULL = 2`（消除 4× 大动图跨 Tile 交错撕裂；注意 `image.c` `nativeTexImage` 对非 NativeAnim 路径仍有 `width * height > 512 * 512` 拦截，故 `TILE_FULL` 严格限定为 `hasNativeAnimPlayer()`）；`Tile.free()` 对 `TILE_FULL` 直接 `super.recycle()` 不入 Tile 池。
+     - `AnimateRunnable.doRun()` 对 Native 播放器执行“预解码下一帧 `prepareNextAnimFrame()` → 基于绝对 PTS 截止时间 sleep → 原位指针交换 `publishAnimFrame()`”；`syncFrame()` 期间调 `prepareFrameForRender()` 保证 `Drawable` 兜底路径多 Tile 共享同一帧快照。
+   - `SimpleAdapter.java` / `GalleryPageView.java`：`onPageEnhanced` 托管 `mPendingEnhancedTexture` 完成后台 GL 上传后原地替换；`unbind`/`onDestroy` 自动清理未上传纹理。
+   - `ImageView.java` (`com.hippo.lib.glgallery.ImageView`)：`replaceImageTextureInPlace` 保持屏幕区域 `mDst` 不变、按 `oldW / newW` 折算 `mScale` 并同步 `PagerLayoutManager`（`SCALE_MIN = 0.02f`），不重播/打断淡入动画，同宽高比不触发 `requestLayout()`。
 
-6. **原生 JNI 层：`app/src/main/cpp/image.c` & `Native.kt`**
-   - `Native.initialize()` 在 `EhApplication.onCreate()` 加载 `libehviewer.so`。
-   - `image.c` 通过 `AndroidBitmap_lockPixels` + 静态 1MB `tile_buffer`（512×512×4）拷贝像素并调用 `glTexImage2D` / `glTexSubImage2D`。
+6. **端侧超分与原生编解码核心**
+   - `app/src/main/java/com/hippo/ehviewer/enhance/`：共 17 个 Kotlin 核心类（`EnhanceConfig`/`ImageSizeGuard`、`EnhanceModelSpec`、`EnhanceModelRegistry`、`OrtQnnUpscaler`、`TilePlan`、`NativeTileBridge`、`NativeAnimBridge`、`QnnRuntimeEnv`、`EnhanceScheduler`、`EnhanceDiskCache`、`AnimatedImageDetector`、`AnimatedPageUpscaler`、`TemporalFrameAnalyzer`、`EnhanceDiagnostics`、`EnhanceBackend`、`EnhanceLog`、`ImageEnhanceManager`）及 `enhance/offline/` 3 个离线批处理类（`OfflineEnhanceRecord`、`OfflineEnhanceManager`、`OfflineEnhanceService`）。
+   - `app/src/main/cpp/sr_tile.cpp`：Direct `ByteBuffer` RGBA8888↔NCHW FP32、`32px` 对称双条带线性融合与 `nativeBlendPartialGridTile` / `nativeBlendRoiToBitmap` 2D 单位分解局部网格融合。
+   - `app/src/main/cpp/sr_anim.cpp`（`-O3` 编译，复用 `gif/dgif_lib.c` + `libwebp`）：共享 `RawAnimStreamState` 流式解码器、增量区域 `WebPPicture` 编码器（`>=1080p` 收紧 `kmin=7, kmax=12` 及不透明自动关 `alpha_compression`）、以及零拷贝双缓冲 `AnimPlayerCtx` + `[dirtyY0, dirtyY1)` `glTexSubImage2D` 局部上传与帧率/耗时统计日志（tag `SrAnimBridge`）。
+
+7. **离线批量超分与侧边栏「超分区」**
+   - 下载页批处理：`ui/scene/download/part/DownloadBatchActions.kt`（长按多选 `fab_enhance` 发起批处理，弹窗支持配置倍率/模型、「暂停」与后台运行）。
+   - 超分区 UI：`ui/scene/enhance/OfflineEnhanceScene.kt`、`OfflineEnhanceAdapter.kt`（导航菜单 `@id/nav_enhanced`，支持单卡暂停/继续、已生成 `>= 1` 页即单击阅读、长按多选 `FabLayout` 全选/继续/暂停/隔离删除 `ehviewer_enhanced/` 产物而不触碰原图）。
+
+8. **应用内版本更新链路**
+   - `app/src/main/java/com/hippo/util/AppHelper.kt`（`compareVersion` 支持 `-enhance.N` 等后缀解析）、`updater/AppUpdater.kt`、`ui/dialog/UpdateDialog.kt`、`feedauthor/update.json`、`res/values/arrays.xml`（`R.array.update_metadata` 指向 `Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced`）。
 
 ---
 
-## 3. 设置与存储体系
+## 3. 设置与存储目录地图
 
-- **配置持久化**：`app/src/main/java/com/hippo/ehviewer/Settings.java`（基于 `PreferenceManager.getDefaultSharedPreferences`），所有读写方法采用静态 `getXxx()` / `putXxx()` 风格。
-- **阅读设置页**：`app/src/main/java/com/hippo/ehviewer/ui/fragment/ReadFragment.java` + `app/src/main/res/xml/read_settings.xml`（参考近期新增的 `ReadingRefreshRate.java` 与 `reading_refresh_rate` 接入方式）。
-- **应用目录管理**：`app/src/main/java/com/hippo/ehviewer/AppConfig.java` 提供 `getFilesDir(name)`（私有持久目录）与 `getTempDir()`（缓存目录）。
-- **应用生命周期与内存回收**：`EhApplication.java`（`onCreate()` 初始化、`onTrimMemory(int level)` 在 `TRIM_MEMORY_RUNNING_LOW` 以上释放缓存）。
+- **持久化配置 (`app/src/main/java/com/hippo/ehviewer/Settings.java` & `ReadFragment.java` / `res/xml/read_settings.xml`)**：
+  - `image_enhance_enabled`（`boolean`, 默认 `false`）
+  - `image_enhance_scale_mode`（`String`: `"auto"` / `"2"` / `"3"` / `"4"`, 默认 `"auto"`）
+  - `image_enhance_model_id`（`String`, 默认 `"animevideo_v3"`）
+  - `image_enhance_anim_model_id`（`String`, 默认 `"animejanai_ultracompact"`）
+  - `image_enhance_show_badge`（`boolean`, 默认 `true`）
+  - `image_enhance_show_badge_model`（`boolean`, 默认 `false`）
+  - `image_enhance_perf_mode`（`String`: `"burst"` / `"balanced"`, 默认 `"burst"`）
+  - `image_enhance_skip_high_res_threshold`（`String` via `getIntFromStr`/`putIntToStr`: `"0"` / `"1080"` / `"1440"`, 默认 `"0"`）
+  - `image_enhance_preload_count`（`String` via `getIntFromStr`/`putIntToStr`: `0..50`, 默认 `"5"`）
+- **应用目录**：
+  - `context.filesDir/enhance_models/{builtin,custom}/`：按需解压的内置 `.onnx` 模型、SAF 导入外部 `.onnx` 及 `custom_models.json`。
+  - `context.noBackupFilesDir/enhance_qnn_cache/`：端侧 QNN HTP 在线编译 `EPContext` 缓存（`{cacheKey}_ctx.onnx` + 外部 `.bin`）。
+  - `context.cacheDir/image_enhance/`：`EnhanceDiskCache` 磁盘缓存（Key `v2|{galleryKey}|p={index}|m={modelId}|s={scale}`，容量 `clamp(readCacheSize * 2, 320 MB, 1024 MB)`）。
+  - `context.filesDir/offline_enhance/index.json`：离线批量超分持久化队列与任务状态索引。
+  - `<DownloadLocation>/ehviewer_enhanced/<gid>_<sanitizedTitle>/`：离线超分隔离产物（`%08d.webp`、`.thumb`、`enhance_meta.json`），与原始下载目录完全隔离。

@@ -172,6 +172,47 @@ class AnimatedPageUpscalerTest {
         assertEquals(1, calls.get())
     }
 
+    @Test
+    fun upscalesHighFrameCountAnimationWithoutFrameCapSkip() {
+        val width = 16
+        val height = 16
+        val frameCount = 300
+        val gifBytes = buildSyntheticGifHeader(width, height, frameCount)
+        val calls = AtomicInteger(0)
+        val outcome = AnimatedPageUpscaler.upscale(
+            sourceBytes = gifBytes,
+            defaultModelId = "animevideo_v3_x2",
+            checkSourceDownsample = true,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            evaluateGuard = { w, h, fc, downsampled ->
+                ImageSizeGuard.evaluate(
+                    config = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+                    width = w,
+                    height = h,
+                    animated = true,
+                    wasDownsampled = downsampled,
+                    maxCacheBytes = 64L * 1024L * 1024L,
+                    frameCount = fc,
+                )
+            },
+            upscaleFrameSync = { srcBmp, _ ->
+                calls.incrementAndGet()
+                val out = Bitmap.createBitmap(srcBmp.width * 2, srcBmp.height * 2, Bitmap.Config.ARGB_8888)
+                out.eraseColor(srcBmp.getPixel(0, 0))
+                UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 1L, 1, "animevideo_v3_x2")
+            },
+            isCancelled = { false },
+        )
+
+        assertTrue("Expected Success but got $outcome", outcome is AnimatedUpscaleOutcome.Success)
+        val success = outcome as AnimatedUpscaleOutcome.Success
+        assertEquals(frameCount, success.frameCount)
+        assertEquals(32, success.width)
+        assertEquals(32, success.height)
+        assertTrue(calls.get() > 0)
+    }
+
     private fun buildAnimContainer(width: Int, height: Int, frameColors: IntArray): ByteArray {
         val enc = NativeAnimBridge.openEncoder(width, height, 0)!!
         enc.use { session ->
@@ -187,7 +228,10 @@ class AnimatedPageUpscalerTest {
         }
     }
 
-    private fun buildThreeFrameGifHeader(width: Int, height: Int): ByteArray {
+    private fun buildThreeFrameGifHeader(width: Int, height: Int): ByteArray =
+        buildSyntheticGifHeader(width, height, frameCount = 3)
+
+    private fun buildSyntheticGifHeader(width: Int, height: Int, frameCount: Int): ByteArray {
         val out = ByteArrayOutputStream()
         out.write("GIF89a".toByteArray(Charsets.US_ASCII))
         out.write(
@@ -201,7 +245,7 @@ class AnimatedPageUpscalerTest {
                 0,
             ),
         )
-        repeat(3) {
+        repeat(frameCount) {
             out.write(0x2C)
             out.write(byteArrayOf(0, 0, 0, 0, 1, 0, 1, 0, 0x00))
             out.write(0x02)

@@ -18,6 +18,7 @@
 - 阅读器现有架构与源码地图：[`.agents/docs/ARCHITECTURE.md`](.agents/docs/ARCHITECTURE.md)
 - 2× NPU 在线图像增强完整设计方案：[`.agents/docs/DESIGN_IMAGE_ENHANCE_2X.md`](.agents/docs/DESIGN_IMAGE_ENHANCE_2X.md)
 - 分阶段实施计划与验收清单：[`.agents/docs/IMPLEMENTATION_PLAN.md`](.agents/docs/IMPLEMENTATION_PLAN.md)
+- 项目交接与开发发版手册：[`.agents/docs/HANDOFF.md`](.agents/docs/HANDOFF.md)
 
 ---
 
@@ -37,12 +38,12 @@
 ## 3. 代码库关键工程规范与防踩坑清单
 
 - **统一拦截层**：所有阅读源（在线 `EhGalleryProvider`、本地目录 `DirGalleryProvider`、压缩包 `ArchiveGalleryProvider`）均继承自 `com.hippo.lib.glgallery.GalleryProvider` 并汇流至 `notifyPageSucceed(int, Image)`。增强管线应从 `GalleryProvider` 统一接入，避免在三个 Provider 中重复拷贝逻辑。
-- **动图流式时序超分与 OOM 保护**：多帧动图（GIF / Animated WebP，含本地压缩包内动图流）与静态图遵循统一的倍率配置（含 2× 模型的 TwoPass2× 4× 路径）及 `preloadCount` 向后预超分策略；动图通过原生流式解码/编码（`sr_anim.cpp` 复用 `gif/dgif_lib.c` + `libwebp` 并以 `-O3` 编译持久 `WebPPicture` 增量区域编码）结合视频编码思想（`TemporalFrameAnalyzer`：`8×8` 格式自适应抗抖动块差分、`ReferenceFrameRing` `≤ 48 MiB` `K ≤ 4` 黄金+近期参考环、`GME` 整数平移补偿、跨缝单块动态 `ROI` 及 `sr_tile.cpp` 2D 单位分解局部网格融合），输出增强版 Animated WebP 写入 `EnhanceDiskCache`（多帧容器字节上限 `MAX_ANIMATED_SOURCE_BYTES = 64 MiB` 与静态 `10 MiB` `MAX_UNSCALED_SOURCE_BYTES` 分离，同时受单帧 `64 MB` / `8192px`、`MAX_ANIMATED_FRAMES = 180` 及累计输出像素 `240M` 防线保护）。`GalleryProvider.ImageCache` 必须落实源图尺寸/像素安全阈值，防止放大后单页膨胀引发频繁驱逐或 OOM。
+- **动图流式时序超分与无撕裂播放**：多帧动图（GIF / Animated WebP，含本地压缩包内动图流）与静态图遵循统一的倍率配置（含 2× 模型的 TwoPass2× 4× 路径）及 `preloadCount` 向后预超分策略；超分推理与渲染均采用 **`O(1)` 帧内存流式处理**（不限总帧数与累计输出像素）：通过原生流式解码/编码（`sr_anim.cpp` 复用 `gif/dgif_lib.c` 按帧流式读取（不再调用 `DGifSlurp` 全量驻留）+ `libwebp` 并以 `-O3` 编译持久 `WebPPicture` 增量区域编码，`>= 1920×1080` 收紧关键帧 GOP `kmin=7, kmax=12` 且全不透明关闭 `alpha_compression`）结合视频编码思想（`TemporalFrameAnalyzer`：`8×8` 格式自适应抗抖动块差分、`ReferenceFrameRing` `≤ 48 MiB` `K ≤ 4` 黄金+近期参考环、`GME` 整数平移补偿、跨缝单块动态 `ROI` 及 `sr_tile.cpp` 2D 单位分解局部网格融合），写入 `EnhanceDiskCache`（`MAX_ANIMATED_SOURCE_BYTES = 64 MiB` 与静态 `10 MiB` 分离，单帧仍受 `64 MB` / `8192px` 空间防 OOM 边界约束）。渲染播放侧通过 `NativeAnimBridge.openAnimPlayer` 接入 Native 双缓冲 `AnimPlayerCtx`（`MODE_rgbA` 预乘以匹配 `GLES20Canvas` `GL_ONE, GL_ONE_MINUS_SRC_ALPHA`）与 `ImageTexture` 整图单纹理 `TILE_FULL`（严格限定 `image.hasNativeAnimPlayer()` 且宽高 `<= GL_MAX_TEXTURE_SIZE`，因 `image.c` `nativeTexImage` 限制 `<= 512×512`，`TILE_FULL` 回收时直接 `super.recycle()` 不入池）、绝对 PTS 调度及 `[dirtyY0, dirtyY1)` 连续脏行带 `glTexSubImage2D` 局部上传；兜底 `Drawable` 路径每脏帧仅经 `prepareFrameForRender()` 绘制一次且默认间隔 `33 ms`。`GalleryProvider.ImageCache` 必须落实源图尺寸/像素安全阈值，防止放大后单页膨胀引发频繁驱逐或 OOM。
 - **GL 原地替换不得重置阅读状态**：`ImageView.setImageTexture()` 默认会触发 300ms 淡入动画并重置 `mScaleOffsetDirty`（清空用户缩放与偏移）。热替换增强图必须走专用的原地替换路径，保持屏幕显示区域 `mDst` 不变。
 - **16KB 页对齐**：任何新增 C/C++ 代码编入 `libehviewer.so` 或新增 `.so` 均须保留 `-Wl,-z,max-page-size=16384`，并核查第三方 AAR 内的 native 库对齐情况。
 - **Native 打包与 ABI 策略**：本 fork 仅构建 **`arm64-v8a`**（修改 `app/build.gradle` 的 `abiFilters "arm64-v8a"`），以匹配骁龙 8 Elite 与 QNN HTP 64 位原生库；运行时仍须按 `QNN HTP (NPU) → QNN GPU → ORT CPU` 降级兼容非高通 arm64 设备，且需注入 `ADSP_LIBRARY_PATH` 并保障原生库落盘可读。
 - **内置与外置模型**：APK 默认内置 7 大模型家族共 12 个轻量/高画质 `.onnx` 模型（`AnimeVideo v3` 2×/3×/4×、`Real-CUGAN 保守版` 2×/3×/4×、`APISR RRDB` 2×/4×、`Real-ESRGAN Anime 6B` 4×、`AnimeJaNai Compact / UltraCompact / SuperUltraCompact` 2×），并支持通过 SAF 导入外部标准静态 Shape `.onnx`。
-- **离线批量超分与超分区隔离**：`OfflineEnhanceManager` / `OfflineEnhanceService` 将离线超分产物与 `enhance_meta.json` 写入下载目录下的 `ehviewer_enhanced/` 子目录；阅读与删除产物均严禁修改或误删原始下载画廊与原图文件。
+- **离线批量超分与超分区隔离**：`OfflineEnhanceManager` / `OfflineEnhanceService` 将离线超分产物、`.thumb` 与 `enhance_meta.json` 写入下载目录下的 `ehviewer_enhanced/` 子目录；支持 `PAUSED` 真暂停、逐页检查点断点续跑（`executeCheckpointedPageLoop`）、已生成 `>= 1` 页即可单击零重算直读，以及 `OfflineEnhanceScene` 对齐下载页的长按多选 `FabLayout`（全选 / 继续 / 暂停 / 隔离删除）。阅读与删除产物均严禁修改或误删原始下载画廊与原图文件。
 - **高清原图默认策略**：默认开启 **智能自适应（`auto`）** 并按防 OOM 像素硬上限自动选择或降级倍率；设置页同时提供可选的 `短边 ≥ 1080px / 1440px 自动跳过` 省电档位。
 - **本地化资源**：默认 `app/src/main/res/values/strings.xml` 为英文，`values-zh-rCN/strings.xml` 为简体中文，新增文案至少同步维护这两份文件。
 - **保护既有功能**：不得修改下载保存原图（`GalleryProvider2.save`）、Cookie/代理、爬虫解析、数据库 Schema 等无关模块。
