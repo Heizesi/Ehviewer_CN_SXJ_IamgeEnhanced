@@ -2647,4 +2647,833 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeCopyBitmapRegion(
     return JNI_TRUE;
 }
 
+namespace {
+
+inline int median3Int(int a, int b, int c) {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return b;
+}
+
+bool isSubBlockCleanAtShift(
+        const uint8_t *curBase,
+        uint32_t curStride,
+        const uint8_t *refBase,
+        uint32_t refStride,
+        const uint8_t *curYPlane,
+        int w,
+        int x0,
+        int y0,
+        int x1,
+        int y1,
+        int dx,
+        int dy,
+        bool isGif) {
+    int minY = 255;
+    int maxY = 0;
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t *yr = curYPlane + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = x0; x < x1; ++x) {
+            const int v = yr[x];
+            if (v < minY) minY = v;
+            if (v > maxY) maxY = v;
+        }
+    }
+    const bool sharpStroke = (dx != 0 || dy != 0) && ((maxY - minY) >= 48);
+    const int peakHard = sharpStroke ? (isGif ? 22 : 12) : (isGif ? 28 : 16);
+    const int peakSoft = sharpStroke ? (isGif ? 14 : 8) : (isGif ? 18 : 10);
+    const float tighten = sharpStroke ? 0.75f : 1.0f;
+    const float quadMaxThresh = (isGif ? 9.0f : 5.2f) * tighten;
+    const float quadMeanThresh = (isGif ? 3.2f : 1.8f) * tighten;
+
+    int softPeakCount = 0;
+    int quadCount = 0;
+    float sumQuadDiff = 0.0f;
+    float maxQuadDiff = 0.0f;
+
+    for (int qy = y0; qy < y1; qy += 2) {
+        const int qy1 = std::min(y1, qy + 2);
+        for (int qx = x0; qx < x1; qx += 2) {
+            const int qx1 = std::min(x1, qx + 2);
+            int sumDR = 0;
+            int sumDG = 0;
+            int sumDB = 0;
+            int validCount = 0;
+
+            for (int py = qy; py < qy1; ++py) {
+                const uint8_t *cRow = curBase + static_cast<size_t>(py) * curStride;
+                const uint8_t *rRow = refBase + static_cast<size_t>(py - dy) * refStride;
+                for (int px = qx; px < qx1; ++px) {
+                    const uint8_t *cp = cRow + static_cast<size_t>(px) * 4U;
+                    const uint8_t *rp = rRow + static_cast<size_t>(px - dx) * 4U;
+                    const int ca = cp[3];
+                    const int ra = rp[3];
+                    if (ca == 0 && ra == 0) {
+                        continue;
+                    }
+                    if (std::abs(ca - ra) >= 2) {
+                        return false;
+                    }
+                    const int dr = static_cast<int>(cp[0]) - static_cast<int>(rp[0]);
+                    const int dg = static_cast<int>(cp[1]) - static_cast<int>(rp[1]);
+                    const int db = static_cast<int>(cp[2]) - static_cast<int>(rp[2]);
+                    const int pxMax = std::max(std::abs(dr), std::max(std::abs(dg), std::abs(db)));
+                    if (pxMax >= peakHard) {
+                        return false;
+                    }
+                    if (pxMax >= peakSoft && ++softPeakCount >= 2) {
+                        return false;
+                    }
+                    sumDR += dr;
+                    sumDG += dg;
+                    sumDB += db;
+                    validCount++;
+                }
+            }
+            if (validCount > 0) {
+                const float invV = 1.0f / static_cast<float>(validCount);
+                const float qR = static_cast<float>(std::abs(sumDR)) * invV;
+                const float qG = static_cast<float>(std::abs(sumDG)) * invV;
+                const float qB = static_cast<float>(std::abs(sumDB)) * invV;
+                const float qDiff = std::max(qR, std::max(qG, qB));
+                maxQuadDiff = std::max(maxQuadDiff, qDiff);
+                sumQuadDiff += qDiff;
+                quadCount++;
+            }
+        }
+    }
+
+    if (quadCount > 0) {
+        const float meanQuad = sumQuadDiff / static_cast<float>(quadCount);
+        if (maxQuadDiff >= quadMaxThresh || meanQuad >= quadMeanThresh) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateBlockMotion(
+        JNIEnv *env,
+        jclass,
+        jobject curBitmap,
+        jobject refBitmap,
+        jint format,
+        jint maxShift,
+        jbyteArray zeroDiffDirtyBlocks,
+        jbyteArray warpChainAges,
+        jshortArray outMvX,
+        jshortArray outMvY,
+        jbyteArray outWarpedMbMask,
+        jbyteArray outResidualDirty8x8,
+        jintArray outStats) {
+    if (zeroDiffDirtyBlocks == nullptr || outMvX == nullptr || outMvY == nullptr ||
+        outWarpedMbMask == nullptr || outResidualDirty8x8 == nullptr || outStats == nullptr) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo curInfo{};
+    AndroidBitmapInfo refInfo{};
+    void *curPixels = nullptr;
+    void *refPixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, curBitmap, &curInfo, &curPixels)) {
+        return JNI_FALSE;
+    }
+    if (!lockReadableRgbaBitmap(env, refBitmap, &refInfo, &refPixels)) {
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    const int w = static_cast<int>(curInfo.width);
+    const int h = static_cast<int>(curInfo.height);
+    const int bw = (w + 7) / 8;
+    const int bh = (h + 7) / 8;
+    const int total8 = bw * bh;
+    const int mbW = (w + 15) / 16;
+    const int mbH = (h + 15) / 16;
+    const int totalMb = mbW * mbH;
+
+    if (static_cast<int>(refInfo.width) != w || static_cast<int>(refInfo.height) != h ||
+        env->GetArrayLength(zeroDiffDirtyBlocks) < total8 ||
+        env->GetArrayLength(outResidualDirty8x8) < total8 ||
+        env->GetArrayLength(outMvX) < totalMb ||
+        env->GetArrayLength(outMvY) < totalMb ||
+        env->GetArrayLength(outWarpedMbMask) < totalMb ||
+        env->GetArrayLength(outStats) < 10) {
+        AndroidBitmap_unlockPixels(env, refBitmap);
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    std::vector<int8_t> zeroDirty(static_cast<size_t>(total8), 0);
+    env->GetByteArrayRegion(zeroDiffDirtyBlocks, 0, total8, reinterpret_cast<jbyte *>(zeroDirty.data()));
+    std::vector<uint8_t> ages(static_cast<size_t>(totalMb), 0U);
+    if (warpChainAges != nullptr && env->GetArrayLength(warpChainAges) >= totalMb) {
+        env->GetByteArrayRegion(warpChainAges, 0, totalMb, reinterpret_cast<jbyte *>(ages.data()));
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        AndroidBitmap_unlockPixels(env, refBitmap);
+        AndroidBitmap_unlockPixels(env, curBitmap);
+        return JNI_FALSE;
+    }
+
+    const int limit = std::clamp(static_cast<int>(maxShift), 4, 48);
+    const bool isGif = (format == 1);
+    const auto *curBase = static_cast<const uint8_t *>(curPixels);
+    const auto *refBase = static_cast<const uint8_t *>(refPixels);
+    const uint32_t curStride = curInfo.stride;
+    const uint32_t refStride = refInfo.stride;
+
+    const size_t pxCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uint8_t> curY(pxCount), curA(pxCount), refY(pxCount), refA(pxCount);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *cRow = curBase + static_cast<size_t>(y) * curStride;
+        const uint8_t *rRow = refBase + static_cast<size_t>(y) * refStride;
+        const size_t rOff = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const uint8_t *cp = cRow + static_cast<size_t>(x) * 4U;
+            const uint8_t *rp = rRow + static_cast<size_t>(x) * 4U;
+            curY[rOff + static_cast<size_t>(x)] = static_cast<uint8_t>(pixelLuma(cp));
+            curA[rOff + static_cast<size_t>(x)] = cp[3];
+            refY[rOff + static_cast<size_t>(x)] = static_cast<uint8_t>(pixelLuma(rp));
+            refA[rOff + static_cast<size_t>(x)] = rp[3];
+        }
+    }
+
+    std::vector<jshort> mvX(static_cast<size_t>(totalMb), 0);
+    std::vector<jshort> mvY(static_cast<size_t>(totalMb), 0);
+    // 0 = STATIC_CLEAN, 1 = WARP_HIT (mv != 0), 2 = RESIDUAL_DIRTY
+    std::vector<int8_t> mbState(static_cast<size_t>(totalMb), 0);
+    std::vector<int8_t> resDirty(static_cast<size_t>(total8), 0);
+
+    constexpr int kLdspOffsets[8][2] = {
+        {0, -2}, {1, -1}, {2, 0}, {1, 1},
+        {0, 2}, {-1, 1}, {-2, 0}, {-1, -1}
+    };
+    constexpr int kSdspOffsets[4][2] = {
+        {0, -1}, {1, 0}, {0, 1}, {-1, 0}
+    };
+    constexpr uint8_t kMaxWarpChainAge = 12U;
+
+    for (int mby = 0; mby < mbH; ++mby) {
+        const int y0 = mby * 16;
+        const int y1 = std::min(h, y0 + 16);
+        const int mbHPx = y1 - y0;
+        for (int mbx = 0; mbx < mbW; ++mbx) {
+            const int mbi = mby * mbW + mbx;
+            const int x0 = mbx * 16;
+            const int x1 = std::min(w, x0 + 16);
+            const int mbWPx = x1 - x0;
+
+            bool anySubDirtyAtZero = false;
+            for (int sy = 0; sy < 2; ++sy) {
+                const int by = mby * 2 + sy;
+                if (by >= bh) continue;
+                for (int sx = 0; sx < 2; ++sx) {
+                    const int bx = mbx * 2 + sx;
+                    if (bx >= bw) continue;
+                    if (zeroDirty[static_cast<size_t>(by * bw + bx)] != 0) {
+                        anySubDirtyAtZero = true;
+                    }
+                }
+            }
+
+            if (!anySubDirtyAtZero) {
+                mbState[static_cast<size_t>(mbi)] = 0;
+                continue;
+            }
+
+            // Force periodic refresh if this block has warped >= 12 consecutive times or sits on a tiny sliver.
+            if (ages[static_cast<size_t>(mbi)] >= kMaxWarpChainAge || mbWPx < 8 || mbHPx < 8) {
+                mbState[static_cast<size_t>(mbi)] = 2;
+                for (int sy = 0; sy < 2; ++sy) {
+                    const int by = mby * 2 + sy;
+                    if (by >= bh) continue;
+                    for (int sx = 0; sx < 2; ++sx) {
+                        const int bx = mbx * 2 + sx;
+                        if (bx >= bw) continue;
+                        resDirty[static_cast<size_t>(by * bw + bx)] =
+                                zeroDirty[static_cast<size_t>(by * bw + bx)];
+                    }
+                }
+                continue;
+            }
+
+            const int minDx = std::max(-limit, x1 - w);
+            const int maxDx = std::min(limit, x0);
+            const int minDy = std::max(-limit, y1 - h);
+            const int maxDy = std::min(limit, y0);
+
+            auto blockSad = [&](int dx, int dy, uint32_t cutoff) -> uint32_t {
+                uint32_t sad = 0U;
+                for (int y = y0; y < y1; ++y) {
+                    const size_t cOff = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x0);
+                    const size_t rOff = static_cast<size_t>(y - dy) * static_cast<size_t>(w) + static_cast<size_t>(x0 - dx);
+#if defined(__aarch64__)
+                    if (mbWPx == 16) {
+                        const uint8x16_t cy = vld1q_u8(curY.data() + cOff);
+                        const uint8x16_t ry = vld1q_u8(refY.data() + rOff);
+                        const uint8x16_t ca = vld1q_u8(curA.data() + cOff);
+                        const uint8x16_t ra = vld1q_u8(refA.data() + rOff);
+                        sad += vaddlvq_u8(vabdq_u8(cy, ry)) + vaddlvq_u8(vabdq_u8(ca, ra));
+                        if (sad >= cutoff) return sad;
+                        continue;
+                    }
+#endif
+                    for (int lx = 0; lx < mbWPx; ++lx) {
+                        sad += static_cast<uint32_t>(
+                                std::abs(static_cast<int>(curY[cOff + lx]) - static_cast<int>(refY[rOff + lx])) +
+                                std::abs(static_cast<int>(curA[cOff + lx]) - static_cast<int>(refA[rOff + lx])));
+                    }
+                    if (sad >= cutoff) return sad;
+                }
+                return sad;
+            };
+
+            int bestDx = 0;
+            int bestDy = 0;
+            uint32_t bestSad = blockSad(0, 0, std::numeric_limits<uint32_t>::max());
+
+            auto tryCand = [&](int rawDx, int rawDy) {
+                const int dx = std::clamp(rawDx, minDx, maxDx);
+                const int dy = std::clamp(rawDy, minDy, maxDy);
+                const uint32_t s = blockSad(dx, dy, bestSad);
+                if (s < bestSad ||
+                    (s == bestSad && (std::abs(dx) + std::abs(dy)) < (std::abs(bestDx) + std::abs(bestDy)))) {
+                    bestSad = s;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            };
+
+            if (mbx > 0) {
+                tryCand(mvX[static_cast<size_t>(mbi - 1)], mvY[static_cast<size_t>(mbi - 1)]);
+            }
+            if (mby > 0) {
+                tryCand(mvX[static_cast<size_t>(mbi - mbW)], mvY[static_cast<size_t>(mbi - mbW)]);
+                if (mbx > 0) {
+                    const int trIdx = (mbx + 1 < mbW) ? (mbi - mbW + 1) : (mbi - mbW);
+                    const int medX = median3Int(
+                            mvX[static_cast<size_t>(mbi - 1)],
+                            mvX[static_cast<size_t>(mbi - mbW)],
+                            mvX[static_cast<size_t>(trIdx)]);
+                    const int medY = median3Int(
+                            mvY[static_cast<size_t>(mbi - 1)],
+                            mvY[static_cast<size_t>(mbi - mbW)],
+                            mvY[static_cast<size_t>(trIdx)]);
+                    tryCand(medX, medY);
+                }
+            }
+
+            // Logarithmic coarse seed probes (±16, ±8, ±4) prevent trapping in local minima on fine line-art/textures
+            constexpr int kCoarseSeeds[16][2] = {
+                {8, 0}, {-8, 0}, {0, 8}, {0, -8},
+                {8, 8}, {-8, 8}, {8, -8}, {-8, -8},
+                {16, 0}, {-16, 0}, {0, 16}, {0, -16},
+                {16, 16}, {-16, 16}, {16, -16}, {-16, -16}
+            };
+            for (const auto &seed : kCoarseSeeds) {
+                if (bestSad == 0U) break;
+                const int nx = seed[0];
+                const int ny = seed[1];
+                if (nx < minDx || nx > maxDx || ny < minDy || ny > maxDy) continue;
+                tryCand(nx, ny);
+            }
+            if (bestSad > 0U) {
+                const int cx4 = bestDx;
+                const int cy4 = bestDy;
+                constexpr int kStep4[8][2] = {
+                    {4, 0}, {-4, 0}, {0, 4}, {0, -4},
+                    {4, 4}, {-4, 4}, {4, -4}, {-4, -4}
+                };
+                for (const auto &s4 : kStep4) {
+                    const int nx = cx4 + s4[0];
+                    const int ny = cy4 + s4[1];
+                    if (nx < minDx || nx > maxDx || ny < minDy || ny > maxDy) continue;
+                    tryCand(nx, ny);
+                }
+            }
+
+            // Large Diamond Search (up to 8 rounds)
+            for (int iter = 0; iter < 8 && bestSad > 0U; ++iter) {
+                const int cx = bestDx;
+                const int cy = bestDy;
+                for (const auto &off : kLdspOffsets) {
+                    const int nx = cx + off[0];
+                    const int ny = cy + off[1];
+                    if (nx < minDx || nx > maxDx || ny < minDy || ny > maxDy) continue;
+                    const uint32_t s = blockSad(nx, ny, bestSad);
+                    if (s < bestSad) {
+                        bestSad = s;
+                        bestDx = nx;
+                        bestDy = ny;
+                    }
+                }
+                if (bestDx == cx && bestDy == cy) {
+                    break;
+                }
+            }
+
+            // Small Diamond 1-pixel refinement
+            if (bestSad > 0U) {
+                const int cx = bestDx;
+                const int cy = bestDy;
+                for (const auto &off : kSdspOffsets) {
+                    const int nx = cx + off[0];
+                    const int ny = cy + off[1];
+                    if (nx < minDx || nx > maxDx || ny < minDy || ny > maxDy) continue;
+                    const uint32_t s = blockSad(nx, ny, bestSad);
+                    if (s < bestSad) {
+                        bestSad = s;
+                        bestDx = nx;
+                        bestDy = ny;
+                    }
+                }
+            }
+
+            bool warpAccepted = (bestDx != 0 || bestDy != 0);
+            if (warpAccepted) {
+                for (int sy = 0; sy < 2 && warpAccepted; ++sy) {
+                    const int by = mby * 2 + sy;
+                    if (by >= bh) continue;
+                    const int sy0 = by * 8;
+                    const int sy1 = std::min(h, sy0 + 8);
+                    for (int sx = 0; sx < 2; ++sx) {
+                        const int bx = mbx * 2 + sx;
+                        if (bx >= bw) continue;
+                        const int sx0 = bx * 8;
+                        const int sx1 = std::min(w, sx0 + 8);
+                        if (!isSubBlockCleanAtShift(
+                                    curBase, curStride, refBase, refStride, curY.data(), w,
+                                    sx0, sy0, sx1, sy1, bestDx, bestDy, isGif)) {
+                            warpAccepted = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (warpAccepted) {
+                mvX[static_cast<size_t>(mbi)] = static_cast<jshort>(bestDx);
+                mvY[static_cast<size_t>(mbi)] = static_cast<jshort>(bestDy);
+                mbState[static_cast<size_t>(mbi)] = 1;
+            } else {
+                mbState[static_cast<size_t>(mbi)] = 2;
+                for (int sy = 0; sy < 2; ++sy) {
+                    const int by = mby * 2 + sy;
+                    if (by >= bh) continue;
+                    for (int sx = 0; sx < 2; ++sx) {
+                        const int bx = mbx * 2 + sx;
+                        if (bx >= bw) continue;
+                        resDirty[static_cast<size_t>(by * bw + bx)] =
+                                zeroDirty[static_cast<size_t>(by * bw + bx)];
+                    }
+                }
+            }
+        }
+    }
+
+    int resCount = 0;
+    int minResX = w, minResY = h, maxResX = 0, maxResY = 0;
+    for (int by = 0; by < bh; ++by) {
+        for (int bx = 0; bx < bw; ++bx) {
+            if (resDirty[static_cast<size_t>(by * bw + bx)] != 0) {
+                resCount++;
+                minResX = std::min(minResX, bx * 8);
+                minResY = std::min(minResY, by * 8);
+                maxResX = std::max(maxResX, std::min(w, (bx + 1) * 8));
+                maxResY = std::max(maxResY, std::min(h, (by + 1) * 8));
+            }
+        }
+    }
+
+    int nonZeroWarpCount = 0;
+    int warpMinX = w, warpMinY = h, warpMaxX = 0, warpMaxY = 0;
+    for (int mby = 0; mby < mbH; ++mby) {
+        for (int mbx = 0; mbx < mbW; ++mbx) {
+            const size_t mbi = static_cast<size_t>(mby * mbW + mbx);
+            if (mbState[mbi] == 1) {
+                nonZeroWarpCount++;
+                warpMinX = std::min(warpMinX, std::max(0, mbx * 16 - 4));
+                warpMinY = std::min(warpMinY, std::max(0, mby * 16 - 4));
+                warpMaxX = std::max(warpMaxX, std::min(w, (mbx + 1) * 16 + 4));
+                warpMaxY = std::max(warpMaxY, std::min(h, (mby + 1) * 16 + 4));
+            }
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, refBitmap);
+    AndroidBitmap_unlockPixels(env, curBitmap);
+
+    env->SetShortArrayRegion(outMvX, 0, totalMb, mvX.data());
+    env->SetShortArrayRegion(outMvY, 0, totalMb, mvY.data());
+    env->SetByteArrayRegion(
+            outWarpedMbMask, 0, totalMb, reinterpret_cast<const jbyte *>(mbState.data()));
+    env->SetByteArrayRegion(
+            outResidualDirty8x8, 0, total8, reinterpret_cast<const jbyte *>(resDirty.data()));
+
+    jint stats[10] = {
+        static_cast<jint>(resCount),
+        static_cast<jint>(resCount > 0 ? minResX : 0),
+        static_cast<jint>(resCount > 0 ? minResY : 0),
+        static_cast<jint>(resCount > 0 ? maxResX : 0),
+        static_cast<jint>(resCount > 0 ? maxResY : 0),
+        static_cast<jint>(nonZeroWarpCount),
+        static_cast<jint>(nonZeroWarpCount > 0 ? warpMinX : 0),
+        static_cast<jint>(nonZeroWarpCount > 0 ? warpMinY : 0),
+        static_cast<jint>(nonZeroWarpCount > 0 ? warpMaxX : 0),
+        static_cast<jint>(nonZeroWarpCount > 0 ? warpMaxY : 0),
+    };
+    env->SetIntArrayRegion(outStats, 0, 10, stats);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeApplyBlockMotionWarp(
+        JNIEnv *env,
+        jclass,
+        jobject baseAnchorBitmap,
+        jobject dstAnchorBitmap,
+        jobject baseRefOutBitmap,
+        jobject dstRefOutBitmap,
+        jint mbW,
+        jint mbH,
+        jint scale,
+        jshortArray mvXArr,
+        jshortArray mvYArr,
+        jbyteArray warpedMbMaskArr) {
+    if (mvXArr == nullptr || mvYArr == nullptr || warpedMbMaskArr == nullptr ||
+        mbW <= 0 || mbH <= 0 || scale < 2 || scale > 4) {
+        return JNI_FALSE;
+    }
+    const int totalMb = mbW * mbH;
+    if (env->GetArrayLength(mvXArr) < totalMb ||
+        env->GetArrayLength(mvYArr) < totalMb ||
+        env->GetArrayLength(warpedMbMaskArr) < totalMb) {
+        return JNI_FALSE;
+    }
+
+    std::vector<jshort> mvX(static_cast<size_t>(totalMb));
+    std::vector<jshort> mvY(static_cast<size_t>(totalMb));
+    std::vector<int8_t> state(static_cast<size_t>(totalMb));
+    env->GetShortArrayRegion(mvXArr, 0, totalMb, mvX.data());
+    env->GetShortArrayRegion(mvYArr, 0, totalMb, mvY.data());
+    env->GetByteArrayRegion(warpedMbMaskArr, 0, totalMb, reinterpret_cast<jbyte *>(state.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return JNI_FALSE;
+    }
+
+    // 1) Shift/copy baseAnchor -> dstAnchor in exact lockstep with refOut (zero generation drift).
+    {
+        const bool sameAnchor = env->IsSameObject(baseAnchorBitmap, dstAnchorBitmap) == JNI_TRUE;
+        AndroidBitmapInfo aSrcInfo{}, aDstInfo{};
+        void *aSrcPx = nullptr;
+        void *aDstPx = nullptr;
+        if (!lockReadableRgbaBitmap(env, baseAnchorBitmap, &aSrcInfo, &aSrcPx)) {
+            return JNI_FALSE;
+        }
+        if (!sameAnchor) {
+            if (!lockReadableRgbaBitmap(env, dstAnchorBitmap, &aDstInfo, &aDstPx)) {
+                AndroidBitmap_unlockPixels(env, baseAnchorBitmap);
+                return JNI_FALSE;
+            }
+        } else {
+            aDstInfo = aSrcInfo;
+            aDstPx = aSrcPx;
+        }
+
+        const int w = static_cast<int>(aSrcInfo.width);
+        const int h = static_cast<int>(aSrcInfo.height);
+        if (static_cast<int>(aDstInfo.width) != w || static_cast<int>(aDstInfo.height) != h) {
+            if (!sameAnchor) AndroidBitmap_unlockPixels(env, dstAnchorBitmap);
+            AndroidBitmap_unlockPixels(env, baseAnchorBitmap);
+            return JNI_FALSE;
+        }
+
+        std::vector<uint8_t> anchorCopy;
+        const uint8_t *srcAnchorBase = static_cast<const uint8_t *>(aSrcPx);
+        uint32_t srcAnchorStride = aSrcInfo.stride;
+        if (sameAnchor) {
+            srcAnchorStride = static_cast<uint32_t>(w) * 4U;
+            anchorCopy.resize(static_cast<size_t>(srcAnchorStride) * static_cast<size_t>(h));
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(
+                        anchorCopy.data() + static_cast<size_t>(y) * srcAnchorStride,
+                        static_cast<const uint8_t *>(aSrcPx) + static_cast<size_t>(y) * aSrcInfo.stride,
+                        srcAnchorStride);
+            }
+            srcAnchorBase = anchorCopy.data();
+        }
+
+        auto *dstAnchorBase = static_cast<uint8_t *>(aDstPx);
+        for (int mby = 0; mby < mbH; ++mby) {
+            const int y0 = mby * 16;
+            const int y1 = std::min(h, y0 + 16);
+            for (int mbx = 0; mbx < mbW; ++mbx) {
+                const size_t mbi = static_cast<size_t>(mby * mbW + mbx);
+                const int dx = (state[mbi] == 1) ? static_cast<int>(mvX[mbi]) : 0;
+                const int dy = (state[mbi] == 1) ? static_cast<int>(mvY[mbi]) : 0;
+                const int x0 = mbx * 16;
+                const int x1 = std::min(w, x0 + 16);
+                const size_t copyBytes = static_cast<size_t>(x1 - x0) * 4U;
+                const int sx0 = std::clamp(x0 - dx, 0, w - (x1 - x0));
+                for (int y = y0; y < y1; ++y) {
+                    const int sy = std::clamp(y - dy, 0, h - 1);
+                    std::memcpy(
+                            dstAnchorBase + static_cast<size_t>(y) * aDstInfo.stride + static_cast<size_t>(x0) * 4U,
+                            srcAnchorBase + static_cast<size_t>(sy) * srcAnchorStride + static_cast<size_t>(sx0) * 4U,
+                            copyBytes);
+                }
+            }
+        }
+
+        if (!sameAnchor) AndroidBitmap_unlockPixels(env, dstAnchorBitmap);
+        AndroidBitmap_unlockPixels(env, baseAnchorBitmap);
+    }
+
+    // 2) Warp baseRefOut -> dstRefOut with OBMC linear feathering across differing-MV boundaries.
+    const bool sameRef = env->IsSameObject(baseRefOutBitmap, dstRefOutBitmap) == JNI_TRUE;
+    AndroidBitmapInfo rSrcInfo{}, rDstInfo{};
+    void *rSrcPx = nullptr;
+    void *rDstPx = nullptr;
+    if (!lockReadableRgbaBitmap(env, baseRefOutBitmap, &rSrcInfo, &rSrcPx)) {
+        return JNI_FALSE;
+    }
+    if (!sameRef) {
+        if (!lockReadableRgbaBitmap(env, dstRefOutBitmap, &rDstInfo, &rDstPx)) {
+            AndroidBitmap_unlockPixels(env, baseRefOutBitmap);
+            return JNI_FALSE;
+        }
+    } else {
+        rDstInfo = rSrcInfo;
+        rDstPx = rSrcPx;
+    }
+
+    const int outW = static_cast<int>(rSrcInfo.width);
+    const int outH = static_cast<int>(rSrcInfo.height);
+    if (static_cast<int>(rDstInfo.width) != outW || static_cast<int>(rDstInfo.height) != outH) {
+        if (!sameRef) AndroidBitmap_unlockPixels(env, dstRefOutBitmap);
+        AndroidBitmap_unlockPixels(env, baseRefOutBitmap);
+        return JNI_FALSE;
+    }
+
+    std::vector<uint8_t> refCopy;
+    const uint8_t *srcRefBase = static_cast<const uint8_t *>(rSrcPx);
+    uint32_t srcRefStride = rSrcInfo.stride;
+    if (sameRef) {
+        srcRefStride = static_cast<uint32_t>(outW) * 4U;
+        refCopy.resize(static_cast<size_t>(srcRefStride) * static_cast<size_t>(outH));
+        for (int y = 0; y < outH; ++y) {
+            std::memcpy(
+                    refCopy.data() + static_cast<size_t>(y) * srcRefStride,
+                    static_cast<const uint8_t *>(rSrcPx) + static_cast<size_t>(y) * rSrcInfo.stride,
+                    srcRefStride);
+        }
+        srcRefBase = refCopy.data();
+    }
+
+    auto *dstRefBase = static_cast<uint8_t *>(rDstPx);
+    const int mbOut = 16 * scale;
+    for (int mby = 0; mby < mbH; ++mby) {
+        const int oy0 = mby * mbOut;
+        const int oy1 = std::min(outH, oy0 + mbOut);
+        if (oy0 >= oy1) continue;
+        for (int mbx = 0; mbx < mbW; ++mbx) {
+            const size_t mbi = static_cast<size_t>(mby * mbW + mbx);
+            const int dxOut = ((state[mbi] == 1) ? static_cast<int>(mvX[mbi]) : 0) * scale;
+            const int dyOut = ((state[mbi] == 1) ? static_cast<int>(mvY[mbi]) : 0) * scale;
+            const int ox0 = mbx * mbOut;
+            const int ox1 = std::min(outW, ox0 + mbOut);
+            if (ox0 >= ox1) continue;
+            const size_t copyBytes = static_cast<size_t>(ox1 - ox0) * 4U;
+            const int sox0 = std::clamp(ox0 - dxOut, 0, outW - (ox1 - ox0));
+            for (int oy = oy0; oy < oy1; ++oy) {
+                const int soy = std::clamp(oy - dyOut, 0, outH - 1);
+                std::memcpy(
+                        dstRefBase + static_cast<size_t>(oy) * rDstInfo.stride + static_cast<size_t>(ox0) * 4U,
+                        srcRefBase + static_cast<size_t>(soy) * srcRefStride + static_cast<size_t>(sox0) * 4U,
+                        copyBytes);
+            }
+        }
+    }
+
+    // OBMC feather pass across vertical & horizontal seams with differing motion vectors
+    const int fHalf = 2 * scale;
+    const int fSpan = 2 * fHalf;
+    const float invSpan = 1.0f / static_cast<float>(fSpan);
+
+    for (int mby = 0; mby < mbH; ++mby) {
+        const int oy0 = mby * mbOut;
+        const int oy1 = std::min(outH, oy0 + mbOut);
+        for (int mbx = 1; mbx < mbW; ++mbx) {
+            const size_t iL = static_cast<size_t>(mby * mbW + (mbx - 1));
+            const size_t iR = static_cast<size_t>(mby * mbW + mbx);
+            const int srcDxL = (state[iL] == 1) ? static_cast<int>(mvX[iL]) : 0;
+            const int srcDyL = (state[iL] == 1) ? static_cast<int>(mvY[iL]) : 0;
+            const int srcDxR = (state[iR] == 1) ? static_cast<int>(mvX[iR]) : 0;
+            const int srcDyR = (state[iR] == 1) ? static_cast<int>(mvY[iR]) : 0;
+            const int mvJumpX = std::max(std::abs(srcDxL - srcDxR), std::abs(srcDyL - srcDyR));
+            // Switching OBMC: feather smooth motion fields (1..3 source px delta); keep crisp block boundary on occlusion cliffs (>3 px).
+            if (mvJumpX == 0 || mvJumpX > 3) continue;
+            const int dxL = srcDxL * scale;
+            const int dyL = srcDyL * scale;
+            const int dxR = srcDxR * scale;
+            const int dyR = srcDyR * scale;
+            const int seamX = mbx * mbOut;
+            for (int oy = oy0; oy < oy1; ++oy) {
+                const int syL = std::clamp(oy - dyL, 0, outH - 1);
+                const int syR = std::clamp(oy - dyR, 0, outH - 1);
+                const uint8_t *rL = srcRefBase + static_cast<size_t>(syL) * srcRefStride;
+                const uint8_t *rR = srcRefBase + static_cast<size_t>(syR) * srcRefStride;
+                uint8_t *dRow = dstRefBase + static_cast<size_t>(oy) * rDstInfo.stride;
+                for (int t = 0; t < fSpan; ++t) {
+                    const int ox = seamX - fHalf + t;
+                    if (ox < 0 || ox >= outW) continue;
+                    const int sxL = std::clamp(ox - dxL, 0, outW - 1);
+                    const int sxR = std::clamp(ox - dxR, 0, outW - 1);
+                    const float wR = (static_cast<float>(t) + 0.5f) * invSpan;
+                    const float wL = 1.0f - wR;
+                    const uint8_t *pL = rL + static_cast<size_t>(sxL) * 4U;
+                    const uint8_t *pR = rR + static_cast<size_t>(sxR) * 4U;
+                    uint8_t *dp = dRow + static_cast<size_t>(ox) * 4U;
+                    dp[0] = static_cast<uint8_t>(wL * pL[0] + wR * pR[0] + 0.5f);
+                    dp[1] = static_cast<uint8_t>(wL * pL[1] + wR * pR[1] + 0.5f);
+                    dp[2] = static_cast<uint8_t>(wL * pL[2] + wR * pR[2] + 0.5f);
+                    dp[3] = static_cast<uint8_t>(wL * pL[3] + wR * pR[3] + 0.5f);
+                }
+            }
+        }
+    }
+
+    for (int mby = 1; mby < mbH; ++mby) {
+        const int seamY = mby * mbOut;
+        for (int mbx = 0; mbx < mbW; ++mbx) {
+            const size_t iT = static_cast<size_t>((mby - 1) * mbW + mbx);
+            const size_t iB = static_cast<size_t>(mby * mbW + mbx);
+            const int srcDxT = (state[iT] == 1) ? static_cast<int>(mvX[iT]) : 0;
+            const int srcDyT = (state[iT] == 1) ? static_cast<int>(mvY[iT]) : 0;
+            const int srcDxB = (state[iB] == 1) ? static_cast<int>(mvX[iB]) : 0;
+            const int srcDyB = (state[iB] == 1) ? static_cast<int>(mvY[iB]) : 0;
+            const int mvJumpY = std::max(std::abs(srcDxT - srcDxB), std::abs(srcDyT - srcDyB));
+            if (mvJumpY == 0 || mvJumpY > 3) continue;
+            const int dxT = srcDxT * scale;
+            const int dyT = srcDyT * scale;
+            const int dxB = srcDxB * scale;
+            const int dyB = srcDyB * scale;
+            const int ox0 = mbx * mbOut;
+            const int ox1 = std::min(outW, ox0 + mbOut);
+            for (int t = 0; t < fSpan; ++t) {
+                const int oy = seamY - fHalf + t;
+                if (oy < 0 || oy >= outH) continue;
+                const int syT = std::clamp(oy - dyT, 0, outH - 1);
+                const int syB = std::clamp(oy - dyB, 0, outH - 1);
+                const uint8_t *rT = srcRefBase + static_cast<size_t>(syT) * srcRefStride;
+                const uint8_t *rB = srcRefBase + static_cast<size_t>(syB) * srcRefStride;
+                uint8_t *dRow = dstRefBase + static_cast<size_t>(oy) * rDstInfo.stride;
+                const float wB = (static_cast<float>(t) + 0.5f) * invSpan;
+                const float wT = 1.0f - wB;
+                for (int ox = ox0; ox < ox1; ++ox) {
+                    const int sxT = std::clamp(ox - dxT, 0, outW - 1);
+                    const int sxB = std::clamp(ox - dxB, 0, outW - 1);
+                    const uint8_t *pT = rT + static_cast<size_t>(sxT) * 4U;
+                    const uint8_t *pB = rB + static_cast<size_t>(sxB) * 4U;
+                    uint8_t *dp = dRow + static_cast<size_t>(ox) * 4U;
+                    dp[0] = static_cast<uint8_t>(wT * pT[0] + wB * pB[0] + 0.5f);
+                    dp[1] = static_cast<uint8_t>(wT * pT[1] + wB * pB[1] + 0.5f);
+                    dp[2] = static_cast<uint8_t>(wT * pT[2] + wB * pB[2] + 0.5f);
+                    dp[3] = static_cast<uint8_t>(wT * pT[3] + wB * pB[3] + 0.5f);
+                }
+            }
+        }
+    }
+
+    if (!sameRef) AndroidBitmap_unlockPixels(env, dstRefOutBitmap);
+    AndroidBitmap_unlockPixels(env, baseRefOutBitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
+        JNIEnv *env,
+        jclass,
+        jobject bitmap,
+        jint quality,
+        jint method,
+        jint threadLevel) {
+    AndroidBitmapInfo info{};
+    void *pixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, bitmap, &info, &pixels)) {
+        return nullptr;
+    }
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    if (w <= 0 || h <= 0 || w > 16383 || h > 16383) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return nullptr;
+    }
+
+    std::vector<uint32_t> argb(static_cast<size_t>(w) * static_cast<size_t>(h));
+    const bool hasAlpha = swizzleAndroidRgbaRectToTightArgb(
+            static_cast<const uint8_t *>(pixels),
+            info.stride,
+            0,
+            0,
+            w,
+            h,
+            argb.data());
+    AndroidBitmap_unlockPixels(env, bitmap);
+
+    WebPPicture pic{};
+    if (!WebPPictureInit(&pic)) {
+        return nullptr;
+    }
+    pic.use_argb = 1;
+    pic.width = w;
+    pic.height = h;
+    pic.argb = argb.data();
+    pic.argb_stride = w;
+
+    WebPMemoryWriter writer{};
+    WebPMemoryWriterInit(&writer);
+    pic.writer = WebPMemoryWrite;
+    pic.custom_ptr = &writer;
+
+    WebPConfig cfg{};
+    if (!WebPConfigInit(&cfg)) {
+        WebPMemoryWriterClear(&writer);
+        return nullptr;
+    }
+    const int64_t area = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+    cfg.quality = static_cast<float>(std::clamp(static_cast<int>(quality), 1, 100));
+    cfg.method = std::clamp(static_cast<int>(method), 0, 4);
+    cfg.thread_level = (threadLevel > 0) ? 1 : 0;
+    cfg.partitions = (area >= 500000LL) ? 2 : 0;
+    cfg.sns_strength = 40;
+    cfg.filter_strength = 20;
+    cfg.filter_sharpness = 2;
+    cfg.alpha_compression = hasAlpha ? 1 : 0;
+    cfg.alpha_quality = 92;
+
+    if (!WebPValidateConfig(&cfg) || !WebPEncode(&cfg, &pic) || writer.size == 0) {
+        WebPMemoryWriterClear(&writer);
+        return nullptr;
+    }
+
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(writer.size));
+    if (out != nullptr) {
+        env->SetByteArrayRegion(
+                out,
+                0,
+                static_cast<jsize>(writer.size),
+                reinterpret_cast<const jbyte *>(writer.mem));
+    }
+    WebPMemoryWriterClear(&writer);
+    return out;
+}
+
 } // extern "C"

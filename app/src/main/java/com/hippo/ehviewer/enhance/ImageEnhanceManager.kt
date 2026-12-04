@@ -20,8 +20,10 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import java.util.Locale
 import java.util.concurrent.ExecutorService
@@ -433,7 +435,7 @@ class ImageEnhanceManager internal constructor(
     ): UpscaleOutcome {
         val execPlan = resolveExecutionPlan(modelId, targetScale.coerceIn(2, 4), animated = false)
             ?: return UpscaleOutcome.Failed("No enhance model available")
-        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: config.perfMode
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: resolveOfflinePerfMode()
         val outcome = upscaler.upscaleWithPlan(
             srcBitmap = srcBitmap,
             execPlan = execPlan,
@@ -445,6 +447,87 @@ class ImageEnhanceManager internal constructor(
             outcome.copy(modelId = execPlan.primarySpec.familyId, scale = execPlan.scale)
         } else {
             outcome
+        }
+    }
+
+    /**
+     * Offline static upscale directly into a pre-allocated [dstBitmap] using [plan] (`FullKeyframe`,
+     * `SparseTiles`, or `MultiTileRoiAtlas`) so `OfflineTurboPipeline` can reuse `OutputBitmapPool`
+     * buffers and apply CG-diff incremental tile skip without extra heap allocations.
+     */
+    @JvmOverloads
+    fun upscaleBitmapIntoForOfflineSync(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        plan: FrameExecutionPlan,
+        modelId: String,
+        targetScale: Int,
+        perfModeOverride: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): UpscaleOutcome {
+        val execPlan = resolveExecutionPlan(modelId, targetScale.coerceIn(2, 4), animated = false)
+            ?: return UpscaleOutcome.Failed("No enhance model available")
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: resolveOfflinePerfMode()
+        val outcome = upscaler.upscalePlanInto(
+            srcBitmap = srcBitmap,
+            dstBitmap = dstBitmap,
+            plan = plan,
+            execPlan = execPlan,
+            perfMode = perf,
+            isCancelled = isCancelled,
+            onFirstCompileNotice = null,
+        )
+        return if (outcome is UpscaleOutcome.Success) {
+            outcome.copy(modelId = execPlan.primarySpec.familyId, scale = execPlan.scale)
+        } else {
+            outcome
+        }
+    }
+
+    fun resolveExecutionTileGeometryForOffline(
+        modelId: String,
+        targetScale: Int,
+        perfModeOverride: String? = null,
+    ): TileGeometry? {
+        val execPlan = resolveExecutionPlan(modelId, targetScale.coerceIn(2, 4), animated = false)
+            ?: return null
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: resolveOfflinePerfMode()
+        return upscaler.resolveExecutionTileGeometry(execPlan, perf, null)
+    }
+
+    fun hasActiveReader(): Boolean = activeProviderCount.get() > 0
+
+    fun setOfflineBatchMode(active: Boolean) {
+        upscaler.setOfflineBatchMode(active)
+    }
+
+    fun yieldForActiveReaderIfNeeded(
+        maxWaitMs: Long = 250L,
+        isCancelled: () -> Boolean = { false },
+    ) {
+        if (scheduler.hasActiveOnlineWork()) {
+            scheduler.awaitOnlineWorkIdle(maxWaitMs = maxWaitMs, isCancelled = isCancelled)
+        }
+    }
+
+    fun resolveOfflinePerfMode(): String {
+        val configured = config.perfMode
+        if (configured == EnhanceConfig.PERF_MODE_BALANCED) {
+            return EnhanceConfig.PERF_MODE_BALANCED
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null && pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
+                    return EnhanceConfig.PERF_MODE_BALANCED
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return if (hasActiveReader()) {
+            EnhanceConfig.PERF_MODE_BALANCED
+        } else {
+            EnhanceConfig.PERF_MODE_BURST
         }
     }
 

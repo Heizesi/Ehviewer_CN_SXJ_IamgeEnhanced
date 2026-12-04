@@ -616,6 +616,43 @@ object NativeAnimBridge {
         rectW: Int,
         rectH: Int,
     ): Boolean
+
+    @JvmStatic
+    external fun nativeEstimateBlockMotion(
+        curBitmap: Bitmap,
+        refBitmap: Bitmap,
+        format: Int,
+        maxShift: Int,
+        zeroDiffDirtyBlocks: ByteArray,
+        warpChainAges: ByteArray?,
+        outMvX: ShortArray,
+        outMvY: ShortArray,
+        outWarpedMbMask: ByteArray,
+        outResidualDirty8x8: ByteArray,
+        outStats: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeApplyBlockMotionWarp(
+        baseAnchorBitmap: Bitmap,
+        dstAnchorBitmap: Bitmap,
+        baseRefOutBitmap: Bitmap,
+        dstRefOutBitmap: Bitmap,
+        mbW: Int,
+        mbH: Int,
+        scale: Int,
+        mvX: ShortArray,
+        mvY: ShortArray,
+        warpedMbMask: ByteArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeEncodeStaticWebp(
+        bitmap: Bitmap,
+        quality: Int,
+        method: Int,
+        threadLevel: Int,
+    ): ByteArray?
 }
 
 internal object JvmAnimCodec {

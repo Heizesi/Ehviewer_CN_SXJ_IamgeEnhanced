@@ -11,6 +11,7 @@ import urllib.request
 import zipfile
 
 from export_sr_2x import ExportReport, compute_sha256, export_pth_to_onnx
+from quantize_sr_qdq import export_pth_to_qdq_onnx
 
 ANIMEJANAI_ZIP_URL = (
     "https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/"
@@ -47,6 +48,7 @@ class ModelSpec:
     author: str
     homepage: str
     is_default: bool = False
+    quantize_qdq: bool = False
 
 
 BUILTIN_SPECS: tuple[ModelSpec, ...] = (
@@ -73,6 +75,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="Xintao Wang (xinntao/Real-ESRGAN)",
         homepage="https://github.com/xinntao/Real-ESRGAN",
         is_default=True,
+        quantize_qdq=True,
     ),
     ModelSpec(
         model_id="realesr_animevideov3_x3",
@@ -95,6 +98,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         license_name="BSD-3-Clause",
         author="Xintao Wang (xinntao/Real-ESRGAN)",
         homepage="https://github.com/xinntao/Real-ESRGAN",
+        quantize_qdq=True,
     ),
     ModelSpec(
         model_id="realesr_animevideov3_x4",
@@ -117,6 +121,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         license_name="BSD-3-Clause",
         author="Xintao Wang (xinntao/Real-ESRGAN)",
         homepage="https://github.com/xinntao/Real-ESRGAN",
+        quantize_qdq=True,
     ),
     # --- 2. Real-CUGAN Conservative (2x / 3x / 4x) ---
     ModelSpec(
@@ -275,6 +280,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         license_name="CC-BY-NC-SA-4.0",
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
+        quantize_qdq=True,
     ),
     # --- 6. AnimeJaNai V3 UltraCompact (2x native; recommended animated default) ---
     ModelSpec(
@@ -298,6 +304,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         license_name="CC-BY-NC-SA-4.0",
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
+        quantize_qdq=True,
     ),
     # --- 7. AnimeJaNai V3 SuperUltraCompact (2x native; ultra-lightweight) ---
     ModelSpec(
@@ -321,6 +328,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         license_name="CC-BY-NC-SA-4.0",
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
+        quantize_qdq=True,
     ),
 )
 
@@ -396,8 +404,9 @@ def write_notices(notices_path: Path, entries: list[tuple[ModelSpec, ExportRepor
         "# Third-Party Notices for Built-in Super-Resolution Models",
         "",
         "All `.onnx` models under `app/src/main/assets/enhance_models/` are converted directly",
-        "from upstream public PyTorch checkpoints into standard static-shape FP16 ONNX models",
-        "(`input: [1, 3, T, T]` float16 `[0, 1]`, `output: [1, 3, s*T, s*T]` float16 `[0, 1]`).",
+        "from upstream public PyTorch checkpoints into standard static-shape ONNX models",
+        "(`W8A16` QDQ for contiguous `SRVGGNetCompact` trunks and native `FP16` for multi-branch",
+        "`UpCunet` / `RRDBNet`; external I/O: `[1, 3, T, T]` float16 `[0, 1]` -> `[1, 3, s*T, s*T]` float16 `[0, 1]`).",
         "",
     ]
     seen_families: set[str] = set()
@@ -451,21 +460,40 @@ def main() -> int:
             pth_path = cached
 
         onnx_out = assets_dir / spec.onnx_filename
-        report = export_pth_to_onnx(
-            pth_path=pth_path,
-            output_path=onnx_out,
-            tile_size=spec.tile_size,
-            opset=17,
-            max_diff_threshold=2.5e-2,
-            target_scale=spec.target_scale,
-            fp16=True,
-        )
+        if spec.quantize_qdq:
+            qdq_report = export_pth_to_qdq_onnx(
+                pth_path=pth_path,
+                output_path=onnx_out,
+                tile_size=spec.tile_size,
+                target_scale=spec.target_scale,
+                trunk_w8a8=False,
+            )
+            report = qdq_report.export_report
+            print(
+                f"[OK] {onnx_out.name} ({spec.model_id}): mode={qdq_report.quant_mode}, "
+                f"scale={report.effective_scale}x, tile={spec.tile_size}, overlap={spec.overlap}, "
+                f"size={report.size_bytes} B, meanPSNR={qdq_report.mean_psnr_db:.2f}dB, "
+                f"minPSNR={qdq_report.min_psnr_db:.2f}dB, excl={qdq_report.excluded_nodes}",
+                flush=True,
+            )
+        else:
+            report = export_pth_to_onnx(
+                pth_path=pth_path,
+                output_path=onnx_out,
+                tile_size=spec.tile_size,
+                opset=17,
+                max_diff_threshold=2.5e-2,
+                target_scale=spec.target_scale,
+                fp16=True,
+            )
+            print(
+                f"[OK] {onnx_out.name} ({spec.model_id}): mode={report.tensor_dtype}, "
+                f"scale={report.effective_scale}x, tile={spec.tile_size}, overlap={spec.overlap}, "
+                f"size={report.size_bytes} B, max_diff={report.max_abs_diff:.3e}",
+                flush=True,
+            )
         reports.append((spec, report))
         manifest_models.append(build_manifest_entry(spec, report))
-        print(
-            f"[OK] {onnx_out.name} ({spec.model_id}): scale={report.effective_scale}x, tile={spec.tile_size}, "
-            f"overlap={spec.overlap}, size={report.size_bytes} B, max_diff={report.max_abs_diff:.3e}"
-        )
 
     manifest = {
         "schemaVersion": 2,

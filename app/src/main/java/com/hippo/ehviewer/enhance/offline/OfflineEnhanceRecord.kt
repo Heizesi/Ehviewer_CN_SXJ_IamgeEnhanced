@@ -84,7 +84,12 @@ data class OfflineEnhanceRecord(
 ) {
     fun suitableTitle(): String {
         val g = toGalleryInfo()
-        return EhUtils.getSuitableTitle(g) ?: title.ifBlank { titleJpn }
+        val resolved = try {
+            EhUtils.getSuitableTitle(g)
+        } catch (_: Throwable) {
+            null
+        }
+        return resolved ?: title.ifBlank { titleJpn }
     }
 
     fun toGalleryInfo(): GalleryInfo = GalleryInfo().apply {

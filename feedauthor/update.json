@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.9",
-  "versionCode": 120,
+  "version": "2.0.2.10-enhance.10",
+  "versionCode": 121,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.9/EhViewer-Enhanced-v2.0.2.10-enhance.9-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.9",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.10/EhViewer-Enhanced-v2.0.2.10-enhance.10-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.10",
     "content": [
-      "M3 原生 FP16 模型矩阵与 FP16/FP32 动态双栈 I/O：全部 12 款内置模型升级原生 FP16（模型总体积减半至 38.99 MiB，安装包缩减约 35 MiB），完整兼容外部导入 FP32 / FP16 .onnx 模型",
-      "VTCM 感知 4× 分块与 CPU/NPU 双缓冲流水线：Real-CUGAN / APISR / Anime 6B 4× 升级 192 分块，AnimeVideo v3 4× 驻留 8 MB VTCM，双线程并行重叠 NPU 推理与 ARM64 NEON 提取融合",
-      "双线程保序异步 WebPMux 编码与快速精确 GME：骁龙 8 Elite (SM8750) 实测 41 帧 4× 动图热缓存超分降至 5.24s（提速 2.02×）、24 帧 GIF 降至 1.25s（提速 2.29×）"
+      "M4-1/M4-2 空域复杂度旁路、多脏簇 Atlas 图集与 16×16 宏块运动补偿 Warp：零边缘纯色/平滑块直出融合（网点零误判），2~4 离散小脏簇单次 NPU 拼图，2D 图层运动帧跳过最高 55% 分块",
+      "M4-3 拓扑感知 W8A16 QDQ + 原生 FP16 混合模型矩阵：AnimeVideo v3 与 AnimeJaNai 全系 6 款模型升级 Hexagon HMX 定点 W8A16 QDQ（体积减半、推理再提速 8%~18%），Real-CUGAN / RRDB 保持峰值原生 FP16",
+      "M4-4 纯离线特化引擎 OfflineTurboPipeline：预取解码 ∥ 满载 NPU + Bitmap 缓冲池 ∥ 双线程原生 libwebp 高速编码 + 双槽 CG 差分集/重复页增量复用 + 保序批量检查点，SM8750 实测 12 页 4× CG 差分包仅 0.85s（提速 ~4.4×）"
     ]
   }
 }

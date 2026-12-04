@@ -1,8 +1,9 @@
 # Third-Party Notices for Built-in Super-Resolution Models
 
 All `.onnx` models under `app/src/main/assets/enhance_models/` are converted directly
-from upstream public PyTorch checkpoints into standard static-shape FP16 ONNX models
-(`input: [1, 3, T, T]` float16 `[0, 1]`, `output: [1, 3, s*T, s*T]` float16 `[0, 1]`).
+from upstream public PyTorch checkpoints into standard static-shape ONNX models
+(`W8A16` QDQ for contiguous `SRVGGNetCompact` trunks and native `FP16` for multi-branch
+`UpCunet` / `RRDBNet`; external I/O: `[1, 3, T, T]` float16 `[0, 1]` -> `[1, 3, s*T, s*T]` float16 `[0, 1]`).
 
 ## AnimeVideo v3 (BSD-3-Clause)
 
@@ -48,15 +49,15 @@ from upstream public PyTorch checkpoints into standard static-shape FP16 ONNX mo
 
 ## Model Artifact Inventory
 
-- `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`): scale=2x, tile=256, overlap=16, size=1255380 bytes, sha256=`c00541c03d7665f4b697864446084e5c2839ef31bed2d5fa657771d1d5739308`
-- `realesr_animevideov3_x3.onnx` (`realesr_animevideov3_x3`): scale=3x, tile=192, overlap=12, size=1255752 bytes, sha256=`f0db5be2035c7556bd85debb85e10d30dc81a818cd6998d5d8e4b96613876f61`
-- `realesr_animevideov3_x4.onnx` (`realesr_animevideov3_x4`): scale=4x, tile=128, overlap=12, size=1252654 bytes, sha256=`9bf24be72ed1611c4fe6a40163c51c4e7e1a9c6bff9fc751753a77cc3d303503`
+- `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`): scale=2x, tile=256, overlap=16, size=693524 bytes, sha256=`b6fd7b8c51d6e6505eee4a96b19870c01b01401fe91227c6d161d3a1ce68cc06`
+- `realesr_animevideov3_x3.onnx` (`realesr_animevideov3_x3`): scale=3x, tile=192, overlap=12, size=693578 bytes, sha256=`4c91950532310f70eab860cc527ffe3c62f43b0c884bc2b345e74914e911f3a3`
+- `realesr_animevideov3_x4.onnx` (`realesr_animevideov3_x4`): scale=4x, tile=128, overlap=12, size=683417 bytes, sha256=`ccca1575624d5d6ae12b97c2b896be731f68c09122ae81830633d30c1c12abc9`
 - `realcugan_conservative_x2.onnx` (`realcugan_conservative_x2`): scale=2x, tile=256, overlap=16, size=2597883 bytes, sha256=`273681d10173611fed201ee91ca2b19ab0908b61229dbfc6ad27e5b491efbdd3`
 - `realcugan_conservative_x3.onnx` (`realcugan_conservative_x3`): scale=3x, tile=192, overlap=12, size=2601323 bytes, sha256=`1c9bd871ad5584298238b4056fb0c5ab5c93ad72ea6f03c20eec0927338787db`
 - `realcugan_conservative_x4.onnx` (`realcugan_conservative_x4`): scale=4x, tile=192, overlap=16, size=2843876 bytes, sha256=`20177c0e4fd92eb192b92541b33e993449a25fa2b8eacd1098e96d621c71db5d`
 - `apisr_rrdb_x2.onnx` (`apisr_rrdb_x2`): scale=2x, tile=256, overlap=16, size=9058715 bytes, sha256=`9a16031e2f6c04ea93c3d90651b20ea04b00831740c5773ba308903326f98e89`
 - `apisr_rrdb_x4.onnx` (`apisr_rrdb_x4`): scale=4x, tile=192, overlap=16, size=9047990 bytes, sha256=`bebfbf19cc8106b5ccbed09e82ac03a86b5e9348ad2209a47f03625497a82301`
 - `realesrgan_anime_6b_x4.onnx` (`realesrgan_anime_6b_x4`): scale=4x, tile=192, overlap=16, size=9047990 bytes, sha256=`a85752da0ffa73e4f2db613a619fa1ea87c10610648f640607d06783dcb4e356`
-- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=1211108 bytes, sha256=`34bd7b41a24b30d5dc9033d1642673e8a3ff099c3fb353097c3558e254d2d73a`
-- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=615362 bytes, sha256=`8c09e58e09c979529affa952a8a958ae8ae98ec2b4bb30af3b73bdbfb526ecb3`
-- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=96190 bytes, sha256=`fbf762f9b5d819ee46a4c99e3af0510c4fe40e112ad10bff8749d52e60d0069e`
+- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=662041 bytes, sha256=`6f7a387a228f6a75936bfaf6cc7fa376fae6c80c47d7d9a663fdf36ac0d1e2ba`
+- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=338426 bytes, sha256=`d493718acb6cc98b9514df35fae0e5dc9c7143f7350b1073a14a9e4d7272a198`
+- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=72659 bytes, sha256=`360dd7184be996c2ab9d951871a89df64ae44a902733ce31a5b9459f1b21017c`

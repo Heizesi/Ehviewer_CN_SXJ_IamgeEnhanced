@@ -260,8 +260,8 @@ def verify_onnx_contract(
         raise ValueError(f"Unsupported expected_scale={expected_scale}; expected one of {sorted(SUPPORTED_SCALES)}")
     onnx.checker.check_model(model_proto)
     ir_version = int(model_proto.ir_version)
-    if ir_version > 9:
-        raise ValueError(f"Expected ir_version <= 9 for Android ORT compatibility, got {ir_version}")
+    if ir_version > 10:
+        raise ValueError(f"Expected ir_version <= 10 for Android ORT compatibility, got {ir_version}")
 
     default_opset = next(
         (int(imp.version) for imp in model_proto.opset_import if imp.domain == ""),

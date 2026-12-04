@@ -172,6 +172,83 @@ object NativeTileBridge {
         }
 
         @JvmOverloads
+        fun probeAndExtractIfNeural(
+            srcBitmap: Bitmap,
+            srcX: Int,
+            srcY: Int,
+            unpremultiplyAlpha: Boolean,
+            outSolidRgb: FloatArray,
+            slotIndex: Int = 0,
+        ): Int {
+            ensureLoaded()
+            val slot = slots[slotIndex and 1]
+            slot.inputByteBuffer.clear()
+            return nativeProbeAndExtractIfNeural(
+                srcBitmap = srcBitmap,
+                dstInputByteBuffer = slot.inputByteBuffer,
+                srcX = srcX,
+                srcY = srcY,
+                tileSize = tileSize,
+                unpremultiplyAlpha = unpremultiplyAlpha,
+                dstIsFp16 = inputFp16,
+                outSolidRgb = outSolidRgb,
+            )
+        }
+
+        @JvmOverloads
+        fun synthesizeBypassTile(
+            srcBitmap: Bitmap?,
+            srcX: Int,
+            srcY: Int,
+            unpremultiplyAlpha: Boolean,
+            mode: Int,
+            solidR: Float = 0f,
+            solidG: Float = 0f,
+            solidB: Float = 0f,
+            slotIndex: Int = 0,
+        ): Boolean {
+            ensureLoaded()
+            val slot = slots[slotIndex and 1]
+            slot.outputByteBuffer.clear()
+            return nativeSynthesizeBypassTile(
+                srcBitmap = srcBitmap,
+                dstOutputByteBuffer = slot.outputByteBuffer,
+                srcX = srcX,
+                srcY = srcY,
+                tileSize = tileSize,
+                tileOutSize = tileOutSize,
+                unpremultiplyAlpha = unpremultiplyAlpha,
+                dstIsFp16 = outputFp16,
+                mode = mode,
+                solidR = solidR,
+                solidG = solidG,
+                solidB = solidB,
+            )
+        }
+
+        @JvmOverloads
+        fun extractAtlasPatches(
+            srcBitmap: Bitmap,
+            patchRects: IntArray,
+            patchCount: Int,
+            unpremultiplyAlpha: Boolean,
+            slotIndex: Int = 0,
+        ): Boolean {
+            ensureLoaded()
+            val slot = slots[slotIndex and 1]
+            slot.inputByteBuffer.clear()
+            return nativeExtractAtlasPatchesToNchw(
+                srcBitmap = srcBitmap,
+                dstByteBuffer = slot.inputByteBuffer,
+                tileSize = tileSize,
+                patchRects = patchRects,
+                patchCount = patchCount,
+                unpremultiplyAlpha = unpremultiplyAlpha,
+                dstIsFp16 = inputFp16,
+            )
+        }
+
+        @JvmOverloads
         fun resampleModelOutputToOutputIfNeeded(slotIndex: Int = 0): Boolean {
             if (rawTileOutSize == tileOutSize) {
                 return true
@@ -351,6 +428,11 @@ object NativeTileBridge {
     @JvmStatic
     external fun nativeFreeStripBuffer(handle: Long)
 
+    const val TILE_MODE_ERROR = -1
+    const val TILE_MODE_NEURAL = 0
+    const val TILE_MODE_SOLID = 1
+    const val TILE_MODE_SMOOTH = 2
+
     @JvmStatic
     external fun nativeExtractTileToNchwFloat(
         srcBitmap: Bitmap,
@@ -358,6 +440,45 @@ object NativeTileBridge {
         srcX: Int,
         srcY: Int,
         tileSize: Int,
+        unpremultiplyAlpha: Boolean,
+        dstIsFp16: Boolean = false,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeProbeAndExtractIfNeural(
+        srcBitmap: Bitmap,
+        dstInputByteBuffer: ByteBuffer,
+        srcX: Int,
+        srcY: Int,
+        tileSize: Int,
+        unpremultiplyAlpha: Boolean,
+        dstIsFp16: Boolean = false,
+        outSolidRgb: FloatArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeSynthesizeBypassTile(
+        srcBitmap: Bitmap?,
+        dstOutputByteBuffer: ByteBuffer,
+        srcX: Int,
+        srcY: Int,
+        tileSize: Int,
+        tileOutSize: Int,
+        unpremultiplyAlpha: Boolean,
+        dstIsFp16: Boolean = false,
+        mode: Int,
+        solidR: Float,
+        solidG: Float,
+        solidB: Float,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeExtractAtlasPatchesToNchw(
+        srcBitmap: Bitmap,
+        dstByteBuffer: ByteBuffer,
+        tileSize: Int,
+        patchRects: IntArray,
+        patchCount: Int,
         unpremultiplyAlpha: Boolean,
         dstIsFp16: Boolean = false,
     ): Boolean

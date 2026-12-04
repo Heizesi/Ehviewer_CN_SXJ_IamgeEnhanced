@@ -72,6 +72,50 @@ data class RoiPlan(
 )
 
 /**
+ * One packed patch inside a static-shape `[1, 3, T, T]` multi-cluster atlas (`1x2`, `2x1`, or `2x2`),
+ * isolated from internal slot seams by context gutter `g >= max(overlapIn, 16..20)`.
+ */
+data class AtlasPatchPlan(
+    val slotX: Int,
+    val slotY: Int,
+    val slotW: Int,
+    val slotH: Int,
+    val cropSrcX: Int,
+    val cropSrcY: Int,
+    val roi: RoiPlan,
+)
+
+/**
+ * `16x16` macroblock motion estimation + OBMC warp decision against a reference slot.
+ *
+ * `warpedMbMask[i]`: `0 = STATIC_CLEAN (mv=0)`, `1 = WARP_HIT (mv != 0)`, `2 = RESIDUAL_DIRTY`.
+ */
+data class BlockMotionPlan(
+    val mbWidth: Int,
+    val mbHeight: Int,
+    val mvX: ShortArray,
+    val mvY: ShortArray,
+    val warpedMbMask: ByteArray,
+    val nonZeroWarpCount: Int,
+    val warpDirtySrcX0: Int,
+    val warpDirtySrcY0: Int,
+    val warpDirtySrcX1: Int,
+    val warpDirtySrcY1: Int,
+) {
+    fun alignedWarpEncoderRect(scale: Int, outW: Int, outH: Int): IntArray {
+        if (nonZeroWarpCount <= 0 || warpDirtySrcX0 >= warpDirtySrcX1 || warpDirtySrcY0 >= warpDirtySrcY1) {
+            return intArrayOf(0, 0, 0, 0)
+        }
+        val s = scale.coerceIn(2, 4)
+        val x0 = ((warpDirtySrcX0 * s) and 15.inv()).coerceIn(0, outW)
+        val y0 = ((warpDirtySrcY0 * s) and 15.inv()).coerceIn(0, outH)
+        val x1 = (((warpDirtySrcX1 * s) + 15) and 15.inv()).coerceIn(x0, outW)
+        val y1 = (((warpDirtySrcY1 * s) + 15) and 15.inv()).coerceIn(y0, outH)
+        return intArrayOf(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+/**
  * Dilated 8x8 block write-back mask with block-center bilinear feather support bounds.
  *
  * Non-zero support extends `4` source pixels (`0.5` block) outside the dilated `1`-blocks due to
@@ -135,6 +179,7 @@ sealed class FrameExecutionPlan {
     abstract val dx: Int
     abstract val dy: Int
     open val writeMask: WriteMask? get() = null
+    open val blockMotion: BlockMotionPlan? get() = null
 
     data class CoalesceWithPrevious(
         override val refSlotIndex: Int,
@@ -145,6 +190,18 @@ sealed class FrameExecutionPlan {
 
     data class ReferenceSlotHit(
         override val refSlotIndex: Int,
+    ) : FrameExecutionPlan() {
+        override val dx: Int = 0
+        override val dy: Int = 0
+    }
+
+    data class BlockMotionWarpOnly(
+        override val refSlotIndex: Int,
+        override val blockMotion: BlockMotionPlan,
+        val encoderDirtyX: Int,
+        val encoderDirtyY: Int,
+        val encoderDirtyW: Int,
+        val encoderDirtyH: Int,
     ) : FrameExecutionPlan() {
         override val dx: Int = 0
         override val dy: Int = 0
@@ -170,9 +227,41 @@ sealed class FrameExecutionPlan {
         val roi: RoiPlan,
         val diff: TemporalDiffResult,
         override val writeMask: WriteMask? = null,
+        override val blockMotion: BlockMotionPlan? = null,
     ) : FrameExecutionPlan() {
         override val dx: Int = 0
         override val dy: Int = 0
+    }
+
+    data class MultiTileRoiAtlas @JvmOverloads constructor(
+        override val refSlotIndex: Int,
+        val atlasTileSize: Int,
+        val patches: List<AtlasPatchPlan>,
+        val diff: TemporalDiffResult,
+        val encoderDirtyX: Int,
+        val encoderDirtyY: Int,
+        val encoderDirtyW: Int,
+        val encoderDirtyH: Int,
+        override val writeMask: WriteMask? = null,
+        override val blockMotion: BlockMotionPlan? = null,
+    ) : FrameExecutionPlan() {
+        override val dx: Int = 0
+        override val dy: Int = 0
+
+        fun toNativePatchRects(): IntArray {
+            val arr = IntArray(patches.size * 6)
+            for (i in patches.indices) {
+                val p = patches[i]
+                val base = i * 6
+                arr[base + 0] = p.slotX
+                arr[base + 1] = p.slotY
+                arr[base + 2] = p.slotW
+                arr[base + 3] = p.slotH
+                arr[base + 4] = p.cropSrcX
+                arr[base + 5] = p.cropSrcY
+            }
+            return arr
+        }
     }
 
     data class PartialGridTiles @JvmOverloads constructor(
@@ -188,6 +277,7 @@ sealed class FrameExecutionPlan {
         val encoderDirtyW: Int,
         val encoderDirtyH: Int,
         override val writeMask: WriteMask? = null,
+        override val blockMotion: BlockMotionPlan? = null,
     ) : FrameExecutionPlan()
 }
 
@@ -210,9 +300,14 @@ class ReferenceFrameRing private constructor(
         val index: Int,
         val anchorSrc: Bitmap,
         val refOut: Bitmap,
+        val warpChainAge: ByteArray = ByteArray(((anchorSrc.width + 15) / 16) * ((anchorSrc.height + 15) / 16)),
     ) : Closeable {
         var populated: Boolean = false
         var signature: Long = 0L
+
+        fun resetWarpAges() {
+            java.util.Arrays.fill(warpChainAge, 0.toByte())
+        }
 
         override fun close() {
             populated = false
@@ -259,7 +354,7 @@ class ReferenceFrameRing private constructor(
         } else {
             allocateNonGoldenRingSlotIndex()
         }
-        return ensureSlotAllocated(targetIdx)
+        return ensureSlotAllocated(targetIdx).also { it.resetWarpAges() }
     }
 
     fun acquireTargetFromReference(baseSlotIdx: Int, dx: Int, dy: Int): RefSlot {
@@ -272,15 +367,57 @@ class ReferenceFrameRing private constructor(
         }
         val targetSlot = ensureSlotAllocated(targetIdx)
         val baseSlot = slots[baseSlotIdx]
-        if (baseSlot != null && baseSlot.populated && (targetSlot !== baseSlot || dx != 0 || dy != 0)) {
-            TemporalFrameAnalyzer.copyOrShiftBitmap(baseSlot.anchorSrc, targetSlot.anchorSrc, dx, dy)
-            TemporalFrameAnalyzer.copyOrShiftBitmap(
-                baseSlot.refOut,
-                targetSlot.refOut,
-                dx * scale,
-                dy * scale,
+        if (baseSlot != null && baseSlot.populated) {
+            val baseAges = baseSlot.warpChainAge.copyOf()
+            if (targetSlot !== baseSlot || dx != 0 || dy != 0) {
+                TemporalFrameAnalyzer.copyOrShiftBitmap(baseSlot.anchorSrc, targetSlot.anchorSrc, dx, dy)
+                TemporalFrameAnalyzer.copyOrShiftBitmap(
+                    baseSlot.refOut,
+                    targetSlot.refOut,
+                    dx * scale,
+                    dy * scale,
+                )
+                targetSlot.refOut.setHasAlpha(baseSlot.refOut.hasAlpha())
+            }
+            val inc = if (dx != 0 || dy != 0) 1 else 0
+            for (i in targetSlot.warpChainAge.indices) {
+                val prev = baseAges.getOrElse(i) { 0 }.toInt() and 0xFF
+                targetSlot.warpChainAge[i] = (prev + inc).coerceAtMost(127).toByte()
+            }
+        }
+        return targetSlot
+    }
+
+    fun acquireTargetFromBlockMotion(baseSlotIdx: Int, bm: BlockMotionPlan): RefSlot {
+        val targetIdx = if (maxSlots == 1) {
+            0
+        } else if (slots[0]?.populated != true) {
+            0
+        } else {
+            allocateNonGoldenRingSlotIndex()
+        }
+        val targetSlot = ensureSlotAllocated(targetIdx)
+        val baseSlot = slots[baseSlotIdx]
+        if (baseSlot != null && baseSlot.populated) {
+            val baseAges = baseSlot.warpChainAge.copyOf()
+            TemporalFrameAnalyzer.applyBlockMotionWarp(
+                baseAnchorSrc = baseSlot.anchorSrc,
+                dstAnchorSrc = targetSlot.anchorSrc,
+                baseRefOut = baseSlot.refOut,
+                dstRefOut = targetSlot.refOut,
+                blockMotion = bm,
+                scale = scale,
             )
             targetSlot.refOut.setHasAlpha(baseSlot.refOut.hasAlpha())
+            for (i in targetSlot.warpChainAge.indices) {
+                val st = bm.warpedMbMask.getOrElse(i) { 2 }.toInt()
+                val prev = baseAges.getOrElse(i) { 0 }.toInt() and 0xFF
+                targetSlot.warpChainAge[i] = when (st) {
+                    1 -> (prev + 1).coerceAtMost(127).toByte()
+                    2 -> 0
+                    else -> prev.toByte()
+                }
+            }
         }
         return targetSlot
     }
@@ -347,6 +484,8 @@ object TemporalFrameAnalyzer {
     private const val BLOCK_SIZE = 8
     private const val HALF_BLOCK = 4
     private const val MAX_GME_SHIFT = 32
+    private const val MAX_BMC_SHIFT = 24
+    const val MAX_WARP_CHAIN_AGE = 12
     const val DEFAULT_MASK_DILATION_BLOCKS = 2
     const val WIDE_RF_MASK_DILATION_BLOCKS = 3
     private const val SCENE_CUT_DIRTY_PERCENT = 70
@@ -498,12 +637,18 @@ object TemporalFrameAnalyzer {
      * Updates [anchorDst] only at dirty `8x8` macroblock spans from [curSrc], guaranteeing
      * static regions retain their original anchor pixels while modified regions track latest state.
      */
-    fun updateAnchorDirtyBlocks(curSrc: Bitmap, anchorDst: Bitmap, diff: TemporalDiffResult) {
+    fun updateAnchorDirtyBlocks(
+        curSrc: Bitmap,
+        anchorDst: Bitmap,
+        diff: TemporalDiffResult,
+        warpChainAge: ByteArray? = null,
+    ) {
         if (diff.isIdentical) return
         val w = curSrc.width
         val h = curSrc.height
         val bw = diff.blockWidth
         val bh = diff.blockHeight
+        val mbW = (w + 15) / 16
         val dirty = diff.dirtyBlocks
         for (by in 0 until bh) {
             val y0 = by * BLOCK_SIZE
@@ -517,6 +662,12 @@ object TemporalFrameAnalyzer {
                 }
                 val startBx = bx
                 while (bx < bw && dirty[by * bw + bx].toInt() != 0) {
+                    if (warpChainAge != null) {
+                        val mbi = (by / 2) * mbW + (bx / 2)
+                        if (mbi in warpChainAge.indices) {
+                            warpChainAge[mbi] = 0
+                        }
+                    }
                     bx++
                 }
                 val x0 = startBx * BLOCK_SIZE
@@ -524,6 +675,141 @@ object TemporalFrameAnalyzer {
                 copyBitmapRegion(curSrc, anchorDst, x0, y0, xW, yH)
             }
         }
+    }
+
+    data class BlockMotionResult(
+        val plan: BlockMotionPlan,
+        val residualDiff: TemporalDiffResult,
+    )
+
+    fun estimateBlockMotion(
+        curBitmap: Bitmap,
+        refBitmap: Bitmap,
+        format: Int,
+        zeroDiff: TemporalDiffResult,
+        warpChainAges: ByteArray? = null,
+        maxShift: Int = MAX_BMC_SHIFT,
+    ): BlockMotionResult? {
+        val w = curBitmap.width
+        val h = curBitmap.height
+        if (w < 32 || h < 32 || refBitmap.width != w || refBitmap.height != h) return null
+        val bw = (w + 7) / 8
+        val bh = (h + 7) / 8
+        val mbW = (w + 15) / 16
+        val mbH = (h + 15) / 16
+        val total8 = bw * bh
+        val totalMb = mbW * mbH
+        if (zeroDiff.dirtyBlocks.size < total8) return null
+
+        val outMvX = ShortArray(totalMb)
+        val outMvY = ShortArray(totalMb)
+        val outState = ByteArray(totalMb)
+        val outRes8 = ByteArray(total8)
+        val stats = IntArray(10)
+
+        val ok = if (NativeAnimBridge.isAvailable()) {
+            NativeAnimBridge.nativeEstimateBlockMotion(
+                curBitmap = curBitmap,
+                refBitmap = refBitmap,
+                format = format,
+                maxShift = maxShift,
+                zeroDiffDirtyBlocks = zeroDiff.dirtyBlocks,
+                warpChainAges = warpChainAges,
+                outMvX = outMvX,
+                outMvY = outMvY,
+                outWarpedMbMask = outState,
+                outResidualDirty8x8 = outRes8,
+                outStats = stats,
+            )
+        } else {
+            estimateBlockMotionKotlin(
+                curBitmap = curBitmap,
+                refBitmap = refBitmap,
+                format = format,
+                maxShift = maxShift,
+                zeroDiffDirtyBlocks = zeroDiff.dirtyBlocks,
+                warpChainAges = warpChainAges,
+                outMvX = outMvX,
+                outMvY = outMvY,
+                outWarpedMbMask = outState,
+                outResidualDirty8x8 = outRes8,
+                outStats = stats,
+            )
+        }
+        if (!ok) return null
+
+        val plan = BlockMotionPlan(
+            mbWidth = mbW,
+            mbHeight = mbH,
+            mvX = outMvX,
+            mvY = outMvY,
+            warpedMbMask = outState,
+            nonZeroWarpCount = stats[5],
+            warpDirtySrcX0 = stats[6],
+            warpDirtySrcY0 = stats[7],
+            warpDirtySrcX1 = stats[8],
+            warpDirtySrcY1 = stats[9],
+        )
+        val resDiff = TemporalDiffResult(
+            blockWidth = bw,
+            blockHeight = bh,
+            totalBlocks = total8,
+            dirtyBlockCount = stats[0],
+            dirtyBlocks = outRes8,
+            minDirtyX = stats[1],
+            minDirtyY = stats[2],
+            maxDirtyX = stats[3],
+            maxDirtyY = stats[4],
+        )
+        return BlockMotionResult(plan, resDiff)
+    }
+
+    fun applyBlockMotionWarp(
+        baseAnchorSrc: Bitmap,
+        dstAnchorSrc: Bitmap,
+        baseRefOut: Bitmap,
+        dstRefOut: Bitmap,
+        blockMotion: BlockMotionPlan,
+        scale: Int,
+    ) {
+        if (NativeAnimBridge.isAvailable()) {
+            if (NativeAnimBridge.nativeApplyBlockMotionWarp(
+                    baseAnchorBitmap = baseAnchorSrc,
+                    dstAnchorBitmap = dstAnchorSrc,
+                    baseRefOutBitmap = baseRefOut,
+                    dstRefOutBitmap = dstRefOut,
+                    mbW = blockMotion.mbWidth,
+                    mbH = blockMotion.mbHeight,
+                    scale = scale,
+                    mvX = blockMotion.mvX,
+                    mvY = blockMotion.mvY,
+                    warpedMbMask = blockMotion.warpedMbMask,
+                )
+            ) {
+                return
+            }
+        }
+        applyBlockMotionWarpKotlin(
+            baseAnchorSrc = baseAnchorSrc,
+            dstAnchorSrc = dstAnchorSrc,
+            baseRefOut = baseRefOut,
+            dstRefOut = dstRefOut,
+            blockMotion = blockMotion,
+            scale = scale,
+        )
+    }
+
+    private fun unionAlignedRects(a: IntArray, b: IntArray, outW: Int, outH: Int): IntArray {
+        val aValid = a[2] > 0 && a[3] > 0
+        val bValid = b[2] > 0 && b[3] > 0
+        if (!aValid && !bValid) return intArrayOf(0, 0, 0, 0)
+        if (!aValid) return b
+        if (!bValid) return a
+        val x0 = (min(a[0], b[0]) and 15.inv()).coerceIn(0, outW)
+        val y0 = (min(a[1], b[1]) and 15.inv()).coerceIn(0, outH)
+        val x1 = ((max(a[0] + a[2], b[0] + b[2]) + 15) and 15.inv()).coerceIn(x0, outW)
+        val y1 = ((max(a[1] + a[3], b[1] + b[3]) + 15) and 15.inv()).coerceIn(y0, outH)
+        return intArrayOf(x0, y0, x1 - x0, y1 - y0)
     }
 
     @JvmOverloads
@@ -673,6 +959,154 @@ object TemporalFrameAnalyzer {
                     diff = bestDiff,
                     writeMask = writeMask,
                 )
+            }
+
+            val atlas = tryBuildMultiTileRoiAtlas(
+                diff = bestDiff,
+                srcW = srcW,
+                srcH = srcH,
+                tileSize = tilePlan.tileSize,
+                overlapIn = tilePlan.overlapIn,
+                scale = scale,
+                maskDilationBlocks = maskDilationBlocks,
+                writeMask = writeMask,
+            )
+            if (atlas != null) {
+                return FrameExecutionPlan.MultiTileRoiAtlas(
+                    refSlotIndex = bestSlotIdx,
+                    atlasTileSize = tilePlan.tileSize,
+                    patches = atlas.patches,
+                    diff = bestDiff,
+                    encoderDirtyX = atlas.encX,
+                    encoderDirtyY = atlas.encY,
+                    encoderDirtyW = atlas.encW,
+                    encoderDirtyH = atlas.encH,
+                    writeMask = writeMask,
+                )
+            }
+        }
+
+        // 16x16 Block Motion Compensation (BMC + OBMC Warp) for local foreground/multi-object motion
+        // when zero-motion diff misses SingleTileRoi/Atlas and marks >= 3 grid tiles dirty (10%..85% dirty blocks).
+        val dirtyPercent = if (bestDiff.totalBlocks > 0) {
+            (bestDiff.dirtyBlockCount.toLong() * 100L) / bestDiff.totalBlocks.toLong()
+        } else {
+            100L
+        }
+        if (tilePlan.tileCount >= 4 && gridTiles.dirtyCount >= 3 && dirtyPercent in 8L..85L) {
+            val bestSlot = ring.getSlot(bestSlotIdx)
+            if (bestSlot != null && bestSlot.populated) {
+                val bmc = estimateBlockMotion(
+                    curBitmap = curSrc,
+                    refBitmap = bestSlot.anchorSrc,
+                    format = format,
+                    zeroDiff = bestDiff,
+                    warpChainAges = bestSlot.warpChainAge,
+                    maxShift = MAX_BMC_SHIFT,
+                )
+                if (bmc != null && bmc.plan.nonZeroWarpCount >= 2) {
+                    val warpEncRect = bmc.plan.alignedWarpEncoderRect(scale, outW, outH)
+                    if (bmc.residualDiff.isIdentical) {
+                        return FrameExecutionPlan.BlockMotionWarpOnly(
+                            refSlotIndex = bestSlotIdx,
+                            blockMotion = bmc.plan,
+                            encoderDirtyX = warpEncRect[0],
+                            encoderDirtyY = warpEncRect[1],
+                            encoderDirtyW = warpEncRect[2],
+                            encoderDirtyH = warpEncRect[3],
+                        )
+                    }
+
+                    val bmcMask = if (enableMaskedWriteBack) {
+                        buildWriteMask(bmc.residualDiff, srcW, srcH, maskDilationBlocks)
+                    } else {
+                        null
+                    }
+                    val bmcRoi = tryBuildSingleTileRoi(
+                        diff = bmc.residualDiff,
+                        srcW = srcW,
+                        srcH = srcH,
+                        tileSize = tilePlan.tileSize,
+                        overlapIn = tilePlan.overlapIn,
+                        scale = scale,
+                        writeMask = bmcMask,
+                    )
+                    if (bmcRoi != null) {
+                        val unionEnc = unionAlignedRects(
+                            warpEncRect,
+                            intArrayOf(bmcRoi.encoderDirtyX, bmcRoi.encoderDirtyY, bmcRoi.encoderDirtyW, bmcRoi.encoderDirtyH),
+                            outW,
+                            outH,
+                        )
+                        return FrameExecutionPlan.SingleTileRoi(
+                            refSlotIndex = bestSlotIdx,
+                            roi = bmcRoi.copy(
+                                encoderDirtyX = unionEnc[0],
+                                encoderDirtyY = unionEnc[1],
+                                encoderDirtyW = unionEnc[2],
+                                encoderDirtyH = unionEnc[3],
+                            ),
+                            diff = bmc.residualDiff,
+                            writeMask = bmcMask,
+                            blockMotion = bmc.plan,
+                        )
+                    }
+
+                    val bmcAtlas = tryBuildMultiTileRoiAtlas(
+                        diff = bmc.residualDiff,
+                        srcW = srcW,
+                        srcH = srcH,
+                        tileSize = tilePlan.tileSize,
+                        overlapIn = tilePlan.overlapIn,
+                        scale = scale,
+                        maskDilationBlocks = maskDilationBlocks,
+                        writeMask = bmcMask,
+                    )
+                    if (bmcAtlas != null) {
+                        val unionEnc = unionAlignedRects(
+                            warpEncRect,
+                            intArrayOf(bmcAtlas.encX, bmcAtlas.encY, bmcAtlas.encW, bmcAtlas.encH),
+                            outW,
+                            outH,
+                        )
+                        return FrameExecutionPlan.MultiTileRoiAtlas(
+                            refSlotIndex = bestSlotIdx,
+                            atlasTileSize = tilePlan.tileSize,
+                            patches = bmcAtlas.patches,
+                            diff = bmc.residualDiff,
+                            encoderDirtyX = unionEnc[0],
+                            encoderDirtyY = unionEnc[1],
+                            encoderDirtyW = unionEnc[2],
+                            encoderDirtyH = unionEnc[3],
+                            writeMask = bmcMask,
+                            blockMotion = bmc.plan,
+                        )
+                    }
+
+                    val bmcGrid = computeDirtyGridTiles(tilePlan, bmc.residualDiff, maskDilationBlocks, enableMaskedWriteBack)
+                    if (bmcGrid.dirtyCount <= gridTiles.dirtyCount - 2 &&
+                        bmcGrid.dirtyCount * 4 <= gridTiles.dirtyCount * 3
+                    ) {
+                        val resBox = bmcMask?.alignedEncoderRect(scale, outW, outH)
+                            ?: computeDirtyTilesOutputBox(tilePlan, bmcGrid.mask)
+                        val unionEnc = unionAlignedRects(warpEncRect, resBox, outW, outH)
+                        return FrameExecutionPlan.PartialGridTiles(
+                            refSlotIndex = bestSlotIdx,
+                            dx = 0,
+                            dy = 0,
+                            tilePlan = tilePlan,
+                            dirtyTiles = bmcGrid.mask,
+                            dirtyTileCount = bmcGrid.dirtyCount,
+                            diff = bmc.residualDiff,
+                            encoderDirtyX = unionEnc[0],
+                            encoderDirtyY = unionEnc[1],
+                            encoderDirtyW = unionEnc[2],
+                            encoderDirtyH = unionEnc[3],
+                            writeMask = bmcMask,
+                            blockMotion = bmc.plan,
+                        )
+                    }
+                }
             }
         }
 
@@ -896,6 +1330,423 @@ object TemporalFrameAnalyzer {
         val maxAllowed = needStart.coerceAtMost(maxStart)
         val centered = (needStart + needEnd - tileSize) / 2
         return centered.coerceIn(minAllowed, maxAllowed.coerceAtLeast(minAllowed))
+    }
+
+    internal data class BuiltAtlas(
+        val patches: List<AtlasPatchPlan>,
+        val encX: Int,
+        val encY: Int,
+        val encW: Int,
+        val encH: Int,
+    )
+
+    private class DirtyClusterBox(
+        var coreMinX: Int,
+        var coreMinY: Int,
+        var coreMaxX: Int,
+        var coreMaxY: Int,
+        var innerX0: Int,
+        var innerY0: Int,
+        var innerX1: Int,
+        var innerY1: Int,
+    )
+
+    @JvmOverloads
+    internal fun tryBuildMultiTileRoiAtlas(
+        diff: TemporalDiffResult,
+        srcW: Int,
+        srcH: Int,
+        tileSize: Int,
+        overlapIn: Int,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+        maskDilationBlocks: Int = DEFAULT_MASK_DILATION_BLOCKS,
+        writeMask: WriteMask? = null,
+    ): BuiltAtlas? {
+        if (diff.isIdentical || srcW <= 0 || srcH <= 0 || tileSize < 96 || tileSize % 2 != 0) {
+            return null
+        }
+        val bw = diff.blockWidth
+        val bh = diff.blockHeight
+        if (bw <= 0 || bh <= 0) return null
+
+        // Run 8-connected component labeling on raw dirtyBlocks so disjoint dirty clusters stay separate
+        // even before dilation, then expand each cluster's inner write box by max(overlapIn, maskReach).
+        val visited = BooleanArray(bw * bh)
+        val queue = IntArray(bw * bh)
+        val rawBlocks = diff.dirtyBlocks
+        val maskReach = if (writeMask != null) {
+            maskDilationBlocks.coerceIn(0, 8) * BLOCK_SIZE + HALF_BLOCK
+        } else {
+            overlapIn
+        }
+        val innerPad = max(overlapIn, maskReach)
+        val clusters = ArrayList<DirtyClusterBox>(8)
+
+        for (by in 0 until bh) {
+            for (bx in 0 until bw) {
+                val root = by * bw + bx
+                if (visited[root] || rawBlocks[root].toInt() == 0) continue
+                var head = 0
+                var tail = 0
+                visited[root] = true
+                queue[tail++] = root
+                var minBx = bx
+                var minBy = by
+                var maxBx = bx
+                var maxBy = by
+                while (head < tail) {
+                    val cur = queue[head++]
+                    val cy = cur / bw
+                    val cx = cur - cy * bw
+                    if (cx < minBx) minBx = cx
+                    if (cy < minBy) minBy = cy
+                    if (cx > maxBx) maxBx = cx
+                    if (cy > maxBy) maxBy = cy
+                    val ny0 = (cy - 1).coerceAtLeast(0)
+                    val ny1 = (cy + 1).coerceAtMost(bh - 1)
+                    val nx0 = (cx - 1).coerceAtLeast(0)
+                    val nx1 = (cx + 1).coerceAtMost(bw - 1)
+                    for (ny in ny0..ny1) {
+                        val rowOff = ny * bw
+                        for (nx in nx0..nx1) {
+                            val ni = rowOff + nx
+                            if (!visited[ni] && rawBlocks[ni].toInt() != 0) {
+                                visited[ni] = true
+                                queue[tail++] = ni
+                            }
+                        }
+                    }
+                }
+                val cMinX = minBx * BLOCK_SIZE
+                val cMinY = minBy * BLOCK_SIZE
+                val cMaxX = min(srcW, (maxBx + 1) * BLOCK_SIZE)
+                val cMaxY = min(srcH, (maxBy + 1) * BLOCK_SIZE)
+                val inX0 = if (cMinX > innerPad) cMinX - innerPad else 0
+                val inY0 = if (cMinY > innerPad) cMinY - innerPad else 0
+                val inX1 = if (cMaxX < srcW - innerPad) cMaxX + innerPad else srcW
+                val inY1 = if (cMaxY < srcH - innerPad) cMaxY + innerPad else srcH
+                clusters.add(DirtyClusterBox(cMinX, cMinY, cMaxX, cMaxY, inX0, inY0, inX1, inY1))
+            }
+        }
+
+        if (clusters.size < 2) return null
+
+        // Merge any two clusters whose inner write-back boxes overlap or touch so all remaining
+        // clusters are strictly disjoint in dstBitmap (order-independent ROI write-back).
+        var merged = true
+        while (merged && clusters.size > 1) {
+            merged = false
+            outer@ for (i in 0 until clusters.size) {
+                val a = clusters[i]
+                for (j in i + 1 until clusters.size) {
+                    val b = clusters[j]
+                    val overlapX = a.innerX0 <= b.innerX1 && b.innerX0 <= a.innerX1
+                    val overlapY = a.innerY0 <= b.innerY1 && b.innerY0 <= a.innerY1
+                    if (overlapX && overlapY) {
+                        a.coreMinX = min(a.coreMinX, b.coreMinX)
+                        a.coreMinY = min(a.coreMinY, b.coreMinY)
+                        a.coreMaxX = max(a.coreMaxX, b.coreMaxX)
+                        a.coreMaxY = max(a.coreMaxY, b.coreMaxY)
+                        a.innerX0 = min(a.innerX0, b.innerX0)
+                        a.innerY0 = min(a.innerY0, b.innerY0)
+                        a.innerX1 = max(a.innerX1, b.innerX1)
+                        a.innerY1 = max(a.innerY1, b.innerY1)
+                        clusters.removeAt(j)
+                        merged = true
+                        break@outer
+                    }
+                }
+            }
+        }
+
+        // If 5..6 tiny clusters exist, greedily merge the closest pair by union-area delta down to 4.
+        while (clusters.size in 5..6) {
+            var bestI = 0
+            var bestJ = 1
+            var bestDelta = Long.MAX_VALUE
+            for (i in 0 until clusters.size) {
+                val a = clusters[i]
+                val areaA = (a.innerX1 - a.innerX0).toLong() * (a.innerY1 - a.innerY0).toLong()
+                for (j in i + 1 until clusters.size) {
+                    val b = clusters[j]
+                    val areaB = (b.innerX1 - b.innerX0).toLong() * (b.innerY1 - b.innerY0).toLong()
+                    val ux0 = min(a.innerX0, b.innerX0)
+                    val uy0 = min(a.innerY0, b.innerY0)
+                    val ux1 = max(a.innerX1, b.innerX1)
+                    val uy1 = max(a.innerY1, b.innerY1)
+                    val unionArea = (ux1 - ux0).toLong() * (uy1 - uy0).toLong()
+                    val delta = unionArea - areaA - areaB
+                    if (delta < bestDelta) {
+                        bestDelta = delta
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+            val a = clusters[bestI]
+            val b = clusters[bestJ]
+            a.coreMinX = min(a.coreMinX, b.coreMinX)
+            a.coreMinY = min(a.coreMinY, b.coreMinY)
+            a.coreMaxX = max(a.coreMaxX, b.coreMaxX)
+            a.coreMaxY = max(a.coreMaxY, b.coreMaxY)
+            a.innerX0 = min(a.innerX0, b.innerX0)
+            a.innerY0 = min(a.innerY0, b.innerY0)
+            a.innerX1 = max(a.innerX1, b.innerX1)
+            a.innerY1 = max(a.innerY1, b.innerY1)
+            clusters.removeAt(bestJ)
+            // Re-merge any newly overlapping boxes.
+            var recheck = true
+            while (recheck && clusters.size > 1) {
+                recheck = false
+                loop2@ for (i in 0 until clusters.size) {
+                    val c1 = clusters[i]
+                    for (j in i + 1 until clusters.size) {
+                        val c2 = clusters[j]
+                        if (c1.innerX0 <= c2.innerX1 && c2.innerX0 <= c1.innerX1 &&
+                            c1.innerY0 <= c2.innerY1 && c2.innerY0 <= c1.innerY1
+                        ) {
+                            c1.coreMinX = min(c1.coreMinX, c2.coreMinX)
+                            c1.coreMinY = min(c1.coreMinY, c2.coreMinY)
+                            c1.coreMaxX = max(c1.coreMaxX, c2.coreMaxX)
+                            c1.coreMaxY = max(c1.coreMaxY, c2.coreMaxY)
+                            c1.innerX0 = min(c1.innerX0, c2.innerX0)
+                            c1.innerY0 = min(c1.innerY0, c2.innerY0)
+                            c1.innerX1 = max(c1.innerX1, c2.innerX1)
+                            c1.innerY1 = max(c1.innerY1, c2.innerY1)
+                            clusters.removeAt(j)
+                            recheck = true
+                            break@loop2
+                        }
+                    }
+                }
+            }
+        }
+
+        if (clusters.size !in 2..4) return null
+
+        val cleanScale = scale.coerceIn(2, 4)
+        val effOverlap = TilePlan.clampOverlapIn(tileSize, overlapIn)
+        // Minimum internal receptive-field gutter between adjacent slots inside [T, T].
+        // Note: on TwoPass2x virtual tiles (`tileSize <= 128`), `12` virtual px = `24` Pass-2 mid px.
+        val minRfGutter = when {
+            tileSize <= 128 -> 12
+            maskDilationBlocks >= WIDE_RF_MASK_DILATION_BLOCKS -> 20
+            else -> 16
+        }
+        val gutter = max(effOverlap, minRfGutter)
+        val half = tileSize / 2
+
+        val layouts: List<Array<IntArray>> = if (clusters.size == 2) {
+            listOf(
+                arrayOf(intArrayOf(0, 0, half, tileSize), intArrayOf(half, 0, half, tileSize)),
+                arrayOf(intArrayOf(0, 0, tileSize, half), intArrayOf(0, half, tileSize, half)),
+                arrayOf(intArrayOf(0, 0, half, half), intArrayOf(half, half, half, half)),
+            )
+        } else {
+            listOf(
+                arrayOf(
+                    intArrayOf(0, 0, half, half),
+                    intArrayOf(half, 0, half, half),
+                    intArrayOf(0, half, half, half),
+                    intArrayOf(half, half, half, half),
+                ),
+            )
+        }
+
+        val outW = srcW * cleanScale
+        val outH = srcH * cleanScale
+        val globalEncRect = writeMask?.alignedEncoderRect(cleanScale, outW, outH)
+
+        for (slots in layouts) {
+            val packed = tryAssignClustersToSlots(
+                clusters = clusters,
+                slots = slots,
+                srcW = srcW,
+                srcH = srcH,
+                tileSize = tileSize,
+                effOverlap = effOverlap,
+                gutter = gutter,
+                cleanScale = cleanScale,
+            ) ?: continue
+
+            val encX: Int
+            val encY: Int
+            val encW: Int
+            val encH: Int
+            if (globalEncRect != null && globalEncRect[2] > 0 && globalEncRect[3] > 0) {
+                encX = globalEncRect[0]
+                encY = globalEncRect[1]
+                encW = globalEncRect[2]
+                encH = globalEncRect[3]
+            } else {
+                var minDstX = outW
+                var minDstY = outH
+                var maxDstX = 0
+                var maxDstY = 0
+                for (p in packed) {
+                    minDstX = min(minDstX, p.roi.dstX)
+                    minDstY = min(minDstY, p.roi.dstY)
+                    maxDstX = max(maxDstX, p.roi.dstX + p.roi.validW)
+                    maxDstY = max(maxDstY, p.roi.dstY + p.roi.validH)
+                }
+                val ax0 = (minDstX and 15.inv()).coerceIn(0, outW)
+                val ay0 = (minDstY and 15.inv()).coerceIn(0, outH)
+                val ax1 = ((maxDstX + 15) and 15.inv()).coerceIn(ax0, outW)
+                val ay1 = ((maxDstY + 15) and 15.inv()).coerceIn(ay0, outH)
+                encX = ax0
+                encY = ay0
+                encW = ax1 - ax0
+                encH = ay1 - ay0
+            }
+            return BuiltAtlas(packed, encX, encY, encW, encH)
+        }
+        return null
+    }
+
+    private fun tryAssignClustersToSlots(
+        clusters: List<DirtyClusterBox>,
+        slots: Array<IntArray>,
+        srcW: Int,
+        srcH: Int,
+        tileSize: Int,
+        effOverlap: Int,
+        gutter: Int,
+        cleanScale: Int,
+    ): List<AtlasPatchPlan>? {
+        val k = clusters.size
+        if (k > slots.size) return null
+        val usedSlot = BooleanArray(slots.size)
+        val result = arrayOfNulls<AtlasPatchPlan>(k)
+
+        fun backtrack(cIdx: Int): Boolean {
+            if (cIdx == k) return true
+            val c = clusters[cIdx]
+            for (sIdx in slots.indices) {
+                if (usedSlot[sIdx]) continue
+                val s = slots[sIdx]
+                val patch = buildSingleAtlasPatch(
+                    c = c,
+                    slotX = s[0],
+                    slotY = s[1],
+                    slotW = s[2],
+                    slotH = s[3],
+                    srcW = srcW,
+                    srcH = srcH,
+                    tileSize = tileSize,
+                    effOverlap = effOverlap,
+                    gutter = gutter,
+                    cleanScale = cleanScale,
+                ) ?: continue
+                usedSlot[sIdx] = true
+                result[cIdx] = patch
+                if (backtrack(cIdx + 1)) return true
+                usedSlot[sIdx] = false
+                result[cIdx] = null
+            }
+            return false
+        }
+
+        if (!backtrack(0)) return null
+        return result.map { it!! }
+    }
+
+    private fun buildSingleAtlasPatch(
+        c: DirtyClusterBox,
+        slotX: Int,
+        slotY: Int,
+        slotW: Int,
+        slotH: Int,
+        srcW: Int,
+        srcH: Int,
+        tileSize: Int,
+        effOverlap: Int,
+        gutter: Int,
+        cleanScale: Int,
+    ): AtlasPatchPlan? {
+        val innerW = c.innerX1 - c.innerX0
+        val innerH = c.innerY1 - c.innerY0
+        if (innerW <= 0 || innerH <= 0) return null
+
+        val featherLeft = c.innerX0 > 0
+        val featherTop = c.innerY0 > 0
+        val featherRight = c.innerX1 < srcW
+        val featherBottom = c.innerY1 < srcH
+
+        val marginL = when {
+            slotX > 0 -> gutter
+            featherLeft -> effOverlap
+            else -> 0
+        }
+        val marginR = when {
+            slotX + slotW < tileSize -> gutter
+            featherRight -> effOverlap
+            else -> 0
+        }
+        val marginT = when {
+            slotY > 0 -> gutter
+            featherTop -> effOverlap
+            else -> 0
+        }
+        val marginB = when {
+            slotY + slotH < tileSize -> gutter
+            featherBottom -> effOverlap
+            else -> 0
+        }
+
+        if (innerW + marginL + marginR > slotW || innerH + marginT + marginB > slotH) {
+            return null
+        }
+
+        val slackX = slotW - marginL - marginR - innerW
+        val slackY = slotH - marginT - marginB - innerH
+        val localInnerX0 = marginL + slackX / 2
+        val localInnerY0 = marginT + slackY / 2
+        val cropSrcX = c.innerX0 - localInnerX0
+        val cropSrcY = c.innerY0 - localInnerY0
+
+        val dstX = c.innerX0 * cleanScale
+        val dstY = c.innerY0 * cleanScale
+        val validX0 = (slotX + localInnerX0) * cleanScale
+        val validY0 = (slotY + localInnerY0) * cleanScale
+        val validW = innerW * cleanScale
+        val validH = innerH * cleanScale
+        val outW = srcW * cleanScale
+        val outH = srcH * cleanScale
+        val pEncX0 = (dstX and 15.inv()).coerceIn(0, outW)
+        val pEncY0 = (dstY and 15.inv()).coerceIn(0, outH)
+        val pEncX1 = ((dstX + validW + 15) and 15.inv()).coerceIn(pEncX0, outW)
+        val pEncY1 = ((dstY + validH + 15) and 15.inv()).coerceIn(pEncY0, outH)
+
+        return AtlasPatchPlan(
+            slotX = slotX,
+            slotY = slotY,
+            slotW = slotW,
+            slotH = slotH,
+            cropSrcX = cropSrcX,
+            cropSrcY = cropSrcY,
+            roi = RoiPlan(
+                roiSrcX = cropSrcX,
+                roiSrcY = cropSrcY,
+                dstX = dstX,
+                dstY = dstY,
+                validX0 = validX0,
+                validY0 = validY0,
+                validW = validW,
+                validH = validH,
+                featherLeft = featherLeft,
+                featherTop = featherTop,
+                featherRight = featherRight,
+                featherBottom = featherBottom,
+                coreSrcX0 = c.coreMinX.coerceIn(0, srcW),
+                coreSrcY0 = c.coreMinY.coerceIn(0, srcH),
+                coreSrcX1 = c.coreMaxX.coerceIn(0, srcW),
+                coreSrcY1 = c.coreMaxY.coerceIn(0, srcH),
+                encoderDirtyX = pEncX0,
+                encoderDirtyY = pEncY0,
+                encoderDirtyW = pEncX1 - pEncX0,
+                encoderDirtyH = pEncY1 - pEncY0,
+            ),
+        )
     }
 
     private fun computeDirtyTilesOutputBox(tilePlan: TilePlan, dirtyTiles: BooleanArray): IntArray {
@@ -1317,6 +2168,480 @@ object TemporalFrameAnalyzer {
         src.getPixels(patch, 0, rw, x0, y0, rw, rh)
         dst.setPixels(patch, 0, rw, x0, y0, rw, rh)
     }
+
+    private fun median3(a: Int, b: Int, c: Int): Int {
+        var x = a
+        var y = b
+        var z = c
+        if (x > y) { val t = x; x = y; y = t }
+        if (y > z) { val t = y; y = z; z = t }
+        if (x > y) { val t = x; x = y; y = t }
+        return y
+    }
+
+    internal fun estimateBlockMotionKotlin(
+        curBitmap: Bitmap,
+        refBitmap: Bitmap,
+        format: Int,
+        maxShift: Int,
+        zeroDiffDirtyBlocks: ByteArray,
+        warpChainAges: ByteArray?,
+        outMvX: ShortArray,
+        outMvY: ShortArray,
+        outWarpedMbMask: ByteArray,
+        outResidualDirty8x8: ByteArray,
+        outStats: IntArray,
+    ): Boolean {
+        val w = curBitmap.width
+        val h = curBitmap.height
+        if (w <= 0 || h <= 0 || refBitmap.width != w || refBitmap.height != h) return false
+        val bw = (w + 7) / 8
+        val bh = (h + 7) / 8
+        val mbW = (w + 15) / 16
+        val mbH = (h + 15) / 16
+        val curPx = readPixels(curBitmap)
+        val refPx = readPixels(refBitmap)
+        val curY = IntArray(w * h) { pixelLumaFromArgb(curPx[it]) }
+        val refY = IntArray(w * h) { pixelLumaFromArgb(refPx[it]) }
+        val limit = maxShift.coerceIn(4, 48)
+        val isGif = format == AnimHeader.FORMAT_GIF
+        val ldsp = arrayOf(
+            intArrayOf(0, -2), intArrayOf(1, -1), intArrayOf(2, 0), intArrayOf(1, 1),
+            intArrayOf(0, 2), intArrayOf(-1, 1), intArrayOf(-2, 0), intArrayOf(-1, -1),
+        )
+        val sdsp = arrayOf(intArrayOf(0, -1), intArrayOf(1, 0), intArrayOf(0, 1), intArrayOf(-1, 0))
+
+        fun isSubClean(x0: Int, y0: Int, x1: Int, y1: Int, dx: Int, dy: Int): Boolean {
+            var minY = 255
+            var maxY = 0
+            for (y in y0 until y1) {
+                val rOff = y * w
+                for (x in x0 until x1) {
+                    val v = curY[rOff + x]
+                    if (v < minY) minY = v
+                    if (v > maxY) maxY = v
+                }
+            }
+            val sharp = (dx != 0 || dy != 0) && (maxY - minY >= 48)
+            val peakHard = if (sharp) (if (isGif) 22 else 12) else (if (isGif) 28 else 16)
+            val peakSoft = if (sharp) (if (isGif) 14 else 8) else (if (isGif) 18 else 10)
+            val tighten = if (sharp) 0.75f else 1.0f
+            val quadMaxT = (if (isGif) 9.0f else 5.2f) * tighten
+            val quadMeanT = (if (isGif) 3.2f else 1.8f) * tighten
+
+            var softCount = 0
+            var quadCount = 0
+            var sumQuad = 0f
+            var maxQuad = 0f
+            var qy = y0
+            while (qy < y1) {
+                val qy1 = min(y1, qy + 2)
+                var qx = x0
+                while (qx < x1) {
+                    val qx1 = min(x1, qx + 2)
+                    var sR = 0
+                    var sG = 0
+                    var sB = 0
+                    var valid = 0
+                    for (py in qy until qy1) {
+                        for (px in qx until qx1) {
+                            val cp = curPx[py * w + px]
+                            val rp = refPx[(py - dy) * w + (px - dx)]
+                            val ca = (cp ushr 24) and 0xFF
+                            val ra = (rp ushr 24) and 0xFF
+                            if (ca == 0 && ra == 0) continue
+                            if (abs(ca - ra) >= 2) return false
+                            val dr = ((cp ushr 16) and 0xFF) - ((rp ushr 16) and 0xFF)
+                            val dg = ((cp ushr 8) and 0xFF) - ((rp ushr 8) and 0xFF)
+                            val db = (cp and 0xFF) - (rp and 0xFF)
+                            val pm = max(abs(dr), max(abs(dg), abs(db)))
+                            if (pm >= peakHard) return false
+                            if (pm >= peakSoft && ++softCount >= 2) return false
+                            sR += dr
+                            sG += dg
+                            sB += db
+                            valid++
+                        }
+                    }
+                    if (valid > 0) {
+                        val inv = 1f / valid
+                        val qd = max(abs(sR) * inv, max(abs(sG) * inv, abs(sB) * inv))
+                        if (qd > maxQuad) maxQuad = qd
+                        sumQuad += qd
+                        quadCount++
+                    }
+                    qx += 2
+                }
+                qy += 2
+            }
+            if (quadCount > 0 && (maxQuad >= quadMaxT || (sumQuad / quadCount) >= quadMeanT)) {
+                return false
+            }
+            return true
+        }
+
+        java.util.Arrays.fill(outMvX, 0.toShort())
+        java.util.Arrays.fill(outMvY, 0.toShort())
+        java.util.Arrays.fill(outWarpedMbMask, 0.toByte())
+        java.util.Arrays.fill(outResidualDirty8x8, 0.toByte())
+
+        for (mby in 0 until mbH) {
+            val y0 = mby * 16
+            val y1 = min(h, y0 + 16)
+            for (mbx in 0 until mbW) {
+                val mbi = mby * mbW + mbx
+                val x0 = mbx * 16
+                val x1 = min(w, x0 + 16)
+                var anyDirty = false
+                for (sy in 0..1) {
+                    val by = mby * 2 + sy
+                    if (by >= bh) continue
+                    for (sx in 0..1) {
+                        val bx = mbx * 2 + sx
+                        if (bx >= bw) continue
+                        if (zeroDiffDirtyBlocks[by * bw + bx].toInt() != 0) anyDirty = true
+                    }
+                }
+                if (!anyDirty) {
+                    outWarpedMbMask[mbi] = 0
+                    continue
+                }
+                val age = warpChainAges?.getOrNull(mbi)?.let { it.toInt() and 0xFF } ?: 0
+                if (age >= MAX_WARP_CHAIN_AGE || (x1 - x0) < 8 || (y1 - y0) < 8) {
+                    outWarpedMbMask[mbi] = 2
+                    for (sy in 0..1) {
+                        val by = mby * 2 + sy
+                        if (by >= bh) continue
+                        for (sx in 0..1) {
+                            val bx = mbx * 2 + sx
+                            if (bx >= bw) continue
+                            outResidualDirty8x8[by * bw + bx] = zeroDiffDirtyBlocks[by * bw + bx]
+                        }
+                    }
+                    continue
+                }
+
+                val minDx = max(-limit, x1 - w)
+                val maxDx = min(limit, x0)
+                val minDy = max(-limit, y1 - h)
+                val maxDy = min(limit, y0)
+
+                fun blockSad(dx: Int, dy: Int, cutoff: Int): Int {
+                    var sad = 0
+                    for (y in y0 until y1) {
+                        val cOff = y * w + x0
+                        val rOff = (y - dy) * w + (x0 - dx)
+                        for (lx in 0 until (x1 - x0)) {
+                            val ca = (curPx[cOff + lx] ushr 24) and 0xFF
+                            val ra = (refPx[rOff + lx] ushr 24) and 0xFF
+                            sad += abs(curY[cOff + lx] - refY[rOff + lx]) + abs(ca - ra)
+                        }
+                        if (sad >= cutoff) return sad
+                    }
+                    return sad
+                }
+
+                var bestDx = 0
+                var bestDy = 0
+                var bestSad = blockSad(0, 0, Int.MAX_VALUE)
+
+                fun tryCand(rawDx: Int, rawDy: Int) {
+                    val dx = rawDx.coerceIn(minDx, maxDx)
+                    val dy = rawDy.coerceIn(minDy, maxDy)
+                    val s = blockSad(dx, dy, bestSad)
+                    if (s < bestSad || (s == bestSad && abs(dx) + abs(dy) < abs(bestDx) + abs(bestDy))) {
+                        bestSad = s
+                        bestDx = dx
+                        bestDy = dy
+                    }
+                }
+
+                if (mbx > 0) tryCand(outMvX[mbi - 1].toInt(), outMvY[mbi - 1].toInt())
+                if (mby > 0) {
+                    tryCand(outMvX[mbi - mbW].toInt(), outMvY[mbi - mbW].toInt())
+                    if (mbx > 0) {
+                        val tr = if (mbx + 1 < mbW) mbi - mbW + 1 else mbi - mbW
+                        tryCand(
+                            median3(outMvX[mbi - 1].toInt(), outMvX[mbi - mbW].toInt(), outMvX[tr].toInt()),
+                            median3(outMvY[mbi - 1].toInt(), outMvY[mbi - mbW].toInt(), outMvY[tr].toInt()),
+                        )
+                    }
+                }
+
+                val coarseSeeds = arrayOf(
+                    intArrayOf(8, 0), intArrayOf(-8, 0), intArrayOf(0, 8), intArrayOf(0, -8),
+                    intArrayOf(8, 8), intArrayOf(-8, 8), intArrayOf(8, -8), intArrayOf(-8, -8),
+                    intArrayOf(16, 0), intArrayOf(-16, 0), intArrayOf(0, 16), intArrayOf(0, -16),
+                    intArrayOf(16, 16), intArrayOf(-16, 16), intArrayOf(16, -16), intArrayOf(-16, -16),
+                )
+                for (seed in coarseSeeds) {
+                    if (bestSad == 0) break
+                    if (seed[0] in minDx..maxDx && seed[1] in minDy..maxDy) {
+                        tryCand(seed[0], seed[1])
+                    }
+                }
+                if (bestSad > 0) {
+                    val cx4 = bestDx
+                    val cy4 = bestDy
+                    val step4 = arrayOf(
+                        intArrayOf(4, 0), intArrayOf(-4, 0), intArrayOf(0, 4), intArrayOf(0, -4),
+                        intArrayOf(4, 4), intArrayOf(-4, 4), intArrayOf(4, -4), intArrayOf(-4, -4),
+                    )
+                    for (s4 in step4) {
+                        val nx = cx4 + s4[0]
+                        val ny = cy4 + s4[1]
+                        if (nx in minDx..maxDx && ny in minDy..maxDy) {
+                            tryCand(nx, ny)
+                        }
+                    }
+                }
+
+                for (iter in 0 until 8) {
+                    if (bestSad == 0) break
+                    val cx = bestDx
+                    val cy = bestDy
+                    for (off in ldsp) {
+                        val nx = cx + off[0]
+                        val ny = cy + off[1]
+                        if (nx !in minDx..maxDx || ny !in minDy..maxDy) continue
+                        val s = blockSad(nx, ny, bestSad)
+                        if (s < bestSad) {
+                            bestSad = s
+                            bestDx = nx
+                            bestDy = ny
+                        }
+                    }
+                    if (bestDx == cx && bestDy == cy) break
+                }
+                if (bestSad > 0) {
+                    val cx = bestDx
+                    val cy = bestDy
+                    for (off in sdsp) {
+                        val nx = cx + off[0]
+                        val ny = cy + off[1]
+                        if (nx !in minDx..maxDx || ny !in minDy..maxDy) continue
+                        val s = blockSad(nx, ny, bestSad)
+                        if (s < bestSad) {
+                            bestSad = s
+                            bestDx = nx
+                            bestDy = ny
+                        }
+                    }
+                }
+
+                var okWarp = (bestDx != 0 || bestDy != 0)
+                if (okWarp) {
+                    for (sy in 0..1) {
+                        val by = mby * 2 + sy
+                        if (by >= bh || !okWarp) continue
+                        for (sx in 0..1) {
+                            val bx = mbx * 2 + sx
+                            if (bx >= bw) continue
+                            if (!isSubClean(bx * 8, by * 8, min(w, (bx + 1) * 8), min(h, (by + 1) * 8), bestDx, bestDy)) {
+                                okWarp = false
+                                break
+                            }
+                        }
+                    }
+                }
+
+                if (okWarp) {
+                    outMvX[mbi] = bestDx.toShort()
+                    outMvY[mbi] = bestDy.toShort()
+                    outWarpedMbMask[mbi] = 1
+                } else {
+                    outWarpedMbMask[mbi] = 2
+                    for (sy in 0..1) {
+                        val by = mby * 2 + sy
+                        if (by >= bh) continue
+                        for (sx in 0..1) {
+                            val bx = mbx * 2 + sx
+                            if (bx >= bw) continue
+                            outResidualDirty8x8[by * bw + bx] = zeroDiffDirtyBlocks[by * bw + bx]
+                        }
+                    }
+                }
+            }
+        }
+
+        var resCount = 0
+        var minResX = w
+        var minResY = h
+        var maxResX = 0
+        var maxResY = 0
+        for (by in 0 until bh) {
+            for (bx in 0 until bw) {
+                if (outResidualDirty8x8[by * bw + bx].toInt() != 0) {
+                    resCount++
+                    minResX = min(minResX, bx * 8)
+                    minResY = min(minResY, by * 8)
+                    maxResX = max(maxResX, min(w, (bx + 1) * 8))
+                    maxResY = max(maxResY, min(h, (by + 1) * 8))
+                }
+            }
+        }
+
+        var nonZeroWarp = 0
+        var wMinX = w
+        var wMinY = h
+        var wMaxX = 0
+        var wMaxY = 0
+        for (mby in 0 until mbH) {
+            for (mbx in 0 until mbW) {
+                if (outWarpedMbMask[mby * mbW + mbx].toInt() == 1) {
+                    nonZeroWarp++
+                    wMinX = min(wMinX, max(0, mbx * 16 - 4))
+                    wMinY = min(wMinY, max(0, mby * 16 - 4))
+                    wMaxX = max(wMaxX, min(w, (mbx + 1) * 16 + 4))
+                    wMaxY = max(wMaxY, min(h, (mby + 1) * 16 + 4))
+                }
+            }
+        }
+
+        outStats[0] = resCount
+        outStats[1] = if (resCount > 0) minResX else 0
+        outStats[2] = if (resCount > 0) minResY else 0
+        outStats[3] = if (resCount > 0) maxResX else 0
+        outStats[4] = if (resCount > 0) maxResY else 0
+        outStats[5] = nonZeroWarp
+        outStats[6] = if (nonZeroWarp > 0) wMinX else 0
+        outStats[7] = if (nonZeroWarp > 0) wMinY else 0
+        outStats[8] = if (nonZeroWarp > 0) wMaxX else 0
+        outStats[9] = if (nonZeroWarp > 0) wMaxY else 0
+        return true
+    }
+
+    internal fun applyBlockMotionWarpKotlin(
+        baseAnchorSrc: Bitmap,
+        dstAnchorSrc: Bitmap,
+        baseRefOut: Bitmap,
+        dstRefOut: Bitmap,
+        blockMotion: BlockMotionPlan,
+        scale: Int,
+    ) {
+        val w = baseAnchorSrc.width
+        val h = baseAnchorSrc.height
+        val mbW = blockMotion.mbWidth
+        val mbH = blockMotion.mbHeight
+        val aSrc = readPixels(baseAnchorSrc)
+        val aDst = IntArray(w * h)
+        for (mby in 0 until mbH) {
+            val y0 = mby * 16
+            val y1 = min(h, y0 + 16)
+            for (mbx in 0 until mbW) {
+                val mbi = mby * mbW + mbx
+                val st = blockMotion.warpedMbMask[mbi].toInt()
+                val dx = if (st == 1) blockMotion.mvX[mbi].toInt() else 0
+                val dy = if (st == 1) blockMotion.mvY[mbi].toInt() else 0
+                val x0 = mbx * 16
+                val x1 = min(w, x0 + 16)
+                val sx0 = (x0 - dx).coerceIn(0, w - (x1 - x0))
+                for (y in y0 until y1) {
+                    val sy = (y - dy).coerceIn(0, h - 1)
+                    System.arraycopy(aSrc, sy * w + sx0, aDst, y * w + x0, x1 - x0)
+                }
+            }
+        }
+        dstAnchorSrc.setPixels(aDst, 0, w, 0, 0, w, h)
+
+        val outW = baseRefOut.width
+        val outH = baseRefOut.height
+        val rSrc = readPixels(baseRefOut)
+        val rDst = IntArray(outW * outH)
+        val mbOut = 16 * scale
+        for (mby in 0 until mbH) {
+            val oy0 = mby * mbOut
+            val oy1 = min(outH, oy0 + mbOut)
+            for (mbx in 0 until mbW) {
+                val mbi = mby * mbW + mbx
+                val st = blockMotion.warpedMbMask[mbi].toInt()
+                val dxOut = (if (st == 1) blockMotion.mvX[mbi].toInt() else 0) * scale
+                val dyOut = (if (st == 1) blockMotion.mvY[mbi].toInt() else 0) * scale
+                val ox0 = mbx * mbOut
+                val ox1 = min(outW, ox0 + mbOut)
+                val sox0 = (ox0 - dxOut).coerceIn(0, outW - (ox1 - ox0))
+                for (oy in oy0 until oy1) {
+                    val soy = (oy - dyOut).coerceIn(0, outH - 1)
+                    System.arraycopy(rSrc, soy * outW + sox0, rDst, oy * outW + ox0, ox1 - ox0)
+                }
+            }
+        }
+
+        val fHalf = 2 * scale
+        val fSpan = 2 * fHalf
+        val invSpan = 1f / fSpan
+        fun blendArgb(p0: Int, p1: Int, w1: Float): Int {
+            val w0 = 1f - w1
+            val a = (w0 * ((p0 ushr 24) and 0xFF) + w1 * ((p1 ushr 24) and 0xFF) + 0.5f).toInt().coerceIn(0, 255)
+            val r = (w0 * ((p0 ushr 16) and 0xFF) + w1 * ((p1 ushr 16) and 0xFF) + 0.5f).toInt().coerceIn(0, 255)
+            val g = (w0 * ((p0 ushr 8) and 0xFF) + w1 * ((p1 ushr 8) and 0xFF) + 0.5f).toInt().coerceIn(0, 255)
+            val b = (w0 * (p0 and 0xFF) + w1 * (p1 and 0xFF) + 0.5f).toInt().coerceIn(0, 255)
+            return (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        for (mby in 0 until mbH) {
+            val oy0 = mby * mbOut
+            val oy1 = min(outH, oy0 + mbOut)
+            for (mbx in 1 until mbW) {
+                val iL = mby * mbW + (mbx - 1)
+                val iR = mby * mbW + mbx
+                val sDxL = if (blockMotion.warpedMbMask[iL].toInt() == 1) blockMotion.mvX[iL].toInt() else 0
+                val sDyL = if (blockMotion.warpedMbMask[iL].toInt() == 1) blockMotion.mvY[iL].toInt() else 0
+                val sDxR = if (blockMotion.warpedMbMask[iR].toInt() == 1) blockMotion.mvX[iR].toInt() else 0
+                val sDyR = if (blockMotion.warpedMbMask[iR].toInt() == 1) blockMotion.mvY[iR].toInt() else 0
+                val jumpX = max(abs(sDxL - sDxR), abs(sDyL - sDyR))
+                if (jumpX == 0 || jumpX > 3) continue
+                val dxL = sDxL * scale
+                val dyL = sDyL * scale
+                val dxR = sDxR * scale
+                val dyR = sDyR * scale
+                val seamX = mbx * mbOut
+                for (oy in oy0 until oy1) {
+                    val syL = (oy - dyL).coerceIn(0, outH - 1)
+                    val syR = (oy - dyR).coerceIn(0, outH - 1)
+                    for (t in 0 until fSpan) {
+                        val ox = seamX - fHalf + t
+                        if (ox !in 0 until outW) continue
+                        val pL = rSrc[syL * outW + (ox - dxL).coerceIn(0, outW - 1)]
+                        val pR = rSrc[syR * outW + (ox - dxR).coerceIn(0, outW - 1)]
+                        rDst[oy * outW + ox] = blendArgb(pL, pR, (t + 0.5f) * invSpan)
+                    }
+                }
+            }
+        }
+        for (mby in 1 until mbH) {
+            val seamY = mby * mbOut
+            for (mbx in 0 until mbW) {
+                val iT = (mby - 1) * mbW + mbx
+                val iB = mby * mbW + mbx
+                val sDxT = if (blockMotion.warpedMbMask[iT].toInt() == 1) blockMotion.mvX[iT].toInt() else 0
+                val sDyT = if (blockMotion.warpedMbMask[iT].toInt() == 1) blockMotion.mvY[iT].toInt() else 0
+                val sDxB = if (blockMotion.warpedMbMask[iB].toInt() == 1) blockMotion.mvX[iB].toInt() else 0
+                val sDyB = if (blockMotion.warpedMbMask[iB].toInt() == 1) blockMotion.mvY[iB].toInt() else 0
+                val jumpY = max(abs(sDxT - sDxB), abs(sDyT - sDyB))
+                if (jumpY == 0 || jumpY > 3) continue
+                val dxT = sDxT * scale
+                val dyT = sDyT * scale
+                val dxB = sDxB * scale
+                val dyB = sDyB * scale
+                val ox0 = mbx * mbOut
+                val ox1 = min(outW, ox0 + mbOut)
+                for (t in 0 until fSpan) {
+                    val oy = seamY - fHalf + t
+                    if (oy !in 0 until outH) continue
+                    val syT = (oy - dyT).coerceIn(0, outH - 1)
+                    val syB = (oy - dyB).coerceIn(0, outH - 1)
+                    val wB = (t + 0.5f) * invSpan
+                    for (ox in ox0 until ox1) {
+                        val pT = rSrc[syT * outW + (ox - dxT).coerceIn(0, outW - 1)]
+                        val pB = rSrc[syB * outW + (ox - dxB).coerceIn(0, outW - 1)]
+                        rDst[oy * outW + ox] = blendArgb(pT, pB, wB)
+                    }
+                }
+            }
+        }
+        dstRefOut.setPixels(rDst, 0, outW, 0, 0, outW, outH)
+    }
 }
 
 /**
@@ -1324,6 +2649,233 @@ object TemporalFrameAnalyzer {
  * bit-for-bit, allowing Robolectric unit tests to verify partial tiling without native `.so`s.
  */
 internal object KotlinTileBlender {
+
+    fun classifyTileWindow(
+        srcBitmap: Bitmap,
+        srcX: Int,
+        srcY: Int,
+        tileSize: Int,
+        unpremultiplyAlpha: Boolean = srcBitmap.hasAlpha(),
+        outSolidRgb: FloatArray? = null,
+    ): Int {
+        if (tileSize < 8 || srcBitmap.width <= 0 || srcBitmap.height <= 0) {
+            return NativeTileBridge.TILE_MODE_ERROR
+        }
+        val w = srcBitmap.width
+        val h = srcBitmap.height
+        val srcPx = IntArray(w * h)
+        srcBitmap.getPixels(srcPx, 0, w, 0, 0, w, h)
+
+        var minR = 255
+        var maxR = 0
+        var minG = 255
+        var maxG = 0
+        var minB = 255
+        var maxB = 0
+        var minA = 255
+        var maxA = 0
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var lapSum = 0L
+        val lumaRows = IntArray(tileSize * 3)
+
+        for (ty in 0 until tileSize) {
+            val sy = (srcY + ty).coerceIn(0, h - 1)
+            val rowOff = sy * w
+            val yRowOff = (ty % 3) * tileSize
+            for (tx in 0 until tileSize) {
+                val sx = (srcX + tx).coerceIn(0, w - 1)
+                val argb = srcPx[rowOff + sx]
+                val a = (argb ushr 24) and 0xFF
+                val rRaw = (argb ushr 16) and 0xFF
+                val gRaw = (argb ushr 8) and 0xFF
+                val bRaw = argb and 0xFF
+                // Note: Bitmap.getPixels returns unpremultiplied ARGB in Android!
+                val r = if (unpremultiplyAlpha && a in 1..254) (rRaw * a + 127) / 255 else if (unpremultiplyAlpha && a == 0) 0 else rRaw
+                val g = if (unpremultiplyAlpha && a in 1..254) (gRaw * a + 127) / 255 else if (unpremultiplyAlpha && a == 0) 0 else gRaw
+                val b = if (unpremultiplyAlpha && a in 1..254) (bRaw * a + 127) / 255 else if (unpremultiplyAlpha && a == 0) 0 else bRaw
+
+                if (r < minR) minR = r
+                if (r > maxR) maxR = r
+                if (g < minG) minG = g
+                if (g > maxG) maxG = g
+                if (b < minB) minB = b
+                if (b > maxB) maxB = b
+                if (a < minA) minA = a
+                if (a > maxA) maxA = a
+
+                if (unpremultiplyAlpha && maxA - minA > 1) {
+                    return NativeTileBridge.TILE_MODE_NEURAL
+                }
+                sumR += r
+                sumG += g
+                sumB += b
+                lumaRows[yRowOff + tx] = (77 * r + 150 * g + 29 * b + 128) shr 8
+            }
+
+            if (ty >= 2) {
+                val prevOff = ((ty - 2) % 3) * tileSize
+                val curOff = ((ty - 1) % 3) * tileSize
+                val nextOff = yRowOff
+                for (tx in 1 until tileSize - 1) {
+                    val c = lumaRows[curOff + tx]
+                    val l = lumaRows[curOff + tx - 1]
+                    val r = lumaRows[curOff + tx + 1]
+                    val u = lumaRows[prevOff + tx]
+                    val d = lumaRows[nextOff + tx]
+                    if (abs(r - l) + abs(d - u) > 10) {
+                        return NativeTileBridge.TILE_MODE_NEURAL
+                    }
+                    var mn = c
+                    var mx = c
+                    val n0 = lumaRows[prevOff + tx - 1]
+                    val n1 = lumaRows[prevOff + tx + 1]
+                    val n2 = lumaRows[nextOff + tx - 1]
+                    val n3 = lumaRows[nextOff + tx + 1]
+                    for (v in intArrayOf(n0, u, n1, l, r, n2, d, n3)) {
+                        if (v < mn) mn = v
+                        if (v > mx) mx = v
+                    }
+                    if (mx - mn > 6) {
+                        return NativeTileBridge.TILE_MODE_NEURAL
+                    }
+                    lapSum += abs(4 * c - l - r - u - d)
+                }
+            }
+        }
+
+        if (unpremultiplyAlpha && maxA == 0) {
+            if (outSolidRgb != null && outSolidRgb.size >= 3) {
+                outSolidRgb[0] = 0f
+                outSolidRgb[1] = 0f
+                outSolidRgb[2] = 0f
+            }
+            return NativeTileBridge.TILE_MODE_SOLID
+        }
+        val alphaUniform = !unpremultiplyAlpha || (minA == maxA && minA > 0)
+        if (alphaUniform && maxR - minR <= 2 && maxG - minG <= 2 && maxB - minB <= 2) {
+            val totalPx = tileSize.toDouble() * tileSize.toDouble()
+            val denom = if (unpremultiplyAlpha && minA < 255) totalPx * minA.toDouble() else totalPx * 255.0
+            if (outSolidRgb != null && outSolidRgb.size >= 3) {
+                outSolidRgb[0] = (sumR / denom).toFloat().coerceIn(0f, 1f)
+                outSolidRgb[1] = (sumG / denom).toFloat().coerceIn(0f, 1f)
+                outSolidRgb[2] = (sumB / denom).toFloat().coerceIn(0f, 1f)
+            }
+            return NativeTileBridge.TILE_MODE_SOLID
+        }
+
+        val interiorCount = (tileSize - 2).toLong() * (tileSize - 2).toLong()
+        if ((!unpremultiplyAlpha || minA == 255) && lapSum * 5L <= interiorCount * 6L) {
+            return NativeTileBridge.TILE_MODE_SMOOTH
+        }
+        return NativeTileBridge.TILE_MODE_NEURAL
+    }
+
+    fun synthesizeBypassTileNchw(
+        srcBitmap: Bitmap,
+        srcX: Int,
+        srcY: Int,
+        tileSize: Int,
+        tileOutSize: Int,
+        mode: Int,
+        solidRgb: FloatArray? = null,
+    ): FloatArray {
+        val planePixels = tileOutSize * tileOutSize
+        val out = FloatArray(planePixels * 3)
+        if (mode == NativeTileBridge.TILE_MODE_SOLID) {
+            val r = (solidRgb?.getOrNull(0) ?: 0f).coerceIn(0f, 1f)
+            val g = (solidRgb?.getOrNull(1) ?: 0f).coerceIn(0f, 1f)
+            val b = (solidRgb?.getOrNull(2) ?: 0f).coerceIn(0f, 1f)
+            java.util.Arrays.fill(out, 0, planePixels, r)
+            java.util.Arrays.fill(out, planePixels, planePixels * 2, g)
+            java.util.Arrays.fill(out, planePixels * 2, planePixels * 3, b)
+            return out
+        }
+
+        val w = srcBitmap.width
+        val h = srcBitmap.height
+        val srcPx = IntArray(w * h)
+        srcBitmap.getPixels(srcPx, 0, w, 0, 0, w, h)
+        val ratio = tileSize.toFloat() / tileOutSize.toFloat()
+        val inv255 = 1.0f / 255.0f
+
+        fun cubic(p0: Float, p1: Float, p2: Float, p3: Float, t: Float): Float {
+            val a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3
+            val b = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3
+            val c = -0.5f * p0 + 0.5f * p2
+            return ((a * t + b) * t + c) * t + p1
+        }
+
+        for (v in 0 until tileOutSize) {
+            val fy = srcY + (v + 0.5f) * ratio - 0.5f
+            val iy = floor(fy).toInt()
+            val ty = fy - iy
+            for (u in 0 until tileOutSize) {
+                val fx = srcX + (u + 0.5f) * ratio - 0.5f
+                val ix = floor(fx).toInt()
+                val tx = fx - ix
+                val colR = FloatArray(4)
+                val colG = FloatArray(4)
+                val colB = FloatArray(4)
+                for (m in -1..2) {
+                    val sy = (iy + m).coerceIn(0, h - 1)
+                    val rowOff = sy * w
+                    val rr = FloatArray(4)
+                    val gg = FloatArray(4)
+                    val bb = FloatArray(4)
+                    for (n in -1..2) {
+                        val sx = (ix + n).coerceIn(0, w - 1)
+                        val px = srcPx[rowOff + sx]
+                        rr[n + 1] = ((px ushr 16) and 0xFF) * inv255
+                        gg[n + 1] = ((px ushr 8) and 0xFF) * inv255
+                        bb[n + 1] = (px and 0xFF) * inv255
+                    }
+                    colR[m + 1] = cubic(rr[0], rr[1], rr[2], rr[3], tx)
+                    colG[m + 1] = cubic(gg[0], gg[1], gg[2], gg[3], tx)
+                    colB[m + 1] = cubic(bb[0], bb[1], bb[2], bb[3], tx)
+                }
+                val dstIdx = v * tileOutSize + u
+                out[dstIdx] = cubic(colR[0], colR[1], colR[2], colR[3], ty).coerceIn(0f, 1f)
+                out[planePixels + dstIdx] = cubic(colG[0], colG[1], colG[2], colG[3], ty).coerceIn(0f, 1f)
+                out[planePixels * 2 + dstIdx] = cubic(colB[0], colB[1], colB[2], colB[3], ty).coerceIn(0f, 1f)
+            }
+        }
+        return out
+    }
+
+    fun extractAtlasPatchesToNchwFloat(
+        srcBitmap: Bitmap,
+        dstBuffer: ByteBuffer,
+        tileSize: Int,
+        patches: List<AtlasPatchPlan>,
+    ) {
+        dstBuffer.order(ByteOrder.nativeOrder()).clear()
+        val w = srcBitmap.width
+        val h = srcBitmap.height
+        val srcPx = IntArray(w * h)
+        srcBitmap.getPixels(srcPx, 0, w, 0, 0, w, h)
+        val planePixels = tileSize * tileSize
+        val floats = FloatArray(planePixels * 3)
+        val inv255 = 1.0f / 255.0f
+
+        for (p in patches) {
+            for (ly in 0 until p.slotH) {
+                val sy = (p.cropSrcY + ly).coerceIn(0, h - 1)
+                val rowOff = sy * w
+                val outRow = (p.slotY + ly) * tileSize + p.slotX
+                for (lx in 0 until p.slotW) {
+                    val sx = (p.cropSrcX + lx).coerceIn(0, w - 1)
+                    val argb = srcPx[rowOff + sx]
+                    val idx = outRow + lx
+                    floats[idx] = ((argb ushr 16) and 0xFF) * inv255
+                    floats[planePixels + idx] = ((argb ushr 8) and 0xFF) * inv255
+                    floats[planePixels * 2 + idx] = (argb and 0xFF) * inv255
+                }
+            }
+        }
+        dstBuffer.asFloatBuffer().put(floats)
+    }
 
     fun extractTileToNchwFloat(
         srcBitmap: Bitmap,

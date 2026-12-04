@@ -931,6 +931,60 @@ class TemporalAnimatedUpscalerTest {
                     1
                 }
 
+                is FrameExecutionPlan.MultiTileRoiAtlas -> {
+                    calls.incrementAndGet()
+                    KotlinTileBlender.extractAtlasPatchesToNchwFloat(srcBitmap, buf, tileSize, plan.patches)
+                    val inPlane = tileSize * tileSize
+                    val inF = FloatArray(inPlane * 3)
+                    buf.position(0)
+                    buf.asFloatBuffer().get(inF)
+                    val outPlane = tileOutSize * tileOutSize
+                    val outF = FloatArray(outPlane * 3)
+                    for (c in 0 until 3) {
+                        val inOff = c * inPlane
+                        val outOff = c * outPlane
+                        for (y in 0 until tileSize) {
+                            val ym = (y - 1).coerceAtLeast(0)
+                            val yp = (y + 1).coerceAtMost(tileSize - 1)
+                            for (x in 0 until tileSize) {
+                                val xm = (x - 1).coerceAtLeast(0)
+                                val xp = (x + 1).coerceAtMost(tileSize - 1)
+                                val center = inF[inOff + y * tileSize + x]
+                                val avg = (
+                                    inF[inOff + ym * tileSize + x] +
+                                        inF[inOff + yp * tileSize + x] +
+                                        inF[inOff + y * tileSize + xm] +
+                                        inF[inOff + y * tileSize + xp]
+                                    ) * 0.25f
+                                val v = (center * 1.2f - avg * 0.2f).coerceIn(0.0f, 1.0f)
+                                val oyBase = y * outScale
+                                val oxBase = x * outScale
+                                for (dy in 0 until outScale) {
+                                    val rowOff = outOff + (oyBase + dy) * tileOutSize + oxBase
+                                    for (dx in 0 until outScale) {
+                                        outF[rowOff + dx] = v
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    onTileDone?.invoke()
+                    if (isCancelled()) return UpscaleOutcome.Cancelled
+                    for (patch in plan.patches) {
+                        KotlinTileBlender.blendRoi(
+                            patch.roi,
+                            tileSize,
+                            outF,
+                            srcBitmap,
+                            dstBitmap,
+                            scale = outScale,
+                            overlapIn = spec.overlap,
+                            writeMask = wm,
+                        )
+                    }
+                    1
+                }
+
                 is FrameExecutionPlan.PartialGridTiles -> {
                     var n = 0
                     KotlinTileBlender.blendPartialGrid(plan.tilePlan, plan.dirtyTiles, srcBitmap, dstBitmap, writeMask = wm) { sx, sy ->
@@ -941,7 +995,8 @@ class TemporalAnimatedUpscalerTest {
                 }
 
                 is FrameExecutionPlan.CoalesceWithPrevious,
-                is FrameExecutionPlan.ReferenceSlotHit -> 0
+                is FrameExecutionPlan.ReferenceSlotHit,
+                is FrameExecutionPlan.BlockMotionWarpOnly -> 0
             }
 
             return if (isCancelled()) {
@@ -963,7 +1018,10 @@ class TemporalAnimatedUpscalerTest {
             if (execPlan !is ModelExecutionPlan.TwoPass2x || execPlan.targetScale !in 3..4) {
                 return super.upscalePlanInto(srcBitmap, dstBitmap, plan, execPlan, perfMode, isCancelled, onFirstCompileNotice)
             }
-            if (plan is FrameExecutionPlan.CoalesceWithPrevious || plan is FrameExecutionPlan.ReferenceSlotHit) {
+            if (plan is FrameExecutionPlan.CoalesceWithPrevious ||
+                plan is FrameExecutionPlan.ReferenceSlotHit ||
+                plan is FrameExecutionPlan.BlockMotionWarpOnly
+            ) {
                 return UpscaleOutcome.Success(dstBitmap, EnhanceBackend.ORT_CPU, 0L, 0, execPlan.spec2x.id, execPlan.targetScale)
             }
             val outScale = execPlan.targetScale
@@ -975,6 +1033,7 @@ class TemporalAnimatedUpscalerTest {
             if (pass2Res !is UpscaleOutcome.Success) return pass2Res
             val p1Count = when (plan) {
                 is FrameExecutionPlan.SingleTileRoi -> 1
+                is FrameExecutionPlan.MultiTileRoiAtlas -> 1
                 is FrameExecutionPlan.PartialGridTiles -> 1
                 else -> TilePlan.create(srcBitmap.width, srcBitmap.height, execPlan.spec2x.tileSize, execPlan.spec2x.overlap, scale = 2).tileCount
             }

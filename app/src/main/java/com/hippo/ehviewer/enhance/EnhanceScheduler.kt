@@ -287,6 +287,35 @@ class EnhanceScheduler(
         }
     }
 
+    fun hasActiveOnlineWork(): Boolean {
+        synchronized(lock) {
+            return runningTask != null || pendingTasks.isNotEmpty()
+        }
+    }
+
+    fun awaitOnlineWorkIdle(
+        maxWaitMs: Long = 250L,
+        isCancelled: () -> Boolean = { false },
+    ) {
+        if (maxWaitMs <= 0L) return
+        val deadlineNs = System.nanoTime() + maxWaitMs * 1_000_000L
+        synchronized(lock) {
+            while (!shutdownRequested &&
+                !isCancelled() &&
+                (runningTask != null || pendingTasks.isNotEmpty())
+            ) {
+                val remainMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainMs <= 0L) break
+                try {
+                    lock.wait(remainMs.coerceAtMost(50L))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+    }
+
     fun hasPendingOrRunning(providerId: Long, generation: Long, index: Int): Boolean {
         val key = TaskKey(providerId, index)
         synchronized(lock) {
@@ -375,6 +404,7 @@ class EnhanceScheduler(
                     if (runningTask === task) {
                         runningTask = null
                     }
+                    lock.notifyAll()
                 }
             }
         }

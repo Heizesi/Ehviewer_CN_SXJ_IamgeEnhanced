@@ -2,7 +2,7 @@
 
 > **生成日期**：2026-12-04  
 > **当前分支**：`BiLi_PC_Gamer`（远端：`https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced.git`）  
-> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.9`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.9)（`versionCode: 120`，Tag `v2.0.2.10-enhance.9`）  
+> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.10`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.10)（`versionCode: 121`，Tag `v2.0.2.10-enhance.10`）  
 > **包名与并存策略**：`applicationId = "com.xjs.ehviewer.enhanced"`（Debug 带 `.debug` 后缀），与上游原版 `com.xjs.ehviewer` 同机并存。
 
 ---
@@ -14,12 +14,12 @@
 ### 1.1 当前发布工件与分支同步状态
 
 - **最新签名 Release APK（已上传至 GitHub Release）**：
-  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.9-arm64-v8a.apk`
-  - 大小：`125,166,197` bytes（`119.37 MiB`）
-  - APK SHA-256：`038d45d039d3fa558a786f7c5b1b74a529833b545046afa874a2c787faa26e58`
-  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.8` 一致的证书，支持直接覆盖升级）
+  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.10-arm64-v8a.apk`
+  - 大小：`122,695,756` bytes（`117.01 MiB`）
+  - APK SHA-256：`2c67ed0a55560bcc3bc5af413d608706f9248c0a44c9f809dcebff1b485392d4`
+  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.9` 一致的证书，支持直接覆盖升级）
 - **分支与文档状态**：
-  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.9`（`versionCode 120`）。
+  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.10`（`versionCode 121`）。
   - 注意：本地工作区若留存未合入的并行草案目录/草稿文件（如待评审方案），切勿随版本发布误提交。
 
 ### 1.2 增强版迭代版本速查（`enhance.1` → `enhance.7`）
@@ -34,7 +34,8 @@
 | `v2.0.2.10-enhance.6` | `117` | `bcfe801` | 解决 480p 动图 4× 播放撕裂与卡顿：P0 `TILE_FULL` 单纹理直传 + `[dirtyY0, dirtyY1)` `glTexSubImage2D`；P1 Native `-O3` 双缓冲 `AnimPlayerCtx` + 精确 PTS + `Drawable` 单次绘制兜底；P2 `libwebp` GOP 收紧与不透明关 `alpha_compression` | 骁龙 8 Gen 3 (`SM8650`, 8 Elite 于 `enhance.7` 补测) |
 | `v2.0.2.10-enhance.7` | `118` | `81a2436` | 解除动图高帧数/累计输出像素跳过上限、`sr_anim.cpp` `O(1)` 帧内存逐帧流式 GIF 解码、全套架构/设计/交接文档同步 | 骁龙 8 Elite (`SM8750`) |
 | `v2.0.2.10-enhance.8` | `119` | `9ae5274` | `TwoPass2x` 虚拟分块时序复用 + 去涂抹（σ0.9 滤波 + 双三次平坦融合 + Luma NEON USM，原生 4× 保持直出）、`WriteMask` 膨胀块掩膜写回、双槽异步 `WebPMux` 子帧编码（零 `ALPH` 膨胀）+ `WebPDemux` 双缓冲直解、`v3|` 缓存升版 | 骁龙 8 Elite (`SM8750`) |
-| `v2.0.2.10-enhance.9` | `120` | `v2.0.2.10-enhance.9` | M3 原生 FP16 12 模型矩阵（模型减半至 `38.99 MiB`，Release APK 降至 `119.37 MiB`）、FP16/FP32 双栈动态 I/O、VTCM 感知 4× 分块（`192`/`128`）、CPU/NPU 双缓冲流水线、双线程保序 `WebPMux` + 快速精确 GME（`00000178.webp` 降至 `5.24 s`） | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.9` | `120` | `02b0e16` | M3 原生 FP16 12 模型矩阵（模型减半至 `38.99 MiB`，Release APK 降至 `119.37 MiB`）、FP16/FP32 双栈动态 I/O、VTCM 感知 4× 分块（`192`/`128`）、CPU/NPU 双缓冲流水线、双线程保序 `WebPMux` + 快速精确 GME（`00000178.webp` 降至 `5.24 s`） | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.10` | `121` | `v2.0.2.10-enhance.10` | M4 空域复杂度旁路（`SOLID/SMOOTH`）+ 多脏簇 `MultiTileRoiAtlas`、`16×16` 菱形宏块运动估计与切换式 OBMC Warp、拓扑混合 `W8A16` QDQ（6 款 `SRVGG`）+ 原生 `FP16`（6 款 `UpCunet/RRDB`）（总资产 `36.57 MiB`）、纯离线特化流水线 `OfflineTurboPipeline`（三级异步 + `OutputBitmapPool` + 双线程原生 `libwebp` + CG 差分/重复页增量复用 + 保序批量检查点） | 骁龙 8 Elite (`SM8750`) |
 
 ---
 

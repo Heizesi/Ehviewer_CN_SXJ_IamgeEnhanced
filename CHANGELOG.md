@@ -6,6 +6,31 @@
 
 ---
 
+## [v2.0.2.10-enhance.10] - 2026-12-04
+
+> `versionCode: 121` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.10)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.9` 覆盖升级）
+
+### 性能与架构升级（M4 里程碑）
+- **M4-1 空域内容复杂度自适应旁路 + 静态多脏簇图集（`MultiTileRoiAtlas`）**：
+  - `sr_tile.cpp` / `NativeTileBridge` 新增全窗口 `T×T` 单遍探针 `nativeProbeAndExtractIfNeural`（`< 2 μs` 锐利笔触提前退出，漫画网点与淡草稿零漏判）与 `nativeSynthesizeBypassTile`（`TILE_SOLID` 常数直填 + `TILE_SMOOTH` 可分离 Catmull-Rom NEON 双三次），在 CPU/NPU 双缓冲流水线中完全隐藏合成开销。
+  - `TemporalFrameAnalyzer` 新增 `MultiTileRoiAtlas`（`1×2 / 2×1 / 2×2` 静态张量拼装，内切分缝强制保留 `g >= 16..20 px` 真实邻域隔离带），单次 NPU 调用即可完成 2–4 个离散局部运动脏簇超分。
+- **M4-2 `16×16` 宏块运动估计与切换式 OBMC Warp**：
+  - `sr_anim.cpp` 新增 `nativeEstimateBlockMotion`（零运动早停、MVP 邻块中值预测、对数粗种子 + `LDSP/SDSP ±24 px` 菱形搜索、NEON `vabdq_u8` SAD、RGB/Quad 抗抖动及高对比笔触 `0.75×` 亚像素防错位门禁）与 `nativeApplyBlockMotionWarp`（`1..3 px` 异动平滑线性羽化、`> 3 px` 遮挡悬崖硬切防重影）。
+  - 严格同步平移 `anchorSrc` 与 `refOut` 根除多帧累积漂移，搭配 `MAX_WARP_CHAIN_AGE = 12` 周期刷新上限与 16px 对齐并集 `encoderDirtyRect`。
+- **M4-3 拓扑感知静态 ONNX QDQ（`W8A16`）+ 原生 `FP16` 混合模型矩阵**：
+  - 新增 `quantize_sr_qdq.py`（二次元 6 模态抗锯齿校准集 + `PSNR >= 44 dB` 画质门禁），将直筒无分叉 `SRVGGNetCompact` 全系 6 款模型（`AnimeVideo v3` 2×/3×/4×、`AnimeJaNai Compact / UltraCompact / SUC`）升级为 Hexagon HMX 定点 `W8A16` QDQ（模型体积缩减 `-46.5%`，推理提速 `7.7%–17.6%`），同时保留含跨层 `SEBlock` / 多路 `Concat` 的 `Real-CUGAN` 与 `RRDBNet` 原生 `FP16` 峰值流水；12 款内置资产合计降至 **`36.57 MiB`**，EPContext 缓存键升至 `_htp_v2`。
+- **M4-4 纯离线特化加速引擎（`OfflineTurboPipeline`）**：
+  - 重构 `OfflineEnhanceService` 接入三级有界异步流水线（顺序预取 + `inBitmap` 源图池 ∥ 满载 NPU + `128 MiB` `OutputBitmapPool` ∥ 双线程原生 `libwebp method=2` `nativeEncodeStaticWebp`）。
+  - 新增双槽 `OfflineStaticAnchorCache`（100% 重复页 **0 NPU + 0 编码** 直接克隆 WebP 字节；CG 差分集跨页局部增量超分）、保序 Group Commit 批量检查点（首页立即刷盘保直读，后续每 `8` 页 / `1.5 s` 合并持久化）、阅读优先动态礼让（Reader-First QoS）、离线 `4-Slot` 会话驻留及温控档位感知。
+
+### 验证结果
+- **JVM 单元测试**：增强、阅读器、离线特化流水线、宏块运动补偿与图集分流套件全部通过；全部 `18/18` 个 `arm64-v8a` `.so` 通过 `0x4000`（16KB）ELF 页对齐校验。
+- **实机验证（骁龙 8 Elite `HONOR PTP-AN70 / SM8750`）**：
+  - `00000178.webp`（41 帧 AI 高运动 4×）：默认 `UltraCompact` TwoPass 4× 热缓存耗时由 `13.07 s` 降至 **`11.10 s`（`-15.1%`）**，`AnimeVideo v3` 原生 4× 降至 **`5.05 s`**（回放解码 `8.96 ms/帧`）。
+  - `cel_motion_16f.webp`（16 帧 2D 赛璐璐角色平移+眨眼 4×）：`16×16` BMC+OBMC 命中 `15/15` P 帧，跳过 **`55.5%`** 分块（`249/560`），`AnimeVideo v3` 4× 端到端仅 **`1.05 s`**。
+  - 静态图 `480×704`：`APISR RRDB 2×` 降至 **`177 ms`**，`Real-CUGAN 4×` **`201 ms`**；`1200×1700` 漫图 2× **`482 ms`**（纯色旁路零接缝、网点零误判）。
+  - 纯离线 `OfflineTurboPipeline`（12 页 `1920×2816` 4× CG 差分+重复包）：服务内耗时仅 **`845 ms`（均摊 `70.4 ms/页`，提速 `~4.4×`）**。
+
 ## [v2.0.2.10-enhance.9] - 2026-12-04
 
 > `versionCode: 120` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.9)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.8` 覆盖升级）

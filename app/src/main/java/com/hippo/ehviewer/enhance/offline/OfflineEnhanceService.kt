@@ -296,16 +296,9 @@ class OfflineEnhanceService : Service() {
         pageNameAt: (Int) -> String,
         pageBytesAt: (Int) -> ByteArray,
     ) {
-        val offlineStaticCfg = EnhanceConfig(
-            enabled = true,
-            modelId = record.staticModelId,
-            animatedModelId = record.animatedModelId,
-            perfMode = enhanceManager.getConfig().perfMode,
-            scaleMode = record.scaleMode,
-        ).normalized()
-
-        executeCheckpointedPageLoop(
+        OfflineTurboPipeline.runWithEnhanceManager(
             manager = manager,
+            enhanceManager = enhanceManager,
             record = record,
             outputDir = outputDir,
             outUriStr = outUriStr,
@@ -314,16 +307,6 @@ class OfflineEnhanceService : Service() {
             pageBytesAt = pageBytesAt,
             onProgress = { completed, totalCount ->
                 updateNotification(title, completed, totalCount)
-            },
-            pageProcessor = { _, _, rawBytes, needThumb, isPaused ->
-                processSinglePage(
-                    enhanceManager = enhanceManager,
-                    offlineStaticCfg = offlineStaticCfg,
-                    record = record,
-                    rawBytes = rawBytes,
-                    needThumb = needThumb,
-                    isPaused = isPaused,
-                )
             },
         )
     }
@@ -432,64 +415,8 @@ class OfflineEnhanceService : Service() {
         return PageProcessOutcome.FallbackOriginal(thumbJpegBytes = thumbBytes)
     }
 
-    @Suppress("DEPRECATION")
     private fun encodeBitmapWebp(bmp: Bitmap, quality: Int): ByteArray? {
-        val baos = ByteArrayOutputStream(256 * 1024)
-        val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Bitmap.CompressFormat.WEBP_LOSSY
-        } else {
-            Bitmap.CompressFormat.WEBP
-        }
-        return if (bmp.compress(format, quality, baos) && baos.size() > 0) {
-            baos.toByteArray()
-        } else {
-            null
-        }
-    }
-
-    private fun encodeThumbFromBytes(rawBytes: ByteArray): ByteArray? {
-        return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= 200 && bounds.outHeight / (sample * 2) >= 200) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
-            try {
-                encodeThumbFromBitmap(bmp)
-            } finally {
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun encodeThumbFromBitmap(src: Bitmap): ByteArray? {
-        return try {
-            val maxDim = 360
-            val scale = minOf(1f, minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height))
-            val w = (src.width * scale).toInt().coerceAtLeast(1)
-            val h = (src.height * scale).toInt().coerceAtLeast(1)
-            val thumb = Bitmap.createScaledBitmap(src, w, h, true)
-            try {
-                val baos = ByteArrayOutputStream(32 * 1024)
-                if (thumb.compress(Bitmap.CompressFormat.JPEG, 85, baos) && baos.size() > 0) {
-                    baos.toByteArray()
-                } else {
-                    null
-                }
-            } finally {
-                if (thumb !== src && !thumb.isRecycled) thumb.recycle()
-            }
-        } catch (_: Throwable) {
-            null
-        }
+        return StaticWebpFastEncoder.encode(bmp, quality)
     }
 
     private fun ensureForeground(title: String, completed: Int, total: Int) {
@@ -568,23 +495,18 @@ class OfflineEnhanceService : Service() {
         private const val NOTIFICATION_ID = 19001
         private const val WEBP_STATIC_QUALITY = 92
 
-        internal fun executeCheckpointedPageLoop(
-            manager: OfflineEnhanceManager,
-            record: OfflineEnhanceRecord,
+        internal class CheckpointState(
+            val filesByName: LinkedHashMap<String, UniFile>,
+            val pageMetas: Array<PageEnhanceMeta?>,
+            val initialCompletedCount: Int,
+            val thumbAlreadyWritten: Boolean,
+        )
+
+        internal fun prepareCheckpointState(
             outputDir: UniFile,
-            outUriStr: String,
+            record: OfflineEnhanceRecord,
             total: Int,
-            pageNameAt: (Int) -> String,
-            pageBytesAt: (Int) -> ByteArray,
-            onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
-            pageProcessor: (
-                idx: Int,
-                rawName: String,
-                rawBytes: ByteArray,
-                needThumb: Boolean,
-                isPaused: () -> Boolean,
-            ) -> PageProcessOutcome,
-        ) {
+        ): CheckpointState {
             val filesByName = LinkedHashMap<String, UniFile>()
             outputDir.listFiles()?.forEach { child ->
                 val name = child.name ?: return@forEach
@@ -635,8 +557,78 @@ class OfflineEnhanceService : Service() {
                 }
             }
 
-            var completedCount = pageMetas.count { it != null }
-            var thumbWritten = filesByName[".thumb"]?.let { isNonEmptyUniFile(it) } == true
+            val completedCount = pageMetas.count { it != null }
+            val thumbWritten = filesByName[".thumb"]?.let { isNonEmptyUniFile(it) } == true
+            return CheckpointState(filesByName, pageMetas, completedCount, thumbWritten)
+        }
+
+        internal fun encodeThumbFromBytes(rawBytes: ByteArray): ByteArray? {
+            return try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= 200 && bounds.outHeight / (sample * 2) >= 200) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
+                try {
+                    encodeThumbFromBitmap(bmp)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun encodeThumbFromBitmap(src: Bitmap): ByteArray? {
+            return try {
+                val maxDim = 360
+                val scale = minOf(1f, minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height))
+                val w = (src.width * scale).toInt().coerceAtLeast(1)
+                val h = (src.height * scale).toInt().coerceAtLeast(1)
+                val thumb = Bitmap.createScaledBitmap(src, w, h, true)
+                try {
+                    val baos = ByteArrayOutputStream(32 * 1024)
+                    if (thumb.compress(Bitmap.CompressFormat.JPEG, 85, baos) && baos.size() > 0) {
+                        baos.toByteArray()
+                    } else {
+                        null
+                    }
+                } finally {
+                    if (thumb !== src && !thumb.isRecycled) thumb.recycle()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun executeCheckpointedPageLoop(
+            manager: OfflineEnhanceManager,
+            record: OfflineEnhanceRecord,
+            outputDir: UniFile,
+            outUriStr: String,
+            total: Int,
+            pageNameAt: (Int) -> String,
+            pageBytesAt: (Int) -> ByteArray,
+            onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
+            pageProcessor: (
+                idx: Int,
+                rawName: String,
+                rawBytes: ByteArray,
+                needThumb: Boolean,
+                isPaused: () -> Boolean,
+            ) -> PageProcessOutcome,
+        ) {
+            val state = prepareCheckpointState(outputDir, record, total)
+            val filesByName = state.filesByName
+            val pageMetas = state.pageMetas
+            var completedCount = state.initialCompletedCount
+            var thumbWritten = state.thumbAlreadyWritten
 
             manager.updateRecord(
                 record.gid,
@@ -802,7 +794,7 @@ class OfflineEnhanceService : Service() {
             }
         }
 
-        private fun flushEnhanceMetaIfAny(
+        internal fun flushEnhanceMetaIfAny(
             outputDir: UniFile,
             record: OfflineEnhanceRecord,
             pageMetas: Array<PageEnhanceMeta?>,
@@ -813,7 +805,7 @@ class OfflineEnhanceService : Service() {
             }
         }
 
-        private fun writeEnhanceMeta(
+        internal fun writeEnhanceMeta(
             outputDir: UniFile,
             record: OfflineEnhanceRecord,
             pages: List<PageEnhanceMeta>,

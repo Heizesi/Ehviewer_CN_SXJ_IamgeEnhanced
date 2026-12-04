@@ -755,7 +755,7 @@ class EnhanceModelRegistry internal constructor(
             val shaPrefix = spec.sha256.take(8).ifBlank { "nosha" }.lowercase(Locale.US)
             val socToken = QnnRuntimeEnv.sanitizeToken(socIdentifier)
             val ortToken = QnnRuntimeEnv.sanitizeToken(ortVersion)
-            return "${idToken}_${shaPrefix}_${socToken}_${ortToken}_fp16_v1"
+            return "${idToken}_${shaPrefix}_${socToken}_${ortToken}_htp_v2"
         }
 
         @JvmStatic

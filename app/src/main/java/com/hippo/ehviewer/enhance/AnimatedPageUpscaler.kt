@@ -265,17 +265,32 @@ object AnimatedPageUpscaler {
                                 }
 
                                 is FrameExecutionPlan.FullKeyframe,
+                                is FrameExecutionPlan.BlockMotionWarpOnly,
                                 is FrameExecutionPlan.SingleTileRoi,
+                                is FrameExecutionPlan.MultiTileRoiAtlas,
                                 is FrameExecutionPlan.PartialGridTiles -> {
                                     baselineTiles += baselineTilesPerFrame
-                                    val targetSlot = if (plan is FrameExecutionPlan.FullKeyframe && !plan.isMasked) {
-                                        ring.acquireTargetForFullKeyframe()
-                                    } else {
-                                        ring.acquireTargetFromReference(plan.refSlotIndex, plan.dx, plan.dy)
+                                    val bm = plan.blockMotion
+                                    val targetSlot = when {
+                                        plan is FrameExecutionPlan.FullKeyframe && !plan.isMasked ->
+                                            ring.acquireTargetForFullKeyframe()
+                                        bm != null ->
+                                            ring.acquireTargetFromBlockMotion(plan.refSlotIndex, bm)
+                                        else ->
+                                            ring.acquireTargetFromReference(plan.refSlotIndex, plan.dx, plan.dy)
                                     }
 
                                     val infT0 = elapsedNowMs()
-                                    val outcome = if (canTilePlan) {
+                                    val outcome = if (plan is FrameExecutionPlan.BlockMotionWarpOnly) {
+                                        UpscaleOutcome.Success(
+                                            bitmap = targetSlot.refOut,
+                                            backend = resolvedBackend,
+                                            durationMs = 0L,
+                                            tileCount = 0,
+                                            modelId = resolvedModelId,
+                                            scale = resolvedScale,
+                                        )
+                                    } else if (canTilePlan) {
                                         if (execPlan != null) {
                                             tileUpscaler!!.upscalePlanInto(
                                                 srcBitmap = srcBitmap,
@@ -350,6 +365,7 @@ object AnimatedPageUpscaler {
                                                             srcBitmap,
                                                             targetSlot.anchorSrc,
                                                             plan.diff,
+                                                            targetSlot.warpChainAge,
                                                         )
                                                         maskedFullFrames++
                                                     } else {
@@ -364,18 +380,47 @@ object AnimatedPageUpscaler {
                                                     fullFrames++
                                                 }
 
+                                                is FrameExecutionPlan.BlockMotionWarpOnly -> {
+                                                    targetSlot.signature = curSig
+                                                    motionCompensatedFrames++
+                                                }
+
                                                 is FrameExecutionPlan.SingleTileRoi -> {
-                                                    val r = plan.roi
-                                                    TemporalFrameAnalyzer.copyBitmapRegion(
+                                                    if (plan.blockMotion != null) {
+                                                        TemporalFrameAnalyzer.updateAnchorDirtyBlocks(
+                                                            srcBitmap,
+                                                            targetSlot.anchorSrc,
+                                                            plan.diff,
+                                                            targetSlot.warpChainAge,
+                                                        )
+                                                        motionCompensatedFrames++
+                                                    } else {
+                                                        val r = plan.roi
+                                                        TemporalFrameAnalyzer.copyBitmapRegion(
+                                                            srcBitmap,
+                                                            targetSlot.anchorSrc,
+                                                            r.coreSrcX0,
+                                                            r.coreSrcY0,
+                                                            r.coreSrcX1 - r.coreSrcX0,
+                                                            r.coreSrcY1 - r.coreSrcY0,
+                                                        )
+                                                    }
+                                                    targetSlot.signature = curSig
+                                                    roiFrames++
+                                                }
+
+                                                is FrameExecutionPlan.MultiTileRoiAtlas -> {
+                                                    TemporalFrameAnalyzer.updateAnchorDirtyBlocks(
                                                         srcBitmap,
                                                         targetSlot.anchorSrc,
-                                                        r.coreSrcX0,
-                                                        r.coreSrcY0,
-                                                        r.coreSrcX1 - r.coreSrcX0,
-                                                        r.coreSrcY1 - r.coreSrcY0,
+                                                        plan.diff,
+                                                        targetSlot.warpChainAge,
                                                     )
                                                     targetSlot.signature = curSig
                                                     roiFrames++
+                                                    if (plan.blockMotion != null) {
+                                                        motionCompensatedFrames++
+                                                    }
                                                 }
 
                                                 is FrameExecutionPlan.PartialGridTiles -> {
@@ -383,10 +428,11 @@ object AnimatedPageUpscaler {
                                                         srcBitmap,
                                                         targetSlot.anchorSrc,
                                                         plan.diff,
+                                                        targetSlot.warpChainAge,
                                                     )
                                                     targetSlot.signature = curSig
                                                     partialTileFrames++
-                                                    if (plan.dx != 0 || plan.dy != 0) {
+                                                    if (plan.dx != 0 || plan.dy != 0 || plan.blockMotion != null) {
                                                         motionCompensatedFrames++
                                                     }
                                                 }
@@ -420,6 +466,13 @@ object AnimatedPageUpscaler {
                                                     dirtyRectW = outW
                                                     dirtyRectH = outH
                                                 }
+                                            } else if (plan is FrameExecutionPlan.BlockMotionWarpOnly &&
+                                                plan.encoderDirtyW > 0 && plan.encoderDirtyH > 0
+                                            ) {
+                                                dirtyRectX = plan.encoderDirtyX
+                                                dirtyRectY = plan.encoderDirtyY
+                                                dirtyRectW = plan.encoderDirtyW
+                                                dirtyRectH = plan.encoderDirtyH
                                             } else if (plan is FrameExecutionPlan.SingleTileRoi &&
                                                 plan.roi.encoderDirtyW > 0 && plan.roi.encoderDirtyH > 0
                                             ) {
@@ -427,6 +480,13 @@ object AnimatedPageUpscaler {
                                                 dirtyRectY = plan.roi.encoderDirtyY
                                                 dirtyRectW = plan.roi.encoderDirtyW
                                                 dirtyRectH = plan.roi.encoderDirtyH
+                                            } else if (plan is FrameExecutionPlan.MultiTileRoiAtlas &&
+                                                plan.encoderDirtyW > 0 && plan.encoderDirtyH > 0
+                                            ) {
+                                                dirtyRectX = plan.encoderDirtyX
+                                                dirtyRectY = plan.encoderDirtyY
+                                                dirtyRectW = plan.encoderDirtyW
+                                                dirtyRectH = plan.encoderDirtyH
                                             } else if (plan is FrameExecutionPlan.PartialGridTiles &&
                                                 plan.encoderDirtyW > 0 && plan.encoderDirtyH > 0
                                             ) {
