@@ -91,7 +91,7 @@ flowchart LR
 6. **端侧超分与原生编解码核心**
    - `app/src/main/java/com/hippo/ehviewer/enhance/`：共 17 个 Kotlin 核心类（`EnhanceConfig`/`ImageSizeGuard`、`EnhanceModelSpec`、`EnhanceModelRegistry`、`OrtQnnUpscaler`、`TilePlan`、`NativeTileBridge`、`NativeAnimBridge`、`QnnRuntimeEnv`、`EnhanceScheduler`、`EnhanceDiskCache`、`AnimatedImageDetector`、`AnimatedPageUpscaler`、`TemporalFrameAnalyzer`、`EnhanceDiagnostics`、`EnhanceBackend`、`EnhanceLog`、`ImageEnhanceManager`）及 `enhance/offline/` 3 个离线批处理类（`OfflineEnhanceRecord`、`OfflineEnhanceManager`、`OfflineEnhanceService`）。
    - `app/src/main/cpp/sr_tile.cpp`：Direct `ByteBuffer` RGBA8888↔NCHW FP32、`32px` 对称双条带线性融合与 `nativeBlendPartialGridTile` / `nativeBlendRoiToBitmap` 2D 单位分解局部网格融合。
-   - `app/src/main/cpp/sr_anim.cpp`（`-O3` 编译，复用 `gif/dgif_lib.c` + `libwebp`）：共享 `RawAnimStreamState` 流式解码器、增量区域 `WebPPicture` 编码器（`>=1080p` 收紧 `kmin=7, kmax=12` 及不透明自动关 `alpha_compression`）、以及零拷贝双缓冲 `AnimPlayerCtx` + `[dirtyY0, dirtyY1)` `glTexSubImage2D` 局部上传与帧率/耗时统计日志（tag `SrAnimBridge`）。
+   - `app/src/main/cpp/sr_anim.cpp`（`-O3` 编译，复用 `gif/dgif_lib.c` + `libwebp`）：共享 `RawAnimStreamState` 流式解码器、增量区域 `WebPPicture` 编码器（`>=1080p` 收紧 `kmin=7, kmax=12` 及 `alpha_compression` 恒开启——不透明源亦会因混合子帧产生 alpha）、以及零拷贝双缓冲 `AnimPlayerCtx` + `[dirtyY0, dirtyY1)` `glTexSubImage2D` 局部上传与帧率/耗时统计日志（tag `SrAnimBridge`）。
 
 7. **离线批量超分与侧边栏「超分区」**
    - 下载页批处理：`ui/scene/download/part/DownloadBatchActions.kt`（长按多选 `fab_enhance` 发起批处理，弹窗支持配置倍率/模型、「暂停」与后台运行）。

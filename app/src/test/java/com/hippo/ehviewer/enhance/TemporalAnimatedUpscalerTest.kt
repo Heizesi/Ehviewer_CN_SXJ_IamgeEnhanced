@@ -597,6 +597,157 @@ class TemporalAnimatedUpscalerTest {
         full3x.recycle()
     }
 
+    @Test
+    fun writeMaskPreservesStaticBackgroundBitExactAndSceneCutFallsBackUnmasked() {
+        assertEquals(2, TemporalFrameAnalyzer.resolveMaskDilationBlocks("compact"))
+        assertEquals(2, TemporalFrameAnalyzer.resolveMaskDilationBlocks("srvgg"))
+        assertEquals(3, TemporalFrameAnalyzer.resolveMaskDilationBlocks("rrdb"))
+        assertEquals(3, TemporalFrameAnalyzer.resolveMaskDilationBlocks("cugan"))
+
+        val w = 256
+        val h = 256
+        val base = makePatternPixels(w, h, patchX = -1, patchY = -1, patchColor = 0)
+        // Small dirty patch in single-tile 256x256 image -> all 1 grid tiles dirty => masked FullKeyframe!
+        val subMotion = makePatternPixels(w, h, patchX = 16, patchY = 16, patchColor = Color.rgb(220, 40, 40), patchSize = 24)
+        // Scene cut (>70% blocks changed) => unmasked FullKeyframe!
+        val sceneCut = IntArray(w * h) { idx -> base[idx] xor 0x007F7F7F }
+
+        val spec = dummyModelSpec()
+        val upscaler = FakeTilePageUpscaler()
+        val ring = ReferenceFrameRing.create(w, h, scale = 2)
+        val tilePlan = TilePlan.create(w, h, 256, 16, scale = 2)
+        val baseBmp = bitmapFromArgb(w, h, base)
+        val subBmp = bitmapFromArgb(w, h, subMotion)
+        val cutBmp = bitmapFromArgb(w, h, sceneCut)
+        try {
+            ring.use {
+                val slot0 = ring.acquireTargetForFullKeyframe()
+                upscaler.upscaleInto(baseBmp, slot0.refOut, FrameExecutionPlan.FullKeyframe(), spec, "burst", { false }, targetScale = 2)
+                // Inject distinctive marker in static bottom-right corner to verify zero write-back outside mask
+                slot0.refOut.setPixel(490, 490, Color.rgb(12, 234, 56))
+                TemporalFrameAnalyzer.copyOrShiftBitmap(baseBmp, slot0.anchorSrc, 0, 0)
+                slot0.signature = TemporalFrameAnalyzer.computeSignature(baseBmp)
+                slot0.populated = true
+                ring.markLastEmitted(0)
+
+                val planMasked = TemporalFrameAnalyzer.planFrame(
+                    curSrc = subBmp,
+                    curSignature = TemporalFrameAnalyzer.computeSignature(subBmp),
+                    ring = ring,
+                    format = AnimHeader.FORMAT_WEBP,
+                    tilePlan = tilePlan,
+                    allowCoalesce = true,
+                    enableGmeAndRoi = true,
+                    maskDilationBlocks = 2,
+                )
+                assertTrue("Expected masked FullKeyframe on single-tile image, got $planMasked", planMasked is FrameExecutionPlan.FullKeyframe)
+                val kfMasked = planMasked as FrameExecutionPlan.FullKeyframe
+                assertTrue("Sub-70% FullKeyframe must carry WriteMask", kfMasked.isMasked)
+                assertEquals(0, kfMasked.encoderDirtyX % 16)
+                assertEquals(0, kfMasked.encoderDirtyY % 16)
+                assertEquals(0, kfMasked.encoderDirtyW % 16)
+                assertEquals(0, kfMasked.encoderDirtyH % 16)
+                assertTrue(kfMasked.encoderDirtyW < w * 2)
+
+                val slot1 = ring.acquireTargetFromReference(kfMasked.refSlotIndex, 0, 0)
+                upscaler.upscaleInto(subBmp, slot1.refOut, kfMasked, spec, "burst", { false }, targetScale = 2)
+                assertEquals(
+                    "Static pixel outside dilated writeMask must remain bit-exact",
+                    Color.rgb(12, 234, 56),
+                    slot1.refOut.getPixel(490, 490),
+                )
+
+                val planCut = TemporalFrameAnalyzer.planFrame(
+                    curSrc = cutBmp,
+                    curSignature = TemporalFrameAnalyzer.computeSignature(cutBmp),
+                    ring = ring,
+                    format = AnimHeader.FORMAT_WEBP,
+                    tilePlan = tilePlan,
+                    allowCoalesce = true,
+                    enableGmeAndRoi = true,
+                    maskDilationBlocks = 2,
+                )
+                assertTrue(planCut is FrameExecutionPlan.FullKeyframe)
+                assertFalse("Scene cut (>=70% dirty) must NOT mask write-back", (planCut as FrameExecutionPlan.FullKeyframe).isMasked)
+            }
+        } finally {
+            baseBmp.recycle()
+            subBmp.recycle()
+            cutBmp.recycle()
+        }
+    }
+
+    @Test
+    fun twoPass2xCascadeUsesTemporalRoiPartialGridAndReferenceRingAt4x() {
+        val w = 320
+        val h = 320
+        val poseA = makePatternPixels(w, h, patchX = -1, patchY = -1, patchColor = 0)
+        // Small 24x24 patch straddling virtual 128x128 seam at (128, 128) -> SingleTileRoi (2 tiles)!
+        val poseB = makePatternPixels(w, h, patchX = 116, patchY = 116, patchColor = Color.rgb(250, 60, 60), patchSize = 24)
+        // Top-left 24x24 patch only -> PartialGridTiles!
+        val poseC = makePatternPixels(w, h, patchX = 8, patchY = 8, patchColor = Color.rgb(40, 220, 90), patchSize = 24)
+
+        val spec2x = dummyModelSpec().copy(
+            id = "animejanai_hd_v3_ultracompact_x2",
+            familyId = "animejanai_ultracompact",
+            architecture = "compact",
+            scale = 2,
+            tileSize = 256,
+            overlap = 32,
+        )
+
+        NativeAnimBridge.testGifDecoderHook = {
+            AnimHeader(w, h, 4, loopCount = 0, format = AnimHeader.FORMAT_WEBP) to listOf(
+                JvmDecodedFrame(poseA, 80),
+                JvmDecodedFrame(poseB, 80),
+                JvmDecodedFrame(poseC, 80),
+                JvmDecodedFrame(poseA, 80),
+            )
+        }
+
+        val upscaler = FakeTilePageUpscaler()
+        val outcome = AnimatedPageUpscaler.upscale(
+            sourceBytes = buildGifHeader(w, h, 4),
+            defaultModelId = spec2x.id,
+            checkSourceDownsample = false,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            evaluateGuard = { fw, fh, fc, _ ->
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_4X),
+                    fw,
+                    fh,
+                    animated = true,
+                    wasDownsampled = false,
+                    frameCount = fc,
+                )
+            },
+            upscaleFrameSync = { _, _ -> error("Should use tileUpscaler.upscalePlanInto") },
+            isCancelled = { false },
+            tileUpscaler = upscaler,
+            modelSpec = spec2x,
+            targetScale = 4,
+            executionPlanResolver = { s -> ModelExecutionPlan.TwoPass2x(spec2x, s) },
+        )
+
+        assertTrue("Expected TwoPass 4x Success but got $outcome", outcome is AnimatedUpscaleOutcome.Success)
+        val ok = outcome as AnimatedUpscaleOutcome.Success
+        assertEquals(1280, ok.width)
+        assertEquals(1280, ok.height)
+        assertEquals(4, ok.scale)
+        assertEquals(4, ok.encodedFrames)
+        assertEquals("Recurring pose A must hit reference ring on TwoPass2x", 1, ok.reusedRefFrames)
+        assertEquals("Seam patch on pose B must take 2-tile TwoPass ROI path", 1, ok.roiFrames)
+        assertEquals("Corner patch on pose C must take TwoPass PartialGridTiles path", 1, ok.partialTileFrames)
+        assertTrue(
+            "TwoPass temporal reuse must cut tile count drastically (${ok.inferredTiles} vs ${ok.baselineTiles})",
+            ok.inferredTiles * 2 < ok.baselineTiles,
+        )
+
+        val expectedV3 = "v3|g_anim|p=0|m=${spec2x.familyId}|s=4"
+        assertEquals(expectedV3, EnhanceDiskCache.entryKey("g_anim", 0, spec2x.familyId, 4))
+    }
+
     private fun dummyModelSpec(): EnhanceModelSpec = EnhanceModelSpec(
         id = "animevideo_v3_x2",
         displayName = "AnimeVideo v3",
@@ -752,11 +903,12 @@ class TemporalAnimatedUpscalerTest {
                 return outF
             }
 
+            val wm = plan.writeMask
             val tileCount = when (plan) {
                 is FrameExecutionPlan.FullKeyframe -> {
                     val tp = TilePlan.create(srcBitmap.width, srcBitmap.height, tileSize, spec.overlap, scale = outScale)
                     var n = 0
-                    KotlinTileBlender.blendFullGrid(tp, srcBitmap, dstBitmap) { sx, sy ->
+                    KotlinTileBlender.blendFullGrid(tp, srcBitmap, dstBitmap, writeMask = wm) { sx, sy ->
                         n++
                         infer(sx, sy)
                     }
@@ -766,13 +918,22 @@ class TemporalAnimatedUpscalerTest {
                 is FrameExecutionPlan.SingleTileRoi -> {
                     val outF = infer(plan.roi.roiSrcX, plan.roi.roiSrcY)
                     if (isCancelled()) return UpscaleOutcome.Cancelled
-                    KotlinTileBlender.blendRoi(plan.roi, tileSize, outF, srcBitmap, dstBitmap, scale = outScale, overlapIn = spec.overlap)
+                    KotlinTileBlender.blendRoi(
+                        plan.roi,
+                        tileSize,
+                        outF,
+                        srcBitmap,
+                        dstBitmap,
+                        scale = outScale,
+                        overlapIn = spec.overlap,
+                        writeMask = wm,
+                    )
                     1
                 }
 
                 is FrameExecutionPlan.PartialGridTiles -> {
                     var n = 0
-                    KotlinTileBlender.blendPartialGrid(plan.tilePlan, plan.dirtyTiles, srcBitmap, dstBitmap) { sx, sy ->
+                    KotlinTileBlender.blendPartialGrid(plan.tilePlan, plan.dirtyTiles, srcBitmap, dstBitmap, writeMask = wm) { sx, sy ->
                         n++
                         infer(sx, sy)
                     }
@@ -788,6 +949,36 @@ class TemporalAnimatedUpscalerTest {
             } else {
                 UpscaleOutcome.Success(dstBitmap, EnhanceBackend.ORT_CPU, 1L, tileCount, spec.id, outScale)
             }
+        }
+
+        override fun upscalePlanInto(
+            srcBitmap: Bitmap,
+            dstBitmap: Bitmap,
+            plan: FrameExecutionPlan,
+            execPlan: ModelExecutionPlan,
+            perfMode: String,
+            isCancelled: () -> Boolean,
+            onFirstCompileNotice: (() -> Unit)?,
+        ): UpscaleOutcome {
+            if (execPlan !is ModelExecutionPlan.TwoPass2x || execPlan.targetScale !in 3..4) {
+                return super.upscalePlanInto(srcBitmap, dstBitmap, plan, execPlan, perfMode, isCancelled, onFirstCompileNotice)
+            }
+            if (plan is FrameExecutionPlan.CoalesceWithPrevious || plan is FrameExecutionPlan.ReferenceSlotHit) {
+                return UpscaleOutcome.Success(dstBitmap, EnhanceBackend.ORT_CPU, 0L, 0, execPlan.spec2x.id, execPlan.targetScale)
+            }
+            val outScale = execPlan.targetScale
+            val virtSpec = execPlan.spec2x.copy(
+                tileSize = execPlan.spec2x.tileSize / 2,
+                overlap = TilePlan.clampOverlapIn(execPlan.spec2x.tileSize / 2, execPlan.spec2x.overlap / 2),
+            )
+            val pass2Res = upscaleInto(srcBitmap, dstBitmap, plan, virtSpec, perfMode, isCancelled, onFirstCompileNotice, outScale)
+            if (pass2Res !is UpscaleOutcome.Success) return pass2Res
+            val p1Count = when (plan) {
+                is FrameExecutionPlan.SingleTileRoi -> 1
+                is FrameExecutionPlan.PartialGridTiles -> 1
+                else -> TilePlan.create(srcBitmap.width, srcBitmap.height, execPlan.spec2x.tileSize, execPlan.spec2x.overlap, scale = 2).tileCount
+            }
+            return pass2Res.copy(tileCount = pass2Res.tileCount + p1Count, modelId = execPlan.spec2x.id)
         }
 
         override fun releaseSession() = Unit

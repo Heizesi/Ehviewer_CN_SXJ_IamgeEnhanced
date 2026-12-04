@@ -77,9 +77,12 @@ class TilePlanTest {
 
     @Test
     fun multiScale3xAnd4xCoverageAndDualStripBlendAcrossResolutions() {
+        assertEquals(32, TilePlan.clampOverlapIn(128, 32))
+        assertEquals(32, TilePlan.clampOverlapIn(128, 48))
         val configs = listOf(
             Triple(3, 192, 12),
             Triple(4, 128, 12),
+            Triple(4, 128, 32),
         )
         val dimensions = listOf(
             96 to 80,      // single-tile fast path

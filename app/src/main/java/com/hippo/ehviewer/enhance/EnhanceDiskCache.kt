@@ -316,7 +316,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
             modelId: String,
             scale: Int = EnhanceConfig.FIXED_SCALE,
         ): String {
-            return "v2|${galleryKey.trim()}|p=$index|m=${modelId.trim()}|s=$scale"
+            return "v3|${galleryKey.trim()}|p=$index|m=${modelId.trim()}|s=$scale"
         }
 
         @Suppress("DEPRECATION")

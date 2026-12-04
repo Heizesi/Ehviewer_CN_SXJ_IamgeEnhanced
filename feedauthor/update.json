@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.7",
-  "versionCode": 118,
+  "version": "2.0.2.10-enhance.8",
+  "versionCode": 119,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.7/EhViewer-Enhanced-v2.0.2.10-enhance.7-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.7",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.8/EhViewer-Enhanced-v2.0.2.10-enhance.8-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.8",
     "content": [
-      "移除高帧数动图（原 180 帧与 240M 累计输出像素上限）超分跳过限制，支持任意长帧动图流式超分与播放",
-      "重构 Native GIF 解码器为 O(1) 帧内存逐帧流式读取（替代 DGifSlurp 全量预分配），消除长帧 GIF 内存峰值",
-      "完成骁龙 8 Elite (SM8750) 240 帧 GIF / 200 帧 WebP 4× 无撕裂播放实机验收，并同步完整架构、设计与交接文档"
+      "动图 4× 画质去涂抹与时序一致性升级：TwoPass2x 引入虚拟分块时序复用、σ=0.9 中间图滤波、可分离双三次平坦融合与单通道 Luma NEON 自适应锐化（原生 4× 模型保持锐利直出），膨胀块掩膜写回消除静止背景帧间闪烁",
+      "双槽异步 WebPMux 子帧编码与 WebPDemux 零中转双缓冲直解：修复不透明动图 ALPH 体积膨胀（41 帧 4× 产物由 212 MB 降至 ~10.7 MB），局部运动 4× 提速最高 2.88×，回放内存立省 ~43 MB",
+      "升级临时超分磁盘缓存键至 v3 自动淘汰旧版涂抹缓存，骁龙 8 Elite (SM8750) 全套基准与 16KB 页对齐校验通过"
     ]
   }
 }

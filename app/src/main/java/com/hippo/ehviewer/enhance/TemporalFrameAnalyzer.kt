@@ -72,12 +72,69 @@ data class RoiPlan(
 )
 
 /**
+ * Dilated 8x8 block write-back mask with block-center bilinear feather support bounds.
+ *
+ * Non-zero support extends `4` source pixels (`0.5` block) outside the dilated `1`-blocks due to
+ * block-center bilinear interpolation (`u = (x + 0.5) / blockOut - 0.5`), clamped at image edges.
+ */
+data class WriteMask(
+    val blockWidth: Int,
+    val blockHeight: Int,
+    val blocks: ByteArray,
+    val supportSrcX0: Int,
+    val supportSrcY0: Int,
+    val supportSrcX1: Int,
+    val supportSrcY1: Int,
+) {
+    fun alignedEncoderRect(scale: Int, outW: Int, outH: Int): IntArray {
+        if (supportSrcX0 >= supportSrcX1 || supportSrcY0 >= supportSrcY1 || outW <= 0 || outH <= 0) {
+            return intArrayOf(0, 0, 0, 0)
+        }
+        val s = scale.coerceIn(2, 4)
+        val x0 = ((supportSrcX0 * s) and 15.inv()).coerceIn(0, outW)
+        val y0 = ((supportSrcY0 * s) and 15.inv()).coerceIn(0, outH)
+        val x1 = (((supportSrcX1 * s) + 15) and 15.inv()).coerceIn(x0, outW)
+        val y1 = (((supportSrcY1 * s) + 15) and 15.inv()).coerceIn(y0, outH)
+        return intArrayOf(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    fun sampleMask(dstX: Int, dstY: Int, blockOutSize: Int): Float {
+        if (blockWidth <= 0 || blockHeight <= 0 || blockOutSize <= 0) return 1.0f
+        val invBlock = 1.0f / blockOutSize.toFloat()
+        val fx = (dstX + 0.5f) * invBlock - 0.5f
+        val fy = (dstY + 0.5f) * invBlock - 0.5f
+        val ix = floor(fx).toInt()
+        val iy = floor(fy).toInt()
+        val bx0 = ix.coerceIn(0, blockWidth - 1)
+        val bx1 = (ix + 1).coerceIn(0, blockWidth - 1)
+        val by0 = iy.coerceIn(0, blockHeight - 1)
+        val by1 = (iy + 1).coerceIn(0, blockHeight - 1)
+        val m00 = blocks[by0 * blockWidth + bx0].toInt() and 0xFF
+        val m10 = blocks[by0 * blockWidth + bx1].toInt() and 0xFF
+        val m01 = blocks[by1 * blockWidth + bx0].toInt() and 0xFF
+        val m11 = blocks[by1 * blockWidth + bx1].toInt() and 0xFF
+        if ((m00 or m10 or m01 or m11) == 0) return 0.0f
+        if (m00 != 0 && m10 != 0 && m01 != 0 && m11 != 0) return 1.0f
+        val wx = fx - ix.toFloat()
+        val wy = fy - iy.toFloat()
+        val f00 = if (m00 != 0) 1.0f else 0.0f
+        val f10 = if (m10 != 0) 1.0f else 0.0f
+        val f01 = if (m01 != 0) 1.0f else 0.0f
+        val f11 = if (m11 != 0) 1.0f else 0.0f
+        val top = f00 + (f10 - f00) * wx
+        val bot = f01 + (f11 - f01) * wx
+        return (top + (bot - top) * wy).coerceIn(0.0f, 1.0f)
+    }
+}
+
+/**
  * Video-codec-inspired per-frame execution decision chosen by [TemporalFrameAnalyzer].
  */
 sealed class FrameExecutionPlan {
     abstract val refSlotIndex: Int
     abstract val dx: Int
     abstract val dy: Int
+    open val writeMask: WriteMask? get() = null
 
     data class CoalesceWithPrevious(
         override val refSlotIndex: Int,
@@ -93,23 +150,32 @@ sealed class FrameExecutionPlan {
         override val dy: Int = 0
     }
 
-    data class FullKeyframe(
+    data class FullKeyframe @JvmOverloads constructor(
         override val refSlotIndex: Int = -1,
+        val diff: TemporalDiffResult? = null,
+        override val writeMask: WriteMask? = null,
+        val encoderDirtyX: Int = 0,
+        val encoderDirtyY: Int = 0,
+        val encoderDirtyW: Int = 0,
+        val encoderDirtyH: Int = 0,
     ) : FrameExecutionPlan() {
         override val dx: Int = 0
         override val dy: Int = 0
+        val isMasked: Boolean
+            get() = refSlotIndex >= 0 && diff != null && writeMask != null
     }
 
-    data class SingleTileRoi(
+    data class SingleTileRoi @JvmOverloads constructor(
         override val refSlotIndex: Int,
         val roi: RoiPlan,
         val diff: TemporalDiffResult,
+        override val writeMask: WriteMask? = null,
     ) : FrameExecutionPlan() {
         override val dx: Int = 0
         override val dy: Int = 0
     }
 
-    data class PartialGridTiles(
+    data class PartialGridTiles @JvmOverloads constructor(
         override val refSlotIndex: Int,
         override val dx: Int,
         override val dy: Int,
@@ -121,6 +187,7 @@ sealed class FrameExecutionPlan {
         val encoderDirtyY: Int,
         val encoderDirtyW: Int,
         val encoderDirtyH: Int,
+        override val writeMask: WriteMask? = null,
     ) : FrameExecutionPlan()
 }
 
@@ -205,7 +272,7 @@ class ReferenceFrameRing private constructor(
         }
         val targetSlot = ensureSlotAllocated(targetIdx)
         val baseSlot = slots[baseSlotIdx]
-        if (baseSlot != null && baseSlot.populated) {
+        if (baseSlot != null && baseSlot.populated && (targetSlot !== baseSlot || dx != 0 || dy != 0)) {
             TemporalFrameAnalyzer.copyOrShiftBitmap(baseSlot.anchorSrc, targetSlot.anchorSrc, dx, dy)
             TemporalFrameAnalyzer.copyOrShiftBitmap(
                 baseSlot.refOut,
@@ -278,7 +345,71 @@ class ReferenceFrameRing private constructor(
 object TemporalFrameAnalyzer {
 
     private const val BLOCK_SIZE = 8
+    private const val HALF_BLOCK = 4
     private const val MAX_GME_SHIFT = 32
+    const val DEFAULT_MASK_DILATION_BLOCKS = 2
+    const val WIDE_RF_MASK_DILATION_BLOCKS = 3
+    private const val SCENE_CUT_DIRTY_PERCENT = 70
+
+    @JvmStatic
+    fun resolveMaskDilationBlocks(architecture: String?): Int {
+        val arch = architecture?.lowercase().orEmpty()
+        return if ((arch.contains("cugan") || arch.contains("esrgan") || arch.contains("rrdb")) &&
+            !arch.contains("compact")
+        ) {
+            WIDE_RF_MASK_DILATION_BLOCKS
+        } else {
+            DEFAULT_MASK_DILATION_BLOCKS
+        }
+    }
+
+    @JvmStatic
+    fun buildWriteMask(
+        diff: TemporalDiffResult,
+        srcW: Int,
+        srcH: Int,
+        dilateBlocks: Int = DEFAULT_MASK_DILATION_BLOCKS,
+    ): WriteMask {
+        val bw = diff.blockWidth
+        val bh = diff.blockHeight
+        val d = dilateBlocks.coerceIn(0, 8)
+        val out = ByteArray(bw * bh)
+        if (diff.isIdentical || bw <= 0 || bh <= 0 || srcW <= 0 || srcH <= 0) {
+            return WriteMask(bw, bh, out, 0, 0, 0, 0)
+        }
+        val src = diff.dirtyBlocks
+        var minBx = bw
+        var minBy = bh
+        var maxBx = -1
+        var maxBy = -1
+        for (by in 0 until bh) {
+            for (bx in 0 until bw) {
+                if (src[by * bw + bx].toInt() == 0) continue
+                val y0 = (by - d).coerceAtLeast(0)
+                val y1 = (by + d).coerceAtMost(bh - 1)
+                val x0 = (bx - d).coerceAtLeast(0)
+                val x1 = (bx + d).coerceAtMost(bw - 1)
+                if (x0 < minBx) minBx = x0
+                if (y0 < minBy) minBy = y0
+                if (x1 > maxBx) maxBx = x1
+                if (y1 > maxBy) maxBy = y1
+                for (yy in y0..y1) {
+                    val rowOff = yy * bw
+                    for (xx in x0..x1) {
+                        out[rowOff + xx] = 1
+                    }
+                }
+            }
+        }
+        if (minBx > maxBx || minBy > maxBy) {
+            return WriteMask(bw, bh, out, 0, 0, 0, 0)
+        }
+        val supX0 = if (minBx == 0) 0 else (minBx * BLOCK_SIZE - HALF_BLOCK).coerceAtLeast(0)
+        val supY0 = if (minBy == 0) 0 else (minBy * BLOCK_SIZE - HALF_BLOCK).coerceAtLeast(0)
+        val supX1 = if (maxBx >= bw - 1) srcW else ((maxBx + 1) * BLOCK_SIZE + HALF_BLOCK).coerceAtMost(srcW)
+        val supY1 = if (maxBy >= bh - 1) srcH else ((maxBy + 1) * BLOCK_SIZE + HALF_BLOCK).coerceAtMost(srcH)
+        return WriteMask(bw, bh, out, supX0, supY0, supX1, supY1)
+    }
 
     fun computeSignature(bitmap: Bitmap): Long {
         if (NativeAnimBridge.isAvailable()) {
@@ -395,6 +526,7 @@ object TemporalFrameAnalyzer {
         }
     }
 
+    @JvmOverloads
     fun planFrame(
         curSrc: Bitmap,
         curSignature: Long,
@@ -403,6 +535,8 @@ object TemporalFrameAnalyzer {
         tilePlan: TilePlan,
         allowCoalesce: Boolean,
         enableGmeAndRoi: Boolean,
+        maskDilationBlocks: Int = DEFAULT_MASK_DILATION_BLOCKS,
+        enableMaskedWriteBack: Boolean = true,
     ): FrameExecutionPlan {
         if (ring.isEmpty()) {
             return FrameExecutionPlan.FullKeyframe(-1)
@@ -449,7 +583,28 @@ object TemporalFrameAnalyzer {
             return FrameExecutionPlan.ReferenceSlotHit(bestSlotIdx)
         }
 
+        val srcW = tilePlan.inputWidth
+        val srcH = tilePlan.inputHeight
+        val outW = tilePlan.outputWidth
+        val outH = tilePlan.outputHeight
+        val scale = tilePlan.scale.coerceIn(2, 4)
+        val isSceneCut = bestDiff.dirtyBlockCount.toLong() * 100L >=
+            bestDiff.totalBlocks.toLong() * SCENE_CUT_DIRTY_PERCENT.toLong()
+
         if (!enableGmeAndRoi) {
+            if (enableMaskedWriteBack && !isSceneCut) {
+                val wm = buildWriteMask(bestDiff, srcW, srcH, maskDilationBlocks)
+                val encRect = wm.alignedEncoderRect(scale, outW, outH)
+                return FrameExecutionPlan.FullKeyframe(
+                    refSlotIndex = bestSlotIdx,
+                    diff = bestDiff,
+                    writeMask = wm,
+                    encoderDirtyX = encRect[0],
+                    encoderDirtyY = encRect[1],
+                    encoderDirtyW = encRect[2],
+                    encoderDirtyH = encRect[3],
+                )
+            }
             return FrameExecutionPlan.FullKeyframe(bestSlotIdx)
         }
 
@@ -457,13 +612,13 @@ object TemporalFrameAnalyzer {
         if (tilePlan.tileCount >= 4 &&
             latestDiff.dirtyBlockCount.toLong() * 100L > latestDiff.totalBlocks.toLong() * 35L
         ) {
-            val baselineTiles = computeDirtyGridTiles(tilePlan, latestDiff)
+            val baselineTiles = computeDirtyGridTiles(tilePlan, latestDiff, maskDilationBlocks, enableMaskedWriteBack)
             val motion = estimateGlobalMotion(curSrc, latestSlot.anchorSrc, MAX_GME_SHIFT)
             val candDx = motion[0]
             val candDy = motion[1]
             if (candDx != 0 || candDy != 0) {
                 val gmeDiff = analyzeDiff(curSrc, latestSlot.anchorSrc, format, candDx, candDy, rfMargin)
-                val gmeTiles = computeDirtyGridTiles(tilePlan, gmeDiff)
+                val gmeTiles = computeDirtyGridTiles(tilePlan, gmeDiff, maskDilationBlocks, enableMaskedWriteBack)
                 if (gmeTiles.dirtyCount <= baselineTiles.dirtyCount - 2 &&
                     gmeTiles.dirtyCount * 4 <= baselineTiles.dirtyCount * 3
                 ) {
@@ -471,6 +626,11 @@ object TemporalFrameAnalyzer {
                         // Exposed border margin guarantees >=1 dirty block when shift != 0,
                         // unless maxShift clamped out empty dims. Safe guard: treat empty as hit.
                         return FrameExecutionPlan.ReferenceSlotHit(latestIdx)
+                    }
+                    val gmeMask = if (enableMaskedWriteBack) {
+                        buildWriteMask(gmeDiff, srcW, srcH, maskDilationBlocks)
+                    } else {
+                        null
                     }
                     return FrameExecutionPlan.PartialGridTiles(
                         refSlotIndex = latestIdx,
@@ -482,37 +642,61 @@ object TemporalFrameAnalyzer {
                         diff = gmeDiff,
                         encoderDirtyX = 0,
                         encoderDirtyY = 0,
-                        encoderDirtyW = tilePlan.outputWidth,
-                        encoderDirtyH = tilePlan.outputHeight,
+                        encoderDirtyW = outW,
+                        encoderDirtyH = outH,
+                        writeMask = gmeMask,
                     )
                 }
             }
         }
 
-        val gridTiles = computeDirtyGridTiles(tilePlan, bestDiff)
+        val writeMask = if (enableMaskedWriteBack) {
+            buildWriteMask(bestDiff, srcW, srcH, maskDilationBlocks)
+        } else {
+            null
+        }
+        val gridTiles = computeDirtyGridTiles(tilePlan, bestDiff, maskDilationBlocks, enableMaskedWriteBack)
         if (gridTiles.dirtyCount >= 2 && tilePlan.tileCount >= 2) {
             val roi = tryBuildSingleTileRoi(
                 diff = bestDiff,
-                srcW = tilePlan.inputWidth,
-                srcH = tilePlan.inputHeight,
+                srcW = srcW,
+                srcH = srcH,
                 tileSize = tilePlan.tileSize,
                 overlapIn = tilePlan.overlapIn,
-                scale = tilePlan.scale,
+                scale = scale,
+                writeMask = writeMask,
             )
             if (roi != null) {
                 return FrameExecutionPlan.SingleTileRoi(
                     refSlotIndex = bestSlotIdx,
                     roi = roi,
                     diff = bestDiff,
+                    writeMask = writeMask,
                 )
             }
         }
 
         if (gridTiles.dirtyCount >= tilePlan.tileCount) {
+            if (writeMask != null && !isSceneCut) {
+                val encRect = writeMask.alignedEncoderRect(scale, outW, outH)
+                return FrameExecutionPlan.FullKeyframe(
+                    refSlotIndex = bestSlotIdx,
+                    diff = bestDiff,
+                    writeMask = writeMask,
+                    encoderDirtyX = encRect[0],
+                    encoderDirtyY = encRect[1],
+                    encoderDirtyW = encRect[2],
+                    encoderDirtyH = encRect[3],
+                )
+            }
             return FrameExecutionPlan.FullKeyframe(bestSlotIdx)
         }
 
-        val dirtyBox = computeDirtyTilesOutputBox(tilePlan, gridTiles.mask)
+        val dirtyBox = if (writeMask != null) {
+            writeMask.alignedEncoderRect(scale, outW, outH)
+        } else {
+            computeDirtyTilesOutputBox(tilePlan, gridTiles.mask)
+        }
         return FrameExecutionPlan.PartialGridTiles(
             refSlotIndex = bestSlotIdx,
             dx = 0,
@@ -525,6 +709,7 @@ object TemporalFrameAnalyzer {
             encoderDirtyY = dirtyBox[1],
             encoderDirtyW = dirtyBox[2],
             encoderDirtyH = dirtyBox[3],
+            writeMask = writeMask,
         )
     }
 
@@ -533,12 +718,24 @@ object TemporalFrameAnalyzer {
         val dirtyCount: Int,
     )
 
-    internal fun computeDirtyGridTiles(tilePlan: TilePlan, diff: TemporalDiffResult): GridDirtyResult {
+    @JvmOverloads
+    internal fun computeDirtyGridTiles(
+        tilePlan: TilePlan,
+        diff: TemporalDiffResult,
+        maskDilationBlocks: Int = 0,
+        includeMaskSupport: Boolean = false,
+    ): GridDirtyResult {
         val xCount = tilePlan.xSlices.size
         val yCount = tilePlan.ySlices.size
         val dirtyX = BooleanArray(xCount)
         val dirtyY = BooleanArray(yCount)
         val overlap = tilePlan.overlapIn
+        val maskReach = if (includeMaskSupport) {
+            maskDilationBlocks.coerceIn(0, 8) * BLOCK_SIZE + HALF_BLOCK
+        } else {
+            0
+        }
+        val expand = max(overlap, maskReach)
         val scale = tilePlan.scale.coerceIn(2, 4)
         val x0Slices = IntArray(xCount) { tilePlan.xSlices[it].dstStart / scale }
         val x1Slices = IntArray(xCount) {
@@ -560,12 +757,12 @@ object TemporalFrameAnalyzer {
         val w = tilePlan.inputWidth
         val h = tilePlan.inputHeight
 
-        // Collect per-row and per-column dirty coverage by expanding every dirty 8x8 block by
-        // receptive-field overlap `overlapIn` so dirty regions always retain `V_W == 1.0`.
+        // Expand every dirty 8x8 block by max(overlapIn, maskSupport) so every pixel with M > 0
+        // is covered by all overlapping Partition-of-Unity tiles (`vW == 1.0`).
         val tileGridDirty = Array(yCount) { BooleanArray(xCount) }
         for (by in 0 until bh) {
-            val expY0 = (by * BLOCK_SIZE - overlap).coerceAtLeast(0)
-            val expY1 = min(h, by * BLOCK_SIZE + BLOCK_SIZE) + overlap
+            val expY0 = (by * BLOCK_SIZE - expand).coerceAtLeast(0)
+            val expY1 = min(h, by * BLOCK_SIZE + BLOCK_SIZE) + expand
             var anyY = false
             for (yi in 0 until yCount) {
                 dirtyY[yi] = expY0 < y1Slices[yi] && expY1 > y0Slices[yi]
@@ -575,8 +772,8 @@ object TemporalFrameAnalyzer {
 
             for (bx in 0 until bw) {
                 if (blocks[by * bw + bx].toInt() == 0) continue
-                val expX0 = (bx * BLOCK_SIZE - overlap).coerceAtLeast(0)
-                val expX1 = min(w, bx * BLOCK_SIZE + BLOCK_SIZE) + overlap
+                val expX0 = (bx * BLOCK_SIZE - expand).coerceAtLeast(0)
+                val expX1 = min(w, bx * BLOCK_SIZE + BLOCK_SIZE) + expand
                 for (xi in 0 until xCount) {
                     dirtyX[xi] = expX0 < x1Slices[xi] && expX1 > x0Slices[xi]
                 }
@@ -612,6 +809,7 @@ object TemporalFrameAnalyzer {
         tileSize: Int,
         overlapIn: Int,
         scale: Int = EnhanceConfig.FIXED_SCALE,
+        writeMask: WriteMask? = null,
     ): RoiPlan? {
         if (diff.isIdentical || srcW <= 0 || srcH <= 0 || tileSize < 32) {
             return null
@@ -622,15 +820,20 @@ object TemporalFrameAnalyzer {
         val maxY = diff.maxDirtyY
         if (minX >= maxX || minY >= maxY) return null
 
-        val featherLeft = minX > overlapIn
-        val featherTop = minY > overlapIn
-        val featherRight = maxX < srcW - overlapIn
-        val featherBottom = maxY < srcH - overlapIn
+        val rawInnerX0 = if (minX > overlapIn) minX - overlapIn else 0
+        val rawInnerY0 = if (minY > overlapIn) minY - overlapIn else 0
+        val rawInnerX1 = if (maxX < srcW - overlapIn) maxX + overlapIn else srcW
+        val rawInnerY1 = if (maxY < srcH - overlapIn) maxY + overlapIn else srcH
 
-        val innerX0 = if (featherLeft) minX - overlapIn else 0
-        val innerY0 = if (featherTop) minY - overlapIn else 0
-        val innerX1 = if (featherRight) maxX + overlapIn else srcW
-        val innerY1 = if (featherBottom) maxY + overlapIn else srcH
+        val innerX0 = if (writeMask != null) min(rawInnerX0, writeMask.supportSrcX0) else rawInnerX0
+        val innerY0 = if (writeMask != null) min(rawInnerY0, writeMask.supportSrcY0) else rawInnerY0
+        val innerX1 = if (writeMask != null) max(rawInnerX1, writeMask.supportSrcX1) else rawInnerX1
+        val innerY1 = if (writeMask != null) max(rawInnerY1, writeMask.supportSrcY1) else rawInnerY1
+
+        val featherLeft = innerX0 > 0
+        val featherTop = innerY0 > 0
+        val featherRight = innerX1 < srcW
+        val featherBottom = innerY1 < srcH
 
         val needX0 = if (featherLeft) (innerX0 - overlapIn).coerceAtLeast(0) else innerX0
         val needY0 = if (featherTop) (innerY0 - overlapIn).coerceAtLeast(0) else innerY0
@@ -652,10 +855,16 @@ object TemporalFrameAnalyzer {
         val dstX = innerX0 * cleanScale
         val dstY = innerY0 * cleanScale
 
-        val coreSrcX0 = if (featherLeft) innerX0 + overlapIn else innerX0
-        val coreSrcY0 = if (featherTop) innerY0 + overlapIn else innerY0
-        val coreSrcX1 = if (featherRight) innerX1 - overlapIn else innerX1
-        val coreSrcY1 = if (featherBottom) innerY1 - overlapIn else innerY1
+        val coreSrcX0 = minX.coerceIn(0, srcW)
+        val coreSrcY0 = minY.coerceIn(0, srcH)
+        val coreSrcX1 = maxX.coerceIn(coreSrcX0, srcW)
+        val coreSrcY1 = maxY.coerceIn(coreSrcY0, srcH)
+
+        val encRect = writeMask?.alignedEncoderRect(cleanScale, srcW * cleanScale, srcH * cleanScale)
+        val encX = encRect?.get(0) ?: dstX
+        val encY = encRect?.get(1) ?: dstY
+        val encW = encRect?.get(2) ?: validW
+        val encH = encRect?.get(3) ?: validH
 
         return RoiPlan(
             roiSrcX = roiSrcX,
@@ -674,10 +883,10 @@ object TemporalFrameAnalyzer {
             coreSrcY0 = coreSrcY0,
             coreSrcX1 = coreSrcX1,
             coreSrcY1 = coreSrcY1,
-            encoderDirtyX = dstX,
-            encoderDirtyY = dstY,
-            encoderDirtyW = validW,
-            encoderDirtyH = validH,
+            encoderDirtyX = encX,
+            encoderDirtyY = encY,
+            encoderDirtyW = encW,
+            encoderDirtyH = encH,
         )
     }
 
@@ -1148,21 +1357,25 @@ internal object KotlinTileBlender {
         dstBuffer.asFloatBuffer().put(floats)
     }
 
+    @JvmOverloads
     fun blendFullGrid(
         plan: TilePlan,
         srcBitmap: Bitmap,
         dstBitmap: Bitmap,
+        writeMask: WriteMask? = null,
         inferTile: (srcX: Int, srcY: Int) -> FloatArray,
     ) {
         val mask = BooleanArray(plan.tileCount) { true }
-        blendPartialGrid(plan, mask, srcBitmap, dstBitmap, inferTile)
+        blendPartialGrid(plan, mask, srcBitmap, dstBitmap, writeMask, inferTile)
     }
 
+    @JvmOverloads
     fun blendPartialGrid(
         plan: TilePlan,
         dirtyTiles: BooleanArray,
         srcBitmap: Bitmap,
         dstBitmap: Bitmap,
+        writeMask: WriteMask? = null,
         inferTile: (srcX: Int, srcY: Int) -> FloatArray,
     ) {
         val outW = plan.outputWidth
@@ -1210,9 +1423,10 @@ internal object KotlinTileBlender {
             }
         }
 
-        applyWeightedBufferToDst(dstBitmap, srcBitmap, accR, accG, accB, accW)
+        applyWeightedBufferToDst(dstBitmap, srcBitmap, accR, accG, accB, accW, writeMask, 8 * plan.scale)
     }
 
+    @JvmOverloads
     fun blendRoi(
         roi: RoiPlan,
         tileSize: Int,
@@ -1221,11 +1435,11 @@ internal object KotlinTileBlender {
         dstBitmap: Bitmap,
         scale: Int = (dstBitmap.width / srcBitmap.width.coerceAtLeast(1)).coerceIn(2, 4),
         overlapIn: Int = EnhanceModelSpec.DEFAULT_OVERLAP,
+        writeMask: WriteMask? = null,
     ) {
         val outW = dstBitmap.width
         val outH = dstBitmap.height
-        val clampedOverlap = overlapIn.coerceIn(4, tileSize / 6)
-        val effOverlapIn = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+        val effOverlapIn = TilePlan.clampOverlapIn(tileSize, overlapIn)
         val tileOutSize = tileSize * scale
         val overlapOut = effOverlapIn * scale
         val invOverlap = 1.0f / overlapOut.toFloat()
@@ -1264,7 +1478,7 @@ internal object KotlinTileBlender {
                 accW[gIdx] = w
             }
         }
-        applyWeightedBufferToDst(dstBitmap, srcBitmap, accR, accG, accB, accW)
+        applyWeightedBufferToDst(dstBitmap, srcBitmap, accR, accG, accB, accW, writeMask, 8 * scale)
     }
 
     private fun applyWeightedBufferToDst(
@@ -1274,6 +1488,8 @@ internal object KotlinTileBlender {
         accG: FloatArray,
         accB: FloatArray,
         accW: FloatArray,
+        writeMask: WriteMask? = null,
+        blockOutSize: Int = 16,
     ) {
         val outW = dstBitmap.width
         val outH = dstBitmap.height
@@ -1294,17 +1510,19 @@ internal object KotlinTileBlender {
         for (y in 0 until outH) {
             for (x in 0 until outW) {
                 val idx = y * outW + x
-                val vW = accW[idx]
-                if (vW <= 0.0f) continue
-                val w = vW.coerceAtMost(1.0f)
+                val rawW = accW[idx]
+                if (rawW <= 0.0f) continue
+                val m = writeMask?.sampleMask(x, y, blockOutSize) ?: 1.0f
+                if (m <= 0.0f) continue
+                val w = (rawW.coerceAtMost(1.0f) * m).coerceIn(0.0f, 1.0f)
                 val oneMinusW = 1.0f - w
                 val old = dstPx[idx]
                 val oldR = (old ushr 16) and 0xFF
                 val oldG = (old ushr 8) and 0xFF
                 val oldB = old and 0xFF
-                val newR = (accR[idx].coerceIn(0.0f, 1.0f) * 255.0f + 0.5f)
-                val newG = (accG[idx].coerceIn(0.0f, 1.0f) * 255.0f + 0.5f)
-                val newB = (accB[idx].coerceIn(0.0f, 1.0f) * 255.0f + 0.5f)
+                val newR = ((accR[idx].coerceIn(0.0f, 1.0f) * m) * 255.0f + 0.5f)
+                val newG = ((accG[idx].coerceIn(0.0f, 1.0f) * m) * 255.0f + 0.5f)
+                val newB = ((accB[idx].coerceIn(0.0f, 1.0f) * m) * 255.0f + 0.5f)
 
                 val outR = (oneMinusW * oldR + newR).toInt().coerceIn(0, 255)
                 val outG = (oneMinusW * oldG + newG).toInt().coerceIn(0, 255)

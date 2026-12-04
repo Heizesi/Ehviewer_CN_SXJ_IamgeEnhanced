@@ -2,7 +2,7 @@
 
 > **生成日期**：2026-12-04  
 > **当前分支**：`BiLi_PC_Gamer`（远端：`https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced.git`）  
-> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.7`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.7)（`versionCode: 118`，Tag `v2.0.2.10-enhance.7`）  
+> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.8`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.8)（`versionCode: 119`，Tag `v2.0.2.10-enhance.8`）  
 > **包名与并存策略**：`applicationId = "com.xjs.ehviewer.enhanced"`（Debug 带 `.debug` 后缀），与上游原版 `com.xjs.ehviewer` 同机并存。
 
 ---
@@ -14,12 +14,12 @@
 ### 1.1 当前发布工件与分支同步状态
 
 - **最新签名 Release APK（已上传至 GitHub Release）**：
-  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.7-arm64-v8a.apk`
-  - 大小：`165,524,145` bytes（`157.86 MiB`）
-  - APK SHA-256：`d9067969a11278d7d59d5217322faba7c2e2c098413efbbd82afb033be56d346`
-  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.6` 一致的证书，支持直接覆盖升级）
+  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.8-arm64-v8a.apk`
+  - 大小：`165,552,585` bytes（`157.88 MiB`）
+  - APK SHA-256：`470f1d5ea7fb1d423a037d7aadef81ab3599b9157eb3c90395fad7826364c163`
+  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.7` 一致的证书，支持直接覆盖升级）
 - **分支与文档状态**：
-  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.7`（`versionCode 118`）。
+  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.8`（`versionCode 119`）。
   - 注意：本地工作区若留存未合入的并行草案目录/草稿文件（如待评审方案），切勿随版本发布误提交。
 
 ### 1.2 增强版迭代版本速查（`enhance.1` → `enhance.7`）
@@ -32,7 +32,8 @@
 | `v2.0.2.10-enhance.4` | `115` | `20d7953` | 静/动图模型独立配置、2-Slot LRU 会话缓存、`Auto 2×–4×` + 手动 `2×/3×/4×`、7 大家族 12 款内置 `.onnx` 模型、6D `PixelUnshuffle` → 4D 卷积重写解决 QNN `6007` 报错、离线批量超分与侧边栏「超分区」、阅读器右上角 `@id/enhance_badge` | 骁龙 8 Elite (`SM8750`) |
 | `v2.0.2.10-enhance.5` | `116` | `cba15fc` | 离线超分 `PAUSED` 真暂停、每页原子检查点断点续跑、`>= 1` 页即单击零重算预览、超分区长按多选 `FabLayout`（全选/继续/暂停/隔离删除）、下载页弹窗负按钮改为「暂停」 | 骁龙 8 Elite (`SM8750`) |
 | `v2.0.2.10-enhance.6` | `117` | `bcfe801` | 解决 480p 动图 4× 播放撕裂与卡顿：P0 `TILE_FULL` 单纹理直传 + `[dirtyY0, dirtyY1)` `glTexSubImage2D`；P1 Native `-O3` 双缓冲 `AnimPlayerCtx` + 精确 PTS + `Drawable` 单次绘制兜底；P2 `libwebp` GOP 收紧与不透明关 `alpha_compression` | 骁龙 8 Gen 3 (`SM8650`, 8 Elite 于 `enhance.7` 补测) |
-| `v2.0.2.10-enhance.7` | `118` | `v2.0.2.10-enhance.7` | 解除动图高帧数/累计输出像素跳过上限、`sr_anim.cpp` `O(1)` 帧内存逐帧流式 GIF 解码、全套架构/设计/交接文档同步 | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.7` | `118` | `81a2436` | 解除动图高帧数/累计输出像素跳过上限、`sr_anim.cpp` `O(1)` 帧内存逐帧流式 GIF 解码、全套架构/设计/交接文档同步 | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.8` | `119` | `v2.0.2.10-enhance.8` | `TwoPass2x` 虚拟分块时序复用 + 去涂抹（σ0.9 滤波 + 双三次平坦融合 + Luma NEON USM，原生 4× 保持直出）、`WriteMask` 膨胀块掩膜写回、双槽异步 `WebPMux` 子帧编码（零 `ALPH` 膨胀）+ `WebPDemux` 双缓冲直解、`v3|` 缓存升版 | 骁龙 8 Elite (`SM8750`) |
 
 ---
 
@@ -61,7 +62,7 @@
 - **离线导出脚本**：[`tools/export_sr_onnx/export_sr_2x.py`](../../tools/export_sr_onnx/export_sr_2x.py) 与 `prepare_builtin_models.py`，提供 `Scale4xTo2xWrapper`、`Scale4xTo3xWrapper`、`rewrite_6d_pixel_unshuffle_to_conv`（解决 QNN `ComposeGraph` 6007）及 `MAX_QNN_TENSOR_RANK = 5` 校验。
 
 ### 3.3 动图时序超分与 4× 无撕裂播放引擎
-- **编码侧（时序去冗与增量写盘）**：[`TemporalFrameAnalyzer.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/TemporalFrameAnalyzer.kt)、[`AnimatedPageUpscaler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/AnimatedPageUpscaler.kt)、[`sr_tile.cpp`](../../app/src/main/cpp/sr_tile.cpp)（FP32 双条带线性融合 + 2D 单位分解局部网格/ROI 融合）、[`sr_anim.cpp`](../../app/src/main/cpp/sr_anim.cpp)（`-O3`、`>= 1920×1080` `kmin=7, kmax=12`、纯不透明关闭 `alpha_compression`）。
+- **编码侧（时序去冗与增量写盘）**：[`TemporalFrameAnalyzer.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/TemporalFrameAnalyzer.kt)、[`AnimatedPageUpscaler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/AnimatedPageUpscaler.kt)、[`sr_tile.cpp`](../../app/src/main/cpp/sr_tile.cpp)（FP32 双条带线性融合 + 2D 单位分解局部网格/ROI 融合）、[`sr_anim.cpp`](../../app/src/main/cpp/sr_anim.cpp)（`-O3`、`>= 1920×1080` `kmin=7, kmax=12`、`alpha_compression` 恒开启（2026-12-04 修复 `enhance.6` 不透明源关压缩导致原始 ALPH 膨胀的问题））。
 - **解码渲染侧（P0/P1 + `O(1)` 流式 GIF 修复）**：[`sr_anim.cpp`](../../app/src/main/cpp/sr_anim.cpp) `AnimPlayerCtx`（共享 `RawAnimStreamState`，GIF 改由 `probeGifStreamMetadata` + `DGifGetRecordType` / `DGifGetLine` 逐帧流式读取，不限总帧数与累计输出像素、`MODE_rgbA` 预乘双缓冲、精确连续脏行带 `[dirtyY0, dirtyY1)` `glTexSubImage2D`）、[`NativeAnimBridge.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/NativeAnimBridge.kt)、[`Image.kt`](../../app/src/main/java/com/hippo/lib/image/Image.kt)（动态 `isRecycled` / `onRelease` / `withSoftwareBitmap`、`MAX_ANIMATED_SOURCE_BYTES = 64 MiB`、兜底 `Drawable` `prepareFrameForRender()` 与 `33 ms` 延迟）、[`GLES20Canvas.java`](../../app/src/main/java/com/hippo/lib/glview/glrenderer/GLES20Canvas.java) + [`ImageTexture.java`](../../app/src/main/java/com/hippo/lib/glview/image/ImageTexture.java)（`GL_MAX_TEXTURE_SIZE` 探测、`TILE_FULL = 2` 单纹理与 `AnimateRunnable` PTS 调度）。
 
 ### 3.4 离线批量超分、断点续跑与超分区
@@ -123,7 +124,7 @@ $env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.13.103-hotspot"
 
 1. **`GLES20Canvas` 预乘混合 vs `WebPAnimDecoder` 输出格式**：`GLES20Canvas` 全局启用预乘 Alpha 混合 `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`，因此 `sr_anim.cpp` 的 `AnimPlayerCtx` **必须使用 `MODE_rgbA` 预乘输出**；改用非预乘 `MODE_RGBA` 会导致半透明边缘黑边或发暗。
 2. **`TILE_FULL` 必须严格门控在 `hasNativeAnimPlayer()`**：`app/src/main/cpp/image.c` 的 `nativeTexImage` 硬性拦截 `width * height > 512 * 512`。`ImageTexture` 中 `TILE_FULL` 仅允许用于 `image.hasNativeAnimPlayer()`（走 `sr_anim.cpp` 自己的 GL 上传），且 `Tile.free()` 时必须直接调用 `super.recycle()` 释放显存，**不可归还至 `sSmallFreeTileHead` / `sLargeFreeTileHead` 纹理池**。
-3. **`libwebp` GOP 参数数学约束**：`WebPAnimEncoderOptions` 内部强制校验 `kmax > kmin && kmin >= kmax / 2 + 1`，修改关键帧间距（当前 `>= 1080p` 为 `7 / 12`，其余为 `9 / 17`）时务必满足该不等式，否则 `WebPAnimEncoderNew` 会返回 `NULL`。
+3. **动画 WebP 直接子帧编码与零中转直解契约**：`sr_anim.cpp` 的 `AnimEncoderCtx` 采用双槽 C++ 异步工作线程 + `WebPMux` 直接封装 16px 宏块对齐的 `WEBP_MUX_DISPOSE_NONE + WEBP_MUX_NO_BLEND` 子帧（首帧及每 `kmax=48` 帧或 `>=85%` 面积刷新全画幅；单帧合并兜底补 `16×16` 保持块以维持 `num_frames >= 2`），不透明源严禁写入 `ALPH` 块。播放侧 `tryOpenDirectWebpPlayer` 检测到全帧 `DISPOSE_NONE` 且无 Alpha 混合时跳过 `WebPAnimDecoder`，直接 `WebPDecode` 写入双缓冲并按 `[prevDirtyY0, prevDirtyY1)` 补齐局部背景；外部含 `BLEND` / `DISPOSE_BACKGROUND` 的通用 WebP 仍走 `WebPAnimDecoder`（`MODE_rgbA`）兜底。
 4. **QNN HTP 5D 张量上限与 `EPContext` 原名搬运约束**：
    - 所有 `.onnx` 节点/中间张量秩不可超过 `5`，PyTorch `PixelUnshuffle(r)` 必须先经过 `export_sr_2x.py` 的 `rewrite_6d_pixel_unshuffle_to_conv` 转为 4D 跨步卷积，否则 QNN `ComposeGraph` 报 `6007`。
    - `ep.context_embed_mode=0` 下 `_ctx.onnx` 会硬编码配套 `.bin` 的编译期相对文件名；必须在 `tmp_{uuid}/` 子目录内直接按最终文件名编译完成后再原名 `renameTo` 移入 `enhance_qnn_cache/`。
@@ -142,4 +143,4 @@ $env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.13.103-hotspot"
    - `enhance.1`–`enhance.7` 已全部完成开发、单元测试、16KB 页对齐与高通骁龙 `SM8650` / `SM8750` 真机验收并发布（含 `v2.0.2.10-enhance.7` 取消高帧数限制、`O(1)` GIF 流式解码及全套文档同步）。
 2. **后续演进方向参考**：
    - **内置模型按需/分包下载机制**：当前全量 12 模型打入 APK 使安装包约 `157.86 MiB`，远期若继续扩容高体积模型，可考虑主包仅留轻量默认模型、其余模型包按家族云端按需下载。
-   - **4× `TwoPass2x` 动图时序增量推理**：目前 2× 模型通过 `TwoPass2x` 输出 4× 时为保级联一致性回退 `FullKeyframe`；远期可探索在 2× 中间层或最终 4× 层叠加局部 `ROI` 复用，进一步压低 4× 动图离线/在线 NPU 耗时。
+   - **M3 算子与 Tile 吞吐进一步演进**：当前已完成 M1–M2（`TwoPass2x` 虚拟分块时序复用 + 去涂抹、膨胀块掩膜写回、异步 `WebPMux` 与 `WebPDemux` 直解）；后续可按 [`DESIGN_ANIM_4X_QUALITY_PERF.md`](DESIGN_ANIM_4X_QUALITY_PERF.md) M3 探索内置模型 FP16 I/O 双栈动态分派（保留外部 FP32 `.onnx` 兼容）与原生 4× `192` Tile 重导出。

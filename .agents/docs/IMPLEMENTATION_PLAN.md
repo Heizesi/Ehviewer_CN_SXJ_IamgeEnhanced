@@ -148,7 +148,7 @@
 
 - [x] **P0（单纹理 `TILE_FULL` + 脏行带 `glTexSubImage2D`）**：在 `GLES20Canvas` 与 `ImageTexture` 探测 `GL_MAX_TEXTURE_SIZE`，对 `hasNativeAnimPlayer()` 动图启用无边框整图单纹理 `TILE_FULL = 2`（回收直接 `super.recycle()` 不入池），并在 `sr_anim.cpp` `nativeAnimPlayerUploadGl` 按前后帧连续变化行区间 `[dirtyY0, dirtyY1)` 执行 `glTexSubImage2D` 局部上传与跳帧并集合并。
 - [x] **P1（Native `-O3` 双缓冲 `AnimPlayerCtx` + 精确 PTS 调度）**：在 `sr_anim.cpp` 与 `NativeAnimBridge.kt` 抽出共享 `RawAnimStreamState`（`MODE_rgbA` 预乘 + 容器不透明判定）并实现无锁后台预解码 + `<1 µs` 互斥切换的 `AnimPlayerCtx`；在 `Image.kt`、`ImageWrapper.java` 与 `ImageTexture.AnimateRunnable.doRun()` 接入原生播放器与绝对 PTS 调度；兜底 `Drawable` 路径通过 `prepareFrameForRender()` 收敛为每脏帧绘制一次且默认间隔调整为 `33 ms`。
-- [x] **P2（`libwebp` GOP 收紧与不透明编码优化）**：`>= 1920×1080` 输出设 `kmin = 7, kmax = 12`（其余 `9 / 17`），无透明帧自动关闭 `alpha_compression`。
+- [x] **P2（`libwebp` GOP 收紧与不透明编码优化）**：`>= 1920×1080` 输出设 `kmin = 7, kmax = 12`（其余 `9 / 17`），无透明帧自动关闭 `alpha_compression`。（**2026-12-04 回退**：`WebPAnimEncoder` 会为不透明源的混合子帧自生成 alpha，关闭压缩会写入原始 ALPH，产物膨胀约 15 倍，现改为恒开启，见 [`DESIGN_ANIM_4X_QUALITY_PERF.md`](DESIGN_ANIM_4X_QUALITY_PERF.md) §2.4 / P0-0。）
 - [x] **验收**：在 `ImageLifecycleTest.kt` 新增 `InMemoryAnimPlayerSession`、`TILE_FULL` 单纹理与 `prepareFrameForRender()` 3 项回归测试，`12` 套件 / `57 / 57` 用例 `--rerun-tasks` 全部通过（commit `bcfe801`）；因骁龙 8 Elite 开发机暂不在本机，于骁龙 8 Gen 3 (`HONOR DNP-AN00 / SM8650`, `AX2CUT5513013693`) 实测 `480×640 → 1920×2560`（4×）通过：全幅测试 20.00 fps 零丢帧（`avgUploadUs = 2.18 ms`）、局部 ROI 仅上传 `29.1%` 脏行（`avgUploadUs = 2.09 ms`）、`dumpsys gfxinfo` 零卡顿（`0` Janky / `0` Missed Vsync / `0` 崩溃 / `0` GL 错误）；Release APK 全部 24 个 `arm64-v8a` `.so` 均满足 16KB 页对齐（`PT_LOAD >= 0x4000`）。
 
 ---
@@ -161,3 +161,14 @@
 - [x] **GIF `O(1)` 流式解码重构**：在 `sr_anim.cpp` 使用 `probeGifStreamMetadata`、`reopenGifStream` 与 `decodeNextGifFrameStreaming`（基于 `DGifGetRecordType` / `DGifGetLine` 逐帧读取并合成当前画布），替代 `DGifSlurp` 全帧驻留；`NativeAnimBridge.kt` 同步新增惰性 `LazySyntheticGifDecoderSession` 测试回退。
 - [x] **文档与交接手册同步**：补全项目交接文档 `.agents/docs/HANDOFF.md`，同步 `.agents/docs/{ARCHITECTURE.md,DESIGN_IMAGE_ENHANCE_2X.md,IMPLEMENTATION_PLAN.md}` 与 `AGENTS.md`。
 - [x] **验收**：扩展 `ImageSizeGuardTest.kt` 与 `AnimatedPageUpscalerTest.kt`，`12` 套件 / `58 / 58` JVM 单测通过；在骁龙 8 Elite (`HONOR PTP-AN70 / SM8750`, `A4LQ025820000030`) 实测 `240` 帧 GIF（`123.8 MB`）与 `200` 帧 WebP（`78.4 MB`）`480×640 → 1920×2560`（4× `TwoPass2x`, `QNN_HTP`）全量超分及循环缩放播放，稳态 `25 fps` 零丢帧、局部脏行上传 `24.9%`、`dumpsys gfxinfo` `0 (0.00%)` Janky、`0` 崩溃、`0` GL 错误。
+
+---
+
+### Phase 11：4× 动图画质去涂抹、时序块掩膜防闪烁与异步 Mux 编解码提速（`v2.0.2.10-enhance.8` / 状态：`done`）
+
+**目标**：解决 4× 动图 `TwoPass2x` 涂抹油画感、帧间静止细节闪烁、200+ MB ALPH 体积膨胀以及编码/回放解码串行阻塞问题（详见 [`DESIGN_ANIM_4X_QUALITY_PERF.md`](DESIGN_ANIM_4X_QUALITY_PERF.md)）。
+
+- [x] **膨胀块掩膜写回（`WriteMask`）与 `TilePlan` 重叠上限放宽**：`TemporalFrameAnalyzer` 按模型家族感受野半径生成膨胀 `d=2/3` 块的块中心双线性写回掩膜 `M`（全画幅 Tile 推理保留完整邻域上下文，仅收窄写回范围，`>=70%` 切镜自动回退不掩膜），`TilePlan` 重叠上限由 `tileSize/6` 放宽至 `tileSize/4`，`sr_tile.cpp` 全部融合入口支持 `BlockMaskSampler` 零开销快速路径。
+- [x] **`TwoPass2x` 虚拟分块增量推理 + 抗涂抹流水线（仅限 `TwoPass2x`，原生 4× 保持直出）**：`OrtQnnUpscaler` 实现 `upscalePlanInto` 与 `runTwoPassPlanIntoWithApi24Engine`（`SingleTileRoi` 2 次浮点直传 + `nativeExtractSubTilePlanarBlurred`；局部网格按需 Pass 1 + 复用 `cascadeMidBitmap` + `nativeBlurBitmapRegion(σ=0.9)` + 虚拟 `128×128` Pass 2 + `nativeApplyTwoPassPostRegion` 可分离双三次平坦区融合 `γ=0.5` 与单通道 Luma 对称折叠 ARM64 NEON USM `a=1.5, σ=2.0` + `(2s+1)` 邻域极值防振铃钳制）。
+- [x] **双槽异步 `WebPMux` 直接子帧编码 + `WebPDemux` 零中转双缓冲直解 + `v3|` 缓存升版**：`sr_anim.cpp` 以双槽 C++ 工作线程直接编码 16px 宏块对齐 `DISPOSE_NONE + NO_BLEND` 子帧（不透明源零 `ALPH` 块，`encodeWaitMs` 降至 `80–125 ms`）；`AnimPlayerCtx` 对 `DISPOSE_NONE + NO_BLEND` WebP 跳过 `WebPAnimDecoder` 直解入双缓冲（立省 `43.2 MB` 内存）并提升 `ImageTexture$AnimateTask` 至 `THREAD_PRIORITY_DISPLAY`；`EnhanceDiskCache` 缓存键升至 `v3|`。
+- [x] **验收**：新增 `WriteMask`、`TwoPass2x` 时序复用与 `TilePlan` `tileSize/4` 单测，JVM 单测全绿，`libehviewer.so` 全部 `PT_LOAD` 保持 `0x4000`（16KB 对齐）；在骁龙 8 Elite (`SM8750`, `A4LQ025820000030`) 实测 `00000178.webp`（41 帧 4×：默认 UC 体积 `212.4 MB → 10.66 MB`、静止区闪烁 `0.000`、发丝细节锐利无涂抹；`animevideo_v3` 4× 耗时 `10.60 s → 6.50 s`）与 `001.gif`（24 帧 4×：默认 UC 耗时 `7.49 s → 2.60 s` 提速 **2.88×**，`animevideo_v3` `2.85 s → 1.82 s`）全部通过。

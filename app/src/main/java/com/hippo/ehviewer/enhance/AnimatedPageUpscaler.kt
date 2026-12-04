@@ -19,6 +19,7 @@ package com.hippo.ehviewer.enhance
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.core.graphics.createBitmap
+import java.util.Locale
 
 sealed class AnimatedUpscaleOutcome {
     data class Success @JvmOverloads constructor(
@@ -62,7 +63,7 @@ sealed class AnimatedUpscaleOutcome {
  */
 object AnimatedPageUpscaler {
 
-    const val ANIM_WEBP_QUALITY = 88
+    const val ANIM_WEBP_QUALITY = 90
 
     @JvmOverloads
     fun upscale(
@@ -117,9 +118,11 @@ object AnimatedPageUpscaler {
             }
             val execPlan = executionPlanResolver?.invoke(resolvedScale)
             val effectiveSpec = execPlan?.primarySpec ?: modelSpec
-            val isTwoPassCascade = execPlan is ModelExecutionPlan.TwoPass2x
-            val canSinglePassTile = tileUpscaler != null && effectiveSpec != null && !isTwoPassCascade &&
-                (effectiveSpec.scale == resolvedScale || effectiveSpec.scale == 4)
+            val canTilePlan = tileUpscaler != null && (
+                execPlan != null ||
+                    (effectiveSpec != null && (effectiveSpec.scale == resolvedScale || effectiveSpec.scale == 4))
+                )
+            val maskDilationBlocks = TemporalFrameAnalyzer.resolveMaskDilationBlocks(effectiveSpec?.architecture)
 
             val outW = header.width * resolvedScale
             val outH = header.height * resolvedScale
@@ -145,15 +148,27 @@ object AnimatedPageUpscaler {
                 )
             }
 
-            val geom = if (canSinglePassTile) {
-                tileUpscaler!!.resolveTileGeometry(effectiveSpec!!, perfMode, onFirstCompileNotice, resolvedScale)
-            } else {
-                val effTile = (effectiveSpec?.tileSize ?: EnhanceModelSpec.DEFAULT_TILE_SIZE).coerceAtLeast(32)
-                val clampedOverlap = (effectiveSpec?.overlap ?: EnhanceModelSpec.DEFAULT_OVERLAP).coerceIn(4, effTile / 6)
-                val effOverlap = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
-                TileGeometry(effTile, effOverlap, effOverlap * resolvedScale, resolvedScale)
+            val geom = when {
+                canTilePlan && execPlan != null ->
+                    tileUpscaler!!.resolveExecutionTileGeometry(execPlan, perfMode, onFirstCompileNotice)
+
+                canTilePlan ->
+                    tileUpscaler!!.resolveTileGeometry(effectiveSpec!!, perfMode, onFirstCompileNotice, resolvedScale)
+
+                else -> {
+                    val effTile = (effectiveSpec?.tileSize ?: EnhanceModelSpec.DEFAULT_TILE_SIZE).coerceAtLeast(32)
+                    val effOverlap = TilePlan.clampOverlapIn(effTile, effectiveSpec?.overlap ?: EnhanceModelSpec.DEFAULT_OVERLAP)
+                    TileGeometry(effTile, effOverlap, effOverlap * resolvedScale, resolvedScale)
+                }
             }
             val gridTilePlan = TilePlan.create(header.width, header.height, geom.tileSize, geom.overlapIn, scale = resolvedScale)
+            val baselineTilesPerFrame = if (canTilePlan && execPlan is ModelExecutionPlan.TwoPass2x && resolvedScale in 3..4) {
+                val p1Geom = tileUpscaler!!.resolveTileGeometry(execPlan.spec2x, perfMode, onFirstCompileNotice, 2)
+                TilePlan.create(header.width, header.height, p1Geom.tileSize, p1Geom.overlapIn, scale = 2).tileCount +
+                    gridTilePlan.tileCount
+            } else {
+                gridTilePlan.tileCount
+            }
 
             try {
                 encoder.use { enc ->
@@ -166,9 +181,13 @@ object AnimatedPageUpscaler {
                         var roiFrames = 0
                         var partialTileFrames = 0
                         var fullFrames = 0
+                        var maskedFullFrames = 0
                         var motionCompensatedFrames = 0
                         var inferredTiles = 0
                         var baselineTiles = 0
+                        var decodeMs = 0L
+                        var analyzeMs = 0L
+                        var inferMs = 0L
                         var lastEncodedSlotIdx = -1
                         var resolvedModelId = defaultModelId
                         var resolvedBackend = EnhanceBackend.ORT_CPU
@@ -177,7 +196,9 @@ object AnimatedPageUpscaler {
                             if (isCancelled()) {
                                 return AnimatedUpscaleOutcome.Cancelled
                             }
+                            val decT0 = elapsedNowMs()
                             val meta = dec.nextFrame(srcBitmap) ?: break
+                            decodeMs += (elapsedNowMs() - decT0).coerceAtLeast(0L)
                             val curFrameIdx = sourceFrameIdx++
                             if (isCancelled()) {
                                 return AnimatedUpscaleOutcome.Cancelled
@@ -195,6 +216,7 @@ object AnimatedPageUpscaler {
                                 // Ignored in Robolectric stubs if unimplemented.
                             }
 
+                            val anaT0 = elapsedNowMs()
                             val curSig = TemporalFrameAnalyzer.computeSignature(srcBitmap)
                             val isLastSourceFrame = curFrameIdx >= header.frameCount - 1
                             val allowCoalesce = !(encodedFrames == 1 && isLastSourceFrame)
@@ -205,18 +227,20 @@ object AnimatedPageUpscaler {
                                 format = header.format,
                                 tilePlan = gridTilePlan,
                                 allowCoalesce = allowCoalesce,
-                                enableGmeAndRoi = canSinglePassTile,
+                                enableGmeAndRoi = canTilePlan,
+                                maskDilationBlocks = maskDilationBlocks,
                             )
+                            analyzeMs += (elapsedNowMs() - anaT0).coerceAtLeast(0L)
 
                             when (plan) {
                                 is FrameExecutionPlan.CoalesceWithPrevious -> {
                                     skippedDuplicates++
-                                    baselineTiles += gridTilePlan.tileCount
+                                    baselineTiles += baselineTilesPerFrame
                                     timestampMs += meta.delayMs
                                 }
 
                                 is FrameExecutionPlan.ReferenceSlotHit -> {
-                                    baselineTiles += gridTilePlan.tileCount
+                                    baselineTiles += baselineTilesPerFrame
                                     val hitSlot = ring.getSlot(plan.refSlotIndex)
                                         ?: return AnimatedUpscaleOutcome.Failed("Missing reference slot ${plan.refSlotIndex}")
                                     if (!enc.addFrame(
@@ -243,24 +267,37 @@ object AnimatedPageUpscaler {
                                 is FrameExecutionPlan.FullKeyframe,
                                 is FrameExecutionPlan.SingleTileRoi,
                                 is FrameExecutionPlan.PartialGridTiles -> {
-                                    baselineTiles += gridTilePlan.tileCount
-                                    val targetSlot = if (plan is FrameExecutionPlan.FullKeyframe) {
+                                    baselineTiles += baselineTilesPerFrame
+                                    val targetSlot = if (plan is FrameExecutionPlan.FullKeyframe && !plan.isMasked) {
                                         ring.acquireTargetForFullKeyframe()
                                     } else {
                                         ring.acquireTargetFromReference(plan.refSlotIndex, plan.dx, plan.dy)
                                     }
 
-                                    val outcome = if (canSinglePassTile) {
-                                        tileUpscaler!!.upscaleInto(
-                                            srcBitmap = srcBitmap,
-                                            dstBitmap = targetSlot.refOut,
-                                            plan = plan,
-                                            spec = effectiveSpec!!,
-                                            perfMode = perfMode,
-                                            isCancelled = isCancelled,
-                                            onFirstCompileNotice = onFirstCompileNotice,
-                                            targetScale = resolvedScale,
-                                        )
+                                    val infT0 = elapsedNowMs()
+                                    val outcome = if (canTilePlan) {
+                                        if (execPlan != null) {
+                                            tileUpscaler!!.upscalePlanInto(
+                                                srcBitmap = srcBitmap,
+                                                dstBitmap = targetSlot.refOut,
+                                                plan = plan,
+                                                execPlan = execPlan,
+                                                perfMode = perfMode,
+                                                isCancelled = isCancelled,
+                                                onFirstCompileNotice = onFirstCompileNotice,
+                                            )
+                                        } else {
+                                            tileUpscaler!!.upscaleInto(
+                                                srcBitmap = srcBitmap,
+                                                dstBitmap = targetSlot.refOut,
+                                                plan = plan,
+                                                spec = effectiveSpec!!,
+                                                perfMode = perfMode,
+                                                isCancelled = isCancelled,
+                                                onFirstCompileNotice = onFirstCompileNotice,
+                                                targetScale = resolvedScale,
+                                            )
+                                        }
                                     } else {
                                         val legacyOutcome = if (tileUpscaler != null && execPlan != null) {
                                             tileUpscaler.upscaleWithPlan(
@@ -291,12 +328,13 @@ object AnimatedPageUpscaler {
                                             }
                                             legacyOutcome.copy(
                                                 bitmap = targetSlot.refOut,
-                                                tileCount = gridTilePlan.tileCount,
+                                                tileCount = baselineTilesPerFrame,
                                             )
                                         } else {
                                             legacyOutcome
                                         }
                                     }
+                                    inferMs += (elapsedNowMs() - infT0).coerceAtLeast(0L)
 
                                     when (outcome) {
                                         is UpscaleOutcome.Cancelled -> return AnimatedUpscaleOutcome.Cancelled
@@ -307,12 +345,21 @@ object AnimatedPageUpscaler {
                                             }
                                             when (plan) {
                                                 is FrameExecutionPlan.FullKeyframe -> {
-                                                    TemporalFrameAnalyzer.copyOrShiftBitmap(
-                                                        srcBitmap,
-                                                        targetSlot.anchorSrc,
-                                                        0,
-                                                        0,
-                                                    )
+                                                    if (plan.isMasked && plan.diff != null) {
+                                                        TemporalFrameAnalyzer.updateAnchorDirtyBlocks(
+                                                            srcBitmap,
+                                                            targetSlot.anchorSrc,
+                                                            plan.diff,
+                                                        )
+                                                        maskedFullFrames++
+                                                    } else {
+                                                        TemporalFrameAnalyzer.copyOrShiftBitmap(
+                                                            srcBitmap,
+                                                            targetSlot.anchorSrc,
+                                                            0,
+                                                            0,
+                                                        )
+                                                    }
                                                     targetSlot.signature = curSig
                                                     fullFrames++
                                                 }
@@ -356,17 +403,33 @@ object AnimatedPageUpscaler {
                                             val dirtyRectY: Int
                                             val dirtyRectW: Int
                                             val dirtyRectH: Int
-                                            if (!samePicBase || plan is FrameExecutionPlan.FullKeyframe) {
+                                            if (!samePicBase) {
                                                 dirtyRectX = 0
                                                 dirtyRectY = 0
                                                 dirtyRectW = outW
                                                 dirtyRectH = outH
-                                            } else if (plan is FrameExecutionPlan.SingleTileRoi) {
+                                            } else if (plan is FrameExecutionPlan.FullKeyframe) {
+                                                if (plan.isMasked && plan.encoderDirtyW > 0 && plan.encoderDirtyH > 0) {
+                                                    dirtyRectX = plan.encoderDirtyX
+                                                    dirtyRectY = plan.encoderDirtyY
+                                                    dirtyRectW = plan.encoderDirtyW
+                                                    dirtyRectH = plan.encoderDirtyH
+                                                } else {
+                                                    dirtyRectX = 0
+                                                    dirtyRectY = 0
+                                                    dirtyRectW = outW
+                                                    dirtyRectH = outH
+                                                }
+                                            } else if (plan is FrameExecutionPlan.SingleTileRoi &&
+                                                plan.roi.encoderDirtyW > 0 && plan.roi.encoderDirtyH > 0
+                                            ) {
                                                 dirtyRectX = plan.roi.encoderDirtyX
                                                 dirtyRectY = plan.roi.encoderDirtyY
                                                 dirtyRectW = plan.roi.encoderDirtyW
                                                 dirtyRectH = plan.roi.encoderDirtyH
-                                            } else if (plan is FrameExecutionPlan.PartialGridTiles) {
+                                            } else if (plan is FrameExecutionPlan.PartialGridTiles &&
+                                                plan.encoderDirtyW > 0 && plan.encoderDirtyH > 0
+                                            ) {
                                                 dirtyRectX = plan.encoderDirtyX
                                                 dirtyRectY = plan.encoderDirtyY
                                                 dirtyRectW = plan.encoderDirtyW
@@ -428,15 +491,19 @@ object AnimatedPageUpscaler {
                         }
                         val assembled = enc.finish(timestampMs)
                             ?: return AnimatedUpscaleOutcome.Failed("Failed to assemble animated WebP output")
+                        val encStats = enc.stats()
+                        val rectAreaPct = String.format(Locale.US, "%.1f", encStats.rectAreaPercent)
 
                         val durationMs = (elapsedNowMs() - startMs).coerceAtLeast(0L)
                         EnhanceLog.i(
                             "Upscaled anim ${header.width}x${header.height}->${outW}x${outH}: " +
                                 "backend=$resolvedBackend, model=$resolvedModelId, frames=${header.frameCount}, " +
                                 "encoded=$encodedFrames, skippedDup=$skippedDuplicates, refHits=$reusedRefFrames, " +
-                                "roiFrames=$roiFrames, pFrames=$partialTileFrames, iFrames=$fullFrames, " +
+                                "roiFrames=$roiFrames, pFrames=$partialTileFrames, iFrames=$fullFrames(masked=$maskedFullFrames), " +
                                 "gmeFrames=$motionCompensatedFrames, tiles=$inferredTiles/$baselineTiles, " +
-                                "slots=${ring.maxSlots}, bytes=${assembled.size}, durationMs=$durationMs",
+                                "slots=${ring.maxSlots}, bytes=${assembled.size}, decodeMs=$decodeMs, " +
+                                "analyzeMs=$analyzeMs, inferMs=$inferMs, encodeWorkerMs=${encStats.encodeWorkerMs}, " +
+                                "encodeWaitMs=${encStats.encodeWaitMs}, rectArea=$rectAreaPct%, durationMs=$durationMs",
                         )
                         return AnimatedUpscaleOutcome.Success(
                             encodedBytes = assembled,

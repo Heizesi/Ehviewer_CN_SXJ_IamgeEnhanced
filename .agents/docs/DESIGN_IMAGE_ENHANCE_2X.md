@@ -230,7 +230,7 @@ app/src/main/
 
 3. **P2 — `libwebp` 关键帧 GOP 与无透明通道优化 (`sr_anim.cpp`)**
    - `nativeAnimEncoderOpen` 对 `width * height >= 1920 * 1080` 的高清输出收敛 GOP 为 `kmin = 7, kmax = 12`（其余 `kmin = 9, kmax = 17`，满足 `libwebp` `kmax > kmin && kmin >= kmax / 2 + 1` 校验），抑制大尺寸动图循环回绕重解码尖峰。
-   - `AnimEncoderCtx` 跟踪全序列是否出现真实透明像素（`anyAlphaSeen`）：纯不透明动画设 `cfg.alpha_compression = 0, cfg.alpha_quality = 100` 进一步省去无用 Alpha 编解码负担。
+   - `AnimEncoderCtx` 跟踪全序列是否出现真实透明像素（`anyAlphaSeen`），仅用于选择 `alpha_quality`（有真实透明 `90`，否则 `100` 无损）；`cfg.alpha_compression` **恒为 `1`**。原因：即使源完全不透明，`WebPAnimEncoder` 也会在有损混合子帧上把与上一画布相同的像素置为透明，从而自生成 alpha 平面。`enhance.6` 曾对不透明源设 `alpha_compression = 0`，导致每个非关键帧写入未压缩的原始 ALPH（1920×2816 约 5.4 MB/帧）。`00000178.webp` 在 SM8750 上的产物因此达到 212 MB，回放解码 45 ms/帧。该问题于 2026-12-04 修复。
 
 ---
 

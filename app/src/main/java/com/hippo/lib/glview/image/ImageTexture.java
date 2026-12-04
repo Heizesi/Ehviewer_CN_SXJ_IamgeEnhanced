@@ -720,7 +720,7 @@ public class ImageTexture implements Texture, Animatable {
 
     static {
         sThreadExecutor = new InfiniteThreadExecutor(10 * 1000, new LinkedList<Runnable>(),
-                new PriorityThreadFactory("ImageTexture$AnimateTask", Process.THREAD_PRIORITY_BACKGROUND));
+                new PriorityThreadFactory("ImageTexture$AnimateTask", Process.THREAD_PRIORITY_DISPLAY));
         sPVLock = new PVLock(3);
     }
 

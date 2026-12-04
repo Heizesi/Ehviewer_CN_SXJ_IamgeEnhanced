@@ -22,12 +22,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "ehviewer.h"
@@ -287,6 +290,10 @@ struct AnimDecoderCtx {
 
 struct AnimPlayerCtx {
     RawAnimStreamState stream{};
+    WebPDemuxer *directDemux = nullptr;
+    int directNextFrame = 1;
+    int prevDirtyY0 = 0;
+    int prevDirtyY1 = 0;
     int firstFrameDelayMs = 100;
     std::mutex swapMutex;
     std::vector<uint8_t> buffers[2];
@@ -310,25 +317,92 @@ struct AnimPlayerCtx {
     uint64_t statDecodeUs = 0;
     uint64_t statUploadUs = 0;
     uint64_t statMaxUploadUs = 0;
+
+    ~AnimPlayerCtx() {
+        if (directDemux != nullptr) {
+            WebPDemuxDelete(directDemux);
+            directDemux = nullptr;
+        }
+    }
+};
+
+struct MuxStagingSlot {
+    int x0 = 0;
+    int y0 = 0;
+    int w = 0;
+    int h = 0;
+    int timestampMs = 0;
+    int quality = 90;
+    bool hasAlpha = false;
+    std::vector<uint32_t> argb;
+};
+
+struct PendingMuxFrame {
+    bool valid = false;
+    WebPMemoryWriter writer{};
+    int x0 = 0;
+    int y0 = 0;
+    int timestampMs = 0;
+
+    void clear() {
+        if (valid) {
+            WebPMemoryWriterClear(&writer);
+            valid = false;
+        }
+    }
 };
 
 struct AnimEncoderCtx {
+    static constexpr int kMaxStagingSlots = 2;
+    static constexpr int kMaxGopFrames = 48;
+
     int width = 0;
     int height = 0;
-    WebPAnimEncoder *enc = nullptr;
-    WebPPicture pic{};
-    bool picAllocated = false;
-    bool hasPicInitialized = false;
-    bool anyAlphaSeen = false;
+    int loopCount = 0;
+    WebPMux *mux = nullptr;
+
+    // Producer-side state (single NPU thread).
+    int queuedFrames = 0;
+    int framesSinceKeyframe = 0;
+    std::vector<uint32_t> firstFramePatch16;
+    bool firstPatchHasAlpha = false;
+
+    // Async encode worker synchronization & 2-slot pool.
+    std::mutex mtx;
+    std::condition_variable cvProducer;
+    std::condition_variable cvWorker;
+    MuxStagingSlot slots[kMaxStagingSlots];
+    bool slotBusy[kMaxStagingSlots] = {false, false};
+    std::deque<int> jobQueue;
+    bool stopWorker = false;
+    bool workerFailed = false;
+    std::thread workerThread;
+
+    // Worker-owned state.
+    PendingMuxFrame pendingEncoded{};
+    int pushedFrames = 0;
+    uint64_t statEncodeWorkerUs = 0;
+    uint64_t statEncodeWaitUs = 0;
+    uint64_t statRectPixels = 0;
+    uint64_t statCanvasPixels = 0;
+
+    void shutdownWorker() {
+        if (workerThread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                stopWorker = true;
+            }
+            cvWorker.notify_all();
+            workerThread.join();
+        }
+    }
 
     ~AnimEncoderCtx() {
-        if (picAllocated) {
-            WebPPictureFree(&pic);
-            picAllocated = false;
-        }
-        if (enc != nullptr) {
-            WebPAnimEncoderDelete(enc);
-            enc = nullptr;
+        shutdownWorker();
+        pendingEncoded.clear();
+        if (mux != nullptr) {
+            WebPMuxDelete(mux);
+            mux = nullptr;
         }
     }
 };
@@ -787,6 +861,340 @@ inline int pixelLuma(const uint8_t *px) {
             29 * static_cast<int>(px[2])) >> 8;
 }
 
+bool swizzleAndroidRgbaRectToTightArgb(
+        const uint8_t *srcBase,
+        uint32_t srcStride,
+        int x0,
+        int y0,
+        int rw,
+        int rh,
+        uint32_t *dstArgb) {
+    bool anyAlpha = false;
+    for (int r = 0; r < rh; ++r) {
+        const uint8_t *sRow = srcBase + static_cast<size_t>(y0 + r) * srcStride +
+                              static_cast<size_t>(x0) * 4U;
+        uint32_t *dRow = dstArgb + static_cast<size_t>(r) * static_cast<size_t>(rw);
+        for (int c = 0; c < rw; ++c) {
+            const uint8_t *sp = sRow + static_cast<size_t>(c) * 4U;
+            const uint8_t a = sp[3];
+            if (a == 255U) {
+                dRow[c] = 0xFF000000U |
+                          (static_cast<uint32_t>(sp[0]) << 16U) |
+                          (static_cast<uint32_t>(sp[1]) << 8U) |
+                          static_cast<uint32_t>(sp[2]);
+            } else if (a == 0U) {
+                anyAlpha = true;
+                dRow[c] = 0U;
+            } else {
+                anyAlpha = true;
+                const uint32_t halfA = static_cast<uint32_t>(a) / 2U;
+                const uint32_t cr = std::min<uint32_t>(
+                        255U, (static_cast<uint32_t>(sp[0]) * 255U + halfA) / a);
+                const uint32_t cg = std::min<uint32_t>(
+                        255U, (static_cast<uint32_t>(sp[1]) * 255U + halfA) / a);
+                const uint32_t cb = std::min<uint32_t>(
+                        255U, (static_cast<uint32_t>(sp[2]) * 255U + halfA) / a);
+                dRow[c] = (static_cast<uint32_t>(a) << 24U) | (cr << 16U) | (cg << 8U) | cb;
+            }
+        }
+    }
+    return anyAlpha;
+}
+
+bool encodeTightArgbToMemory(
+        uint32_t *argb,
+        int rw,
+        int rh,
+        int quality,
+        bool hasAlpha,
+        bool isFirstKeyframe,
+        WebPMemoryWriter *outWriter) {
+    WebPPicture pic{};
+    if (!WebPPictureInit(&pic)) {
+        return false;
+    }
+    pic.use_argb = 1;
+    pic.width = rw;
+    pic.height = rh;
+    pic.argb = argb;
+    pic.argb_stride = rw;
+    WebPMemoryWriterInit(outWriter);
+    pic.writer = WebPMemoryWrite;
+    pic.custom_ptr = outWriter;
+
+    WebPConfig cfg{};
+    if (!WebPConfigInit(&cfg)) {
+        WebPMemoryWriterClear(outWriter);
+        return false;
+    }
+    const int64_t area = static_cast<int64_t>(rw) * static_cast<int64_t>(rh);
+    const int cleanQ = std::clamp(quality, 1, 100);
+    cfg.quality = static_cast<float>(cleanQ);
+    cfg.method = (area > 1000000LL) ? 1 : ((area > 250000LL) ? 2 : 3);
+    cfg.sns_strength = 30;
+    cfg.filter_strength = (cleanQ >= 88 && area >= 1500000LL) ? 0 : 20;
+    cfg.filter_sharpness = 3;
+    cfg.partitions = (area >= 500000LL) ? 2 : 0;
+    cfg.thread_level = 1;
+    cfg.use_sharp_yuv = (isFirstKeyframe && area <= 2200000LL) ? 1 : 0;
+    cfg.alpha_compression = hasAlpha ? 1 : 0;
+    cfg.alpha_quality = 90;
+
+    if (!WebPValidateConfig(&cfg) || !WebPEncode(&cfg, &pic)) {
+        LOGE("encodeTightArgbToMemory: WebPEncode failed %dx%d err=%d", rw, rh, pic.error_code);
+        WebPMemoryWriterClear(outWriter);
+        return false;
+    }
+    return true;
+}
+
+bool pushPendingMuxFrame(AnimEncoderCtx *ctx, int nextTimestampMs) {
+    if (!ctx->pendingEncoded.valid) {
+        return true;
+    }
+    const int dur = std::max(1, nextTimestampMs - ctx->pendingEncoded.timestampMs);
+    WebPMuxFrameInfo info{};
+    info.bitstream.bytes = ctx->pendingEncoded.writer.mem;
+    info.bitstream.size = ctx->pendingEncoded.writer.size;
+    info.x_offset = ctx->pendingEncoded.x0;
+    info.y_offset = ctx->pendingEncoded.y0;
+    info.duration = dur;
+    info.id = WEBP_CHUNK_ANMF;
+    info.dispose_method = WEBP_MUX_DISPOSE_NONE;
+    info.blend_method = WEBP_MUX_NO_BLEND;
+
+    const WebPMuxError err = WebPMuxPushFrame(ctx->mux, &info, 1);
+    ctx->pendingEncoded.clear();
+    if (err != WEBP_MUX_OK) {
+        LOGE("pushPendingMuxFrame: WebPMuxPushFrame failed err=%d", static_cast<int>(err));
+        return false;
+    }
+    ctx->pushedFrames++;
+    return true;
+}
+
+void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
+    for (;;) {
+        int slotIdx = -1;
+        {
+            std::unique_lock<std::mutex> lock(ctx->mtx);
+            ctx->cvWorker.wait(lock, [&] { return !ctx->jobQueue.empty() || ctx->stopWorker; });
+            if (ctx->jobQueue.empty()) {
+                return;
+            }
+            slotIdx = ctx->jobQueue.front();
+            ctx->jobQueue.pop_front();
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        MuxStagingSlot &slot = ctx->slots[slotIdx];
+        bool ok = true;
+        {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            if (ctx->workerFailed) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            if (!pushPendingMuxFrame(ctx, slot.timestampMs)) {
+                ok = false;
+            }
+        }
+        WebPMemoryWriter writer{};
+        const bool isFirstKey = (ctx->pushedFrames == 0 && !ctx->pendingEncoded.valid);
+        if (ok) {
+            ok = encodeTightArgbToMemory(
+                    slot.argb.data(),
+                    slot.w,
+                    slot.h,
+                    slot.quality,
+                    slot.hasAlpha,
+                    isFirstKey,
+                    &writer);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+
+        {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->statEncodeWorkerUs += us;
+            if (ok) {
+                ctx->pendingEncoded.valid = true;
+                ctx->pendingEncoded.writer = writer;
+                ctx->pendingEncoded.x0 = slot.x0;
+                ctx->pendingEncoded.y0 = slot.y0;
+                ctx->pendingEncoded.timestampMs = slot.timestampMs;
+            } else {
+                ctx->workerFailed = true;
+            }
+            ctx->slotBusy[slotIdx] = false;
+        }
+        ctx->cvProducer.notify_all();
+    }
+}
+
+bool decodeWebpFragmentIntoCanvas(
+        const WebPIterator &iter,
+        int canvasW,
+        int canvasH,
+        uint8_t *canvasPtr) {
+    const size_t stride = static_cast<size_t>(canvasW) * 4U;
+    const size_t canvasBytes = stride * static_cast<size_t>(canvasH);
+    const size_t outOffset =
+            static_cast<size_t>(iter.y_offset) * stride + static_cast<size_t>(iter.x_offset) * 4U;
+    if (outOffset >= canvasBytes) {
+        return false;
+    }
+    WebPDecoderConfig decCfg{};
+    if (!WebPInitDecoderConfig(&decCfg)) {
+        return false;
+    }
+    const int64_t fragArea = static_cast<int64_t>(iter.width) * static_cast<int64_t>(iter.height);
+    decCfg.options.use_threads = 1;
+    if (fragArea >= 1500000LL) {
+        decCfg.options.no_fancy_upsampling = 1;
+        decCfg.options.bypass_filtering = 1;
+    }
+    decCfg.output.colorspace = (iter.has_alpha != 0) ? MODE_rgbA : MODE_RGBA;
+    decCfg.output.is_external_memory = 1;
+    decCfg.output.u.RGBA.rgba = canvasPtr + outOffset;
+    decCfg.output.u.RGBA.stride = static_cast<int>(stride);
+    decCfg.output.u.RGBA.size = canvasBytes - outOffset;
+    const VP8StatusCode status = WebPDecode(iter.fragment.bytes, iter.fragment.size, &decCfg);
+    WebPFreeDecBuffer(&decCfg.output);
+    return status == VP8_STATUS_OK;
+}
+
+bool tryOpenDirectWebpPlayer(
+        JNIEnv *env,
+        jbyteArray rawBytes,
+        AnimPlayerCtx *ctx) {
+    if (rawBytes == nullptr || ctx == nullptr) {
+        return false;
+    }
+    const jsize rawLen = env->GetArrayLength(rawBytes);
+    if (rawLen < 12) {
+        return false;
+    }
+    uint8_t headerProbe[12];
+    env->GetByteArrayRegion(rawBytes, 0, 12, reinterpret_cast<jbyte *>(headerProbe));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    if (!isWebpBytes(headerProbe, 12)) {
+        return false;
+    }
+
+    ctx->stream.rawBytes.resize(static_cast<size_t>(rawLen));
+    env->GetByteArrayRegion(
+            rawBytes, 0, rawLen, reinterpret_cast<jbyte *>(ctx->stream.rawBytes.data()));
+    if (env->ExceptionCheck()) {
+        ctx->stream.rawBytes.clear();
+        return false;
+    }
+
+    WebPData webpData{ctx->stream.rawBytes.data(), ctx->stream.rawBytes.size()};
+    WebPDemuxer *dmux = WebPDemux(&webpData);
+    if (dmux == nullptr) {
+        ctx->stream.rawBytes.clear();
+        return false;
+    }
+
+    const uint32_t w = WebPDemuxGetI(dmux, WEBP_FF_CANVAS_WIDTH);
+    const uint32_t h = WebPDemuxGetI(dmux, WEBP_FF_CANVAS_HEIGHT);
+    const uint32_t frameCount = WebPDemuxGetI(dmux, WEBP_FF_FRAME_COUNT);
+    const uint32_t loopCount = WebPDemuxGetI(dmux, WEBP_FF_LOOP_COUNT);
+    const uint32_t flags = WebPDemuxGetI(dmux, WEBP_FF_FORMAT_FLAGS);
+    const uint64_t canvasBytes64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+    if (w == 0U || h == 0U || w > 16384U || h > 16384U || frameCount < 2U ||
+        canvasBytes64 == 0ULL || canvasBytes64 > 256ULL * 1024ULL * 1024ULL) {
+        WebPDemuxDelete(dmux);
+        ctx->stream.rawBytes.clear();
+        return false;
+    }
+
+    // Verify every frame uses DISPOSE_NONE and direct overwrite (NO_BLEND or opaque fragment)
+    // and frame 1 covers the full canvas so we can decode straight into buffers[0..1] with
+    // zero WebPAnimDecoder intermediate canvases (-43 MB at 1920x2816!).
+    WebPIterator iter{};
+    bool eligible = false;
+    if (WebPDemuxGetFrame(dmux, 1, &iter)) {
+        eligible = (iter.x_offset == 0 && iter.y_offset == 0 &&
+                    static_cast<uint32_t>(iter.width) == w &&
+                    static_cast<uint32_t>(iter.height) == h);
+        while (eligible) {
+            if (iter.dispose_method != WEBP_MUX_DISPOSE_NONE) {
+                eligible = false;
+                break;
+            }
+            if (iter.frame_num > 1 && iter.blend_method == WEBP_MUX_BLEND && iter.has_alpha != 0) {
+                eligible = false;
+                break;
+            }
+            if (iter.x_offset < 0 || iter.y_offset < 0 ||
+                static_cast<uint32_t>(iter.x_offset + iter.width) > w ||
+                static_cast<uint32_t>(iter.y_offset + iter.height) > h) {
+                eligible = false;
+                break;
+            }
+            if (!WebPDemuxNextFrame(&iter)) {
+                break;
+            }
+        }
+        WebPDemuxReleaseIterator(&iter);
+    }
+
+    if (!eligible) {
+        WebPDemuxDelete(dmux);
+        ctx->stream.rawBytes.clear();
+        return false;
+    }
+
+    const size_t canvasBytes = static_cast<size_t>(canvasBytes64);
+    ctx->buffers[0].resize(canvasBytes);
+    ctx->buffers[1].resize(canvasBytes);
+
+    WebPIterator firstIter{};
+    if (!WebPDemuxGetFrame(dmux, 1, &firstIter)) {
+        WebPDemuxDelete(dmux);
+        ctx->stream.rawBytes.clear();
+        return false;
+    }
+    const bool decodedOk = decodeWebpFragmentIntoCanvas(
+            firstIter, static_cast<int>(w), static_cast<int>(h), ctx->buffers[0].data());
+    int firstDelay = firstIter.duration;
+    if (firstDelay <= 10) {
+        firstDelay = 100;
+    }
+    WebPDemuxReleaseIterator(&firstIter);
+    if (!decodedOk) {
+        WebPDemuxDelete(dmux);
+        ctx->stream.rawBytes.clear();
+        return false;
+    }
+
+    ctx->stream.format = AnimFormat::WEBP;
+    ctx->stream.width = static_cast<int>(w);
+    ctx->stream.height = static_cast<int>(h);
+    ctx->stream.frameCount = static_cast<int>(frameCount);
+    ctx->stream.loopCount = static_cast<int>(
+            std::min<uint32_t>(loopCount, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+    ctx->stream.isOpaque = ((flags & ALPHA_FLAG) == 0U);
+    ctx->directDemux = dmux;
+    ctx->directNextFrame = 2;
+    ctx->prevDirtyY0 = 0;
+    ctx->prevDirtyY1 = static_cast<int>(h);
+    ctx->firstFrameDelayMs = firstDelay;
+    ctx->frontIdx = 0;
+    ctx->frontSeq = 1ULL;
+    ctx->uploadedSeq = 0ULL;
+    ctx->pendingDirtyY0 = 0;
+    ctx->pendingDirtyY1 = static_cast<int>(h);
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -927,36 +1335,38 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpen(
     }
 
     auto ctx = std::make_unique<AnimPlayerCtx>();
-    if (!openRawAnimStream(env, rawBytes, &ctx->stream)) {
-        return 0;
-    }
+    if (!tryOpenDirectWebpPlayer(env, rawBytes, ctx.get())) {
+        if (!openRawAnimStream(env, rawBytes, &ctx->stream)) {
+            return 0;
+        }
 
-    const int w = ctx->stream.width;
-    const int h = ctx->stream.height;
-    const size_t canvasBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4U;
-    ctx->buffers[0].resize(canvasBytes);
-    ctx->buffers[1].resize(canvasBytes);
+        const int w = ctx->stream.width;
+        const int h = ctx->stream.height;
+        const size_t canvasBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4U;
+        ctx->buffers[0].resize(canvasBytes);
+        ctx->buffers[1].resize(canvasBytes);
 
-    const uint8_t *firstPtr = nullptr;
-    int firstDelay = 100;
-    if (!decodeRawAnimNextFrame(&ctx->stream, true, &firstPtr, &firstDelay) || firstPtr == nullptr) {
-        return 0;
+        const uint8_t *firstPtr = nullptr;
+        int firstDelay = 100;
+        if (!decodeRawAnimNextFrame(&ctx->stream, true, &firstPtr, &firstDelay) || firstPtr == nullptr) {
+            return 0;
+        }
+        std::memcpy(ctx->buffers[0].data(), firstPtr, canvasBytes);
+        ctx->firstFrameDelayMs = firstDelay;
+        ctx->frontIdx = 0;
+        ctx->frontSeq = 1ULL;
+        ctx->uploadedSeq = 0ULL;
+        ctx->pendingDirtyY0 = 0;
+        ctx->pendingDirtyY1 = h;
     }
-    std::memcpy(ctx->buffers[0].data(), firstPtr, canvasBytes);
-    ctx->firstFrameDelayMs = firstDelay;
-    ctx->frontIdx = 0;
-    ctx->frontSeq = 1ULL;
-    ctx->uploadedSeq = 0ULL;
-    ctx->pendingDirtyY0 = 0;
-    ctx->pendingDirtyY1 = h;
 
     jint header[6] = {
-            static_cast<jint>(w),
-            static_cast<jint>(h),
+            static_cast<jint>(ctx->stream.width),
+            static_cast<jint>(ctx->stream.height),
             static_cast<jint>(ctx->stream.frameCount),
             static_cast<jint>(ctx->stream.loopCount),
             ctx->stream.isOpaque ? 1 : 0,
-            static_cast<jint>(firstDelay),
+            static_cast<jint>(ctx->firstFrameDelayMs),
     };
     env->SetIntArrayRegion(outHeader, 0, 6, header);
     if (env->ExceptionCheck()) {
@@ -979,6 +1389,66 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    if (ctx->directDemux != nullptr) {
+        if (ctx->directNextFrame > ctx->stream.frameCount) {
+            if (ctx->stream.loopCount > 0 &&
+                ctx->stream.completedLoops + 1 >= ctx->stream.loopCount) {
+                return -1;
+            }
+            ctx->stream.completedLoops++;
+            ctx->directNextFrame = 1;
+        }
+
+        WebPIterator iter{};
+        if (!WebPDemuxGetFrame(ctx->directDemux, ctx->directNextFrame, &iter)) {
+            return -1;
+        }
+        const int w = ctx->stream.width;
+        const int h = ctx->stream.height;
+        const size_t rowBytes = static_cast<size_t>(w) * 4U;
+        const int curFront = ctx->frontIdx;
+        const int backIdx = curFront ^ 1;
+        const bool isFullCanvas =
+                (iter.x_offset == 0 && iter.y_offset == 0 && iter.width == w && iter.height == h);
+        if (!isFullCanvas && ctx->prevDirtyY0 < ctx->prevDirtyY1) {
+            const int cy0 = std::clamp(ctx->prevDirtyY0, 0, h);
+            const int cy1 = std::clamp(ctx->prevDirtyY1, cy0, h);
+            if (cy0 < cy1) {
+                std::memcpy(
+                        ctx->buffers[backIdx].data() + static_cast<size_t>(cy0) * rowBytes,
+                        ctx->buffers[curFront].data() + static_cast<size_t>(cy0) * rowBytes,
+                        static_cast<size_t>(cy1 - cy0) * rowBytes);
+            }
+        }
+
+        const bool ok = decodeWebpFragmentIntoCanvas(iter, w, h, ctx->buffers[backIdx].data());
+        int delayMs = iter.duration;
+        if (delayMs <= 10) {
+            delayMs = 100;
+        }
+        const int y0 = std::clamp(iter.y_offset, 0, h);
+        const int y1 = std::clamp(iter.y_offset + iter.height, y0, h);
+        WebPDemuxReleaseIterator(&iter);
+        if (!ok) {
+            return -1;
+        }
+
+        ctx->directNextFrame++;
+        ctx->prevDirtyY0 = isFullCanvas ? 0 : y0;
+        ctx->prevDirtyY1 = isFullCanvas ? h : y1;
+        ctx->stagedDelayMs = delayMs;
+        ctx->stagedDirtyY0 = y0;
+        ctx->stagedDirtyY1 = y1;
+        ctx->hasStaged = true;
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto elapsedUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        ctx->statDecoded++;
+        ctx->statDecodeUs += elapsedUs;
+        return static_cast<jint>(delayMs);
+    }
+
     const uint8_t *framePtr = nullptr;
     int delayMs = 100;
     if (!decodeRawAnimNextFrame(&ctx->stream, true, &framePtr, &delayMs) || framePtr == nullptr) {
@@ -1048,6 +1518,8 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPublishFrame(
     ctx->hasStaged = false;
     ctx->frontIdx ^= 1;
     ctx->statPublished++;
+    ctx->prevDirtyY0 = ctx->stagedDirtyY0;
+    ctx->prevDirtyY1 = ctx->stagedDirtyY1;
     if (ctx->stagedDirtyY0 < ctx->stagedDirtyY1) {
         ctx->pendingDirtyY0 = std::min(ctx->pendingDirtyY0, ctx->stagedDirtyY0);
         ctx->pendingDirtyY1 = std::max(ctx->pendingDirtyY1, ctx->stagedDirtyY1);
@@ -1178,39 +1650,28 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpen(
     if (width <= 0 || height <= 0 || width > 16383 || height > 16383) {
         return 0;
     }
-    WebPAnimEncoderOptions encOpts{};
-    if (!WebPAnimEncoderOptionsInit(&encOpts)) {
+    WebPMux *mux = WebPMuxNew();
+    if (mux == nullptr) {
         return 0;
     }
-    const int64_t pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
-    encOpts.anim_params.loop_count = std::max(0, static_cast<int>(loopCount));
-    encOpts.anim_params.bgcolor = 0;
-    encOpts.minimize_size = 0;
-    encOpts.kmin = (pixels >= 1920LL * 1080LL) ? 7 : 9;
-    encOpts.kmax = (pixels >= 1920LL * 1080LL) ? 12 : 17;
-    encOpts.allow_mixed = 0;
-
-    WebPAnimEncoder *enc = WebPAnimEncoderNew(width, height, &encOpts);
-    if (enc == nullptr) {
-        LOGW("animEncoderOpen: WebPAnimEncoderNew failed (%dx%d)", width, height);
+    if (WebPMuxSetCanvasSize(mux, static_cast<int>(width), static_cast<int>(height)) != WEBP_MUX_OK) {
+        WebPMuxDelete(mux);
+        return 0;
+    }
+    WebPMuxAnimParams animParams{};
+    animParams.bgcolor = 0U;
+    animParams.loop_count = std::max(0, static_cast<int>(loopCount));
+    if (WebPMuxSetAnimationParams(mux, &animParams) != WEBP_MUX_OK) {
+        WebPMuxDelete(mux);
         return 0;
     }
 
     auto ctx = std::make_unique<AnimEncoderCtx>();
     ctx->width = static_cast<int>(width);
     ctx->height = static_cast<int>(height);
-    ctx->enc = enc;
-    if (!WebPPictureInit(&ctx->pic)) {
-        return 0;
-    }
-    ctx->pic.width = ctx->width;
-    ctx->pic.height = ctx->height;
-    ctx->pic.use_argb = 1;
-    if (!WebPPictureAlloc(&ctx->pic)) {
-        LOGW("animEncoderOpen: WebPPictureAlloc failed (%dx%d)", width, height);
-        return 0;
-    }
-    ctx->picAllocated = true;
+    ctx->loopCount = animParams.loop_count;
+    ctx->mux = mux;
+    ctx->workerThread = std::thread(runMuxEncodeWorkerLoop, ctx.get());
     return reinterpret_cast<jlong>(ctx.release());
 }
 
@@ -1230,8 +1691,105 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         return JNI_FALSE;
     }
     auto *ctx = reinterpret_cast<AnimEncoderCtx *>(handle);
-    if (!ctx->picAllocated) {
-        return JNI_FALSE;
+
+    const bool isFirstFrame = (ctx->queuedFrames == 0);
+    if (!isFirstFrame && (dirtyW <= 0 || dirtyH <= 0)) {
+        if (ctx->queuedFrames >= 2) {
+            return JNI_TRUE;
+        }
+        // Hold-frame sentinel when a static dithered source coalesced to 1 frame:
+        // emit a tiny top-left patch so WebPMux preserves ANMF/ANIM chunks (num_frames >= 2).
+        const int pw = std::min(16, ctx->width);
+        const int ph = std::min(16, ctx->height);
+        if (ctx->firstFramePatch16.size() != static_cast<size_t>(pw * ph)) {
+            return JNI_FALSE;
+        }
+        int slotIdx = -1;
+        {
+            const auto wt0 = std::chrono::steady_clock::now();
+            std::unique_lock<std::mutex> lock(ctx->mtx);
+            ctx->cvProducer.wait(lock, [&] {
+                return ctx->workerFailed || !ctx->slotBusy[0] || !ctx->slotBusy[1];
+            });
+            const auto wt1 = std::chrono::steady_clock::now();
+            ctx->statEncodeWaitUs += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(wt1 - wt0).count());
+            if (ctx->workerFailed) {
+                return JNI_FALSE;
+            }
+            slotIdx = !ctx->slotBusy[0] ? 0 : 1;
+            ctx->slotBusy[slotIdx] = true;
+        }
+        MuxStagingSlot &slot = ctx->slots[slotIdx];
+        slot.x0 = 0;
+        slot.y0 = 0;
+        slot.w = pw;
+        slot.h = ph;
+        slot.timestampMs = static_cast<int>(timestampMs);
+        slot.quality = static_cast<int>(quality);
+        slot.hasAlpha = ctx->firstPatchHasAlpha;
+        slot.argb = ctx->firstFramePatch16;
+        {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->statRectPixels += static_cast<uint64_t>(pw) * static_cast<uint64_t>(ph);
+            ctx->statCanvasPixels += static_cast<uint64_t>(ctx->width) * static_cast<uint64_t>(ctx->height);
+            ctx->jobQueue.push_back(slotIdx);
+        }
+        ctx->queuedFrames++;
+        ctx->framesSinceKeyframe++;
+        ctx->cvWorker.notify_one();
+        return JNI_TRUE;
+    }
+
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = ctx->width;
+    int y1 = ctx->height;
+    if (!isFirstFrame) {
+        const int rawX0 = std::max(0, static_cast<int>(dirtyX));
+        const int rawY0 = std::max(0, static_cast<int>(dirtyY));
+        const int rawX1 = std::min(ctx->width, static_cast<int>(dirtyX) + static_cast<int>(dirtyW));
+        const int rawY1 = std::min(ctx->height, static_cast<int>(dirtyY) + static_cast<int>(dirtyH));
+        if (rawX0 >= rawX1 || rawY0 >= rawY1) {
+            return JNI_TRUE;
+        }
+        x0 = rawX0 & ~15;
+        y0 = rawY0 & ~15;
+        x1 = std::min(ctx->width, (rawX1 + 15) & ~15);
+        y1 = std::min(ctx->height, (rawY1 + 15) & ~15);
+        const int64_t rectArea = static_cast<int64_t>(x1 - x0) * static_cast<int64_t>(y1 - y0);
+        const int64_t canvasArea = static_cast<int64_t>(ctx->width) * static_cast<int64_t>(ctx->height);
+        if (ctx->framesSinceKeyframe >= AnimEncoderCtx::kMaxGopFrames ||
+            rectArea * 100LL >= canvasArea * 85LL) {
+            x0 = 0;
+            y0 = 0;
+            x1 = ctx->width;
+            y1 = ctx->height;
+            ctx->framesSinceKeyframe = 0;
+        } else {
+            ctx->framesSinceKeyframe++;
+        }
+    } else {
+        ctx->framesSinceKeyframe = 0;
+    }
+
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    int slotIdx = -1;
+    {
+        const auto wt0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(ctx->mtx);
+        ctx->cvProducer.wait(lock, [&] {
+            return ctx->workerFailed || !ctx->slotBusy[0] || !ctx->slotBusy[1];
+        });
+        const auto wt1 = std::chrono::steady_clock::now();
+        ctx->statEncodeWaitUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(wt1 - wt0).count());
+        if (ctx->workerFailed) {
+            return JNI_FALSE;
+        }
+        slotIdx = !ctx->slotBusy[0] ? 0 : 1;
+        ctx->slotBusy[slotIdx] = true;
     }
 
     AndroidBitmapInfo srcInfo{};
@@ -1242,66 +1800,57 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         if (srcPixels != nullptr) {
             AndroidBitmap_unlockPixels(env, frameBitmap);
         }
+        {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->slotBusy[slotIdx] = false;
+        }
+        ctx->cvProducer.notify_all();
         LOGE("animEncoderAddFrameRegion: bitmap mismatch %ux%u vs %dx%d fmt=%d",
              srcInfo.width, srcInfo.height, ctx->width, ctx->height, srcInfo.format);
         return JNI_FALSE;
     }
 
-    int x0 = 0;
-    int y0 = 0;
-    int x1 = ctx->width;
-    int y1 = ctx->height;
-    if (ctx->hasPicInitialized) {
-        if (dirtyW <= 0 || dirtyH <= 0) {
-            x0 = 0;
-            x1 = 0;
-            y0 = 0;
-            y1 = 0;
-        } else {
-            x0 = std::max(0, static_cast<int>(dirtyX));
-            y0 = std::max(0, static_cast<int>(dirtyY));
-            x1 = std::min(ctx->width, static_cast<int>(dirtyX) + static_cast<int>(dirtyW));
-            y1 = std::min(ctx->height, static_cast<int>(dirtyY) + static_cast<int>(dirtyH));
-            if (x0 >= x1 || y0 >= y1) {
-                x0 = 0;
-                x1 = 0;
-                y0 = 0;
-                y1 = 0;
-            }
-        }
-    }
-
-    const bool regionAlpha = swizzleAndroidRgbaToWebpArgbRegion(
+    MuxStagingSlot &slot = ctx->slots[slotIdx];
+    slot.x0 = x0;
+    slot.y0 = y0;
+    slot.w = rw;
+    slot.h = rh;
+    slot.timestampMs = static_cast<int>(timestampMs);
+    slot.quality = static_cast<int>(quality);
+    slot.argb.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+    slot.hasAlpha = swizzleAndroidRgbaRectToTightArgb(
             static_cast<const uint8_t *>(srcPixels),
             srcInfo.stride,
-            &ctx->pic,
             x0,
             y0,
-            x1,
-            y1);
-    if (regionAlpha) {
-        ctx->anyAlphaSeen = true;
+            rw,
+            rh,
+            slot.argb.data());
+
+    if (isFirstFrame) {
+        const int pw = std::min(16, ctx->width);
+        const int ph = std::min(16, ctx->height);
+        ctx->firstFramePatch16.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph));
+        ctx->firstPatchHasAlpha = swizzleAndroidRgbaRectToTightArgb(
+                static_cast<const uint8_t *>(srcPixels),
+                srcInfo.stride,
+                0,
+                0,
+                pw,
+                ph,
+                ctx->firstFramePatch16.data());
     }
     AndroidBitmap_unlockPixels(env, frameBitmap);
-    ctx->hasPicInitialized = true;
 
-    WebPConfig cfg{};
-    if (!WebPConfigInit(&cfg)) {
-        return JNI_FALSE;
+    {
+        std::lock_guard<std::mutex> lock(ctx->mtx);
+        ctx->statRectPixels += static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh);
+        ctx->statCanvasPixels += static_cast<uint64_t>(ctx->width) * static_cast<uint64_t>(ctx->height);
+        ctx->jobQueue.push_back(slotIdx);
     }
-    const int64_t dirtyArea = static_cast<int64_t>(x1 - x0) * static_cast<int64_t>(y1 - y0);
-    cfg.quality = static_cast<float>(std::clamp(static_cast<int>(quality), 1, 100));
-    cfg.method = (dirtyArea > 512LL * 512LL) ? 0 : 1;
-    cfg.thread_level = 1;
-    cfg.alpha_compression = ctx->anyAlphaSeen ? 1 : 0;
-    cfg.alpha_quality = ctx->anyAlphaSeen ? 90 : 100;
-
-    const int ok = WebPAnimEncoderAdd(ctx->enc, &ctx->pic, static_cast<int>(timestampMs), &cfg);
-    if (!ok) {
-        LOGE("animEncoderAddFrameRegion: WebPAnimEncoderAdd failed err=%d msg=%s",
-             ctx->pic.error_code, WebPAnimEncoderGetError(ctx->enc));
-    }
-    return ok ? JNI_TRUE : JNI_FALSE;
+    ctx->queuedFrames++;
+    ctx->cvWorker.notify_one();
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1320,6 +1869,27 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrame(
             env, cls, handle, frameBitmap, timestampMs, quality, 0, 0, ctx->width, ctx->height);
 }
 
+JNIEXPORT void JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderGetStats(
+        JNIEnv *env,
+        jclass,
+        jlong handle,
+        jlongArray outStats) {
+    if (handle == 0 || outStats == nullptr || env->GetArrayLength(outStats) < 4) {
+        return;
+    }
+    auto *ctx = reinterpret_cast<AnimEncoderCtx *>(handle);
+    jlong vals[4] = {0, 0, 0, 0};
+    {
+        std::lock_guard<std::mutex> lock(ctx->mtx);
+        vals[0] = static_cast<jlong>(ctx->statEncodeWorkerUs);
+        vals[1] = static_cast<jlong>(ctx->statEncodeWaitUs);
+        vals[2] = static_cast<jlong>(ctx->statRectPixels);
+        vals[3] = static_cast<jlong>(ctx->statCanvasPixels);
+    }
+    env->SetLongArrayRegion(outStats, 0, 4, vals);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderFinish(
         JNIEnv *env,
@@ -1330,20 +1900,29 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderFinish(
         return nullptr;
     }
     auto *ctx = reinterpret_cast<AnimEncoderCtx *>(handle);
+    const auto wt0 = std::chrono::steady_clock::now();
+    ctx->shutdownWorker();
+    const auto wt1 = std::chrono::steady_clock::now();
+    ctx->statEncodeWaitUs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(wt1 - wt0).count());
 
-    if (!WebPAnimEncoderAdd(ctx->enc, nullptr, static_cast<int>(endTimestampMs), nullptr)) {
-        LOGE("animEncoderFinish: flush failed msg=%s", WebPAnimEncoderGetError(ctx->enc));
+    if (ctx->workerFailed) {
+        LOGE("animEncoderFinish: async encode worker failed");
+        return nullptr;
+    }
+    if (!pushPendingMuxFrame(ctx, static_cast<int>(endTimestampMs))) {
         return nullptr;
     }
 
     WebPData webpData{};
     WebPDataInit(&webpData);
-    if (!WebPAnimEncoderAssemble(ctx->enc, &webpData) ||
+    const WebPMuxError err = WebPMuxAssemble(ctx->mux, &webpData);
+    if (err != WEBP_MUX_OK ||
         webpData.bytes == nullptr ||
         webpData.size == 0 ||
         webpData.size > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
-        LOGE("animEncoderFinish: WebPAnimEncoderAssemble failed size=%zu msg=%s",
-             webpData.size, WebPAnimEncoderGetError(ctx->enc));
+        LOGE("animEncoderFinish: WebPMuxAssemble failed err=%d size=%zu",
+             static_cast<int>(err), webpData.size);
         WebPDataClear(&webpData);
         return nullptr;
     }

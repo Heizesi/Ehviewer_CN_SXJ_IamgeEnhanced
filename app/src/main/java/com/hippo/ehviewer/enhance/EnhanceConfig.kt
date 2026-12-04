@@ -81,6 +81,11 @@ data class EnhanceConfig @JvmOverloads constructor(
         const val DEFAULT_MAX_OUTPUT_SIDE = 8192
         const val DEFAULT_PRELOAD_COUNT = 5
         const val MAX_PRELOAD_COUNT = 50
+        const val TEMPORAL_MASKED_WRITE_BACK = true
+        const val TWOPASS_MID_BLUR_SIGMA = 0.9f
+        const val TWOPASS_FLAT_GAMMA = 0.5f
+        const val TWOPASS_USM_AMOUNT = 1.5f
+        const val TWOPASS_USM_SIGMA = 2.0f
 
         @JvmStatic
         fun normalizeScaleMode(raw: String?): String {

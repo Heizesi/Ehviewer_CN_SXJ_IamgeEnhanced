@@ -21,7 +21,7 @@
   - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并将产物持久化至磁盘缓存 `EnhanceDiskCache`。
 - **静态图 / 动图模型独立选择 + 视频编码级动图时序引擎**：
   - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **2-Slot LRU 会话缓存** 减少切换开销。
-  - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` 逐帧流式解码（不限总帧数），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`K≤4` 参考环零重算复用、全局平移补偿（GME）、动态单 Tile ROI 与 `-O3` 增量脏区编码，并结合 Native 双缓冲 `AnimPlayerCtx`、单纹理 `TILE_FULL` 与脏行带 `glTexSubImage2D` 局部上传，实现 4× 超分动图无撕裂流畅播放。
+  - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` 逐帧流式解码（不限总帧数），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、膨胀块双线性写回掩膜（`WriteMask`）、`K≤4` 参考环零重算复用、全局平移补偿（GME）、动态单 Tile ROI、`TwoPass2x` 虚拟分块级联与抗涂抹精修，以及双槽异步 `WebPMux` 子帧编码 + `WebPDemux` 双缓冲零中转直解、单纹理 `TILE_FULL` 与脏行带 `glTexSubImage2D` 局部上传，实现 4× 超分动图高清晰度无撕裂流畅播放。
 - **智能自适应倍率（`2× / 3× / 4×`）**：
   - 默认 **智能自适应（Auto 2×–4×）** 根据原图尺寸、防 OOM 像素预算与模型能力自动匹配倍率（小图最高 4×、中高分辨率 2×–3×），亦可在设置或阅读菜单手动锁定 `2×`、`3×`、`4×`。
 - **手动离线批量超分与「超分区」**：
@@ -75,6 +75,11 @@ APK 已内置 7 大模型家族共 **12 款静态 Shape `.onnx` 模型**（均�
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
 
 ## 2026/12/04
+### EhViewer Enhanced v2.0.2.10-enhance.8
+- **动图 4× 画质去涂抹与 `TwoPass2x` 虚拟分块时序复用**：为 2× 模型 4× 级联打通时序 ROI/局部网格复用，并引入 `σ=0.9` 中间图滤波、可分离双三次平坦融合与单通道 Luma NEON 边缘自适应 USM 消除涂抹感（原生 4× 模型保持原始锐利直出）
+- **膨胀块双线性写回掩膜（`WriteMask`）**：保留完整 Tile 邻域上下文的同时收窄参考帧写回范围，根治静止背景帧间细节闪烁
+- **双槽异步 `WebPMux` 子帧编码 + `WebPDemux` 零中转双缓冲直解**：修复不透明动图 `ALPH` 块体积膨胀（41 帧 4× 产物 `212 MB → 10.66 MB`），局部运动 4× 超分提速最高 `2.88×`，回放省去 `43.2 MB` 中转画布；缓存键升至 `v3`
+
 ### EhViewer Enhanced v2.0.2.10-enhance.7
 - **解除高帧数动图超分限制**：移除原 `MAX_ANIMATED_FRAMES = 180` 与 `240M` 累计输出像素跳过限制，保留单帧防 OOM 硬边界与 `64 MiB` 容器上限
 - **Native GIF `O(1)` 帧内存流式解码**：重构 `sr_anim.cpp` 为逐帧流式读取（替代 `DGifSlurp` 全量预分配），显著压低长帧 GIF 内存峰值；并在骁龙 8 Elite (`SM8750`) 实测通过 240 帧 GIF / 200 帧 WebP 4× 无撕裂流畅播放

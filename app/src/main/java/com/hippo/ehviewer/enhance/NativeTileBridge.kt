@@ -84,8 +84,9 @@ object NativeTileBridge {
         maxOutputWidth: Int,
         val scale: Int = EnhanceConfig.FIXED_SCALE,
         val rawNativeScale: Int = scale,
+        effectiveTileOutSize: Int = tileSize * scale,
     ) : Closeable {
-        val tileOutSize: Int = tileSize * scale
+        val tileOutSize: Int = effectiveTileOutSize
         val rawTileOutSize: Int = tileSize * rawNativeScale
         val inputByteCount: Int = tileSize * tileSize * 3 * 4
         val outputByteCount: Int = tileOutSize * tileOutSize * 3 * 4
@@ -96,8 +97,20 @@ object NativeTileBridge {
         val outputByteBuffer: ByteBuffer =
             ByteBuffer.allocateDirect(outputByteCount).order(ByteOrder.nativeOrder())
         val modelOutputByteBuffer: ByteBuffer =
-            if (rawNativeScale == scale) outputByteBuffer
+            if (rawTileOutSize == tileOutSize) outputByteBuffer
             else ByteBuffer.allocateDirect(rawOutputByteCount).order(ByteOrder.nativeOrder())
+
+        private var cascadeMidBuffer: ByteBuffer? = null
+
+        fun obtainCascadeMidBuffer(): ByteBuffer {
+            var buf = cascadeMidBuffer
+            if (buf == null || buf.capacity() < rawOutputByteCount) {
+                buf = ByteBuffer.allocateDirect(rawOutputByteCount).order(ByteOrder.nativeOrder())
+                cascadeMidBuffer = buf
+            }
+            buf.clear()
+            return buf
+        }
 
         @Volatile
         private var stripHandle: Long = 0L
@@ -140,7 +153,7 @@ object NativeTileBridge {
         }
 
         fun resampleModelOutputToOutputIfNeeded(): Boolean {
-            if (rawNativeScale == scale) {
+            if (rawTileOutSize == tileOutSize) {
                 return true
             }
             ensureLoaded()
@@ -152,12 +165,17 @@ object NativeTileBridge {
             )
         }
 
+        @JvmOverloads
         fun blendTile(
             srcBitmap: Bitmap?,
             dstBitmap: Bitmap,
             step: TileStep,
             overlapOut: Int,
             applyAlphaFromSrc: Boolean,
+            maskBlocks: ByteArray? = null,
+            maskBw: Int = 0,
+            maskBh: Int = 0,
+            blockOutSize: Int = 0,
         ): Boolean {
             ensureLoaded()
             val handle = ensureStripHandle(dstBitmap.width)
@@ -179,14 +197,23 @@ object NativeTileBridge {
                 keepBottomOverlap = step.keepBottomOverlap,
                 applyAlphaFromSrc = applyAlphaFromSrc,
                 stripHandle = handle,
+                maskBlocks = maskBlocks,
+                maskBw = maskBw,
+                maskBh = maskBh,
+                blockOutSize = blockOutSize,
             )
         }
 
+        @JvmOverloads
         fun blendRoi(
             srcBitmap: Bitmap?,
             dstBitmap: Bitmap,
             roi: RoiPlan,
             applyAlphaFromSrc: Boolean,
+            maskBlocks: ByteArray? = null,
+            maskBw: Int = 0,
+            maskBh: Int = 0,
+            blockOutSize: Int = 0,
         ): Boolean {
             ensureLoaded()
             return nativeBlendRoiToBitmap(
@@ -206,6 +233,10 @@ object NativeTileBridge {
                 featherRight = roi.featherRight,
                 featherBottom = roi.featherBottom,
                 applyAlphaFromSrc = applyAlphaFromSrc,
+                maskBlocks = maskBlocks,
+                maskBw = maskBw,
+                maskBh = maskBh,
+                blockOutSize = blockOutSize,
             )
         }
 
@@ -215,6 +246,7 @@ object NativeTileBridge {
             return nativeResetPartialStripPass(handle, dstWidth, tileOutSize, overlapOut)
         }
 
+        @JvmOverloads
         fun blendPartialGridTile(
             srcBitmap: Bitmap?,
             dstBitmap: Bitmap,
@@ -224,6 +256,10 @@ object NativeTileBridge {
             topDirty: Boolean,
             isLastInRow: Boolean,
             applyAlphaFromSrc: Boolean,
+            maskBlocks: ByteArray? = null,
+            maskBw: Int = 0,
+            maskBh: Int = 0,
+            blockOutSize: Int = 0,
         ): Boolean {
             ensureLoaded()
             val handle = ensureStripHandle(dstBitmap.width)
@@ -249,6 +285,10 @@ object NativeTileBridge {
                 isLastInRow = isLastInRow,
                 applyAlphaFromSrc = applyAlphaFromSrc,
                 stripHandle = handle,
+                maskBlocks = maskBlocks,
+                maskBw = maskBw,
+                maskBh = maskBh,
+                blockOutSize = blockOutSize,
             )
         }
 
@@ -309,6 +349,10 @@ object NativeTileBridge {
         keepBottomOverlap: Boolean,
         applyAlphaFromSrc: Boolean,
         stripHandle: Long,
+        maskBlocks: ByteArray? = null,
+        maskBw: Int = 0,
+        maskBh: Int = 0,
+        blockOutSize: Int = 0,
     ): Boolean
 
     @JvmStatic
@@ -329,6 +373,10 @@ object NativeTileBridge {
         featherRight: Boolean,
         featherBottom: Boolean,
         applyAlphaFromSrc: Boolean,
+        maskBlocks: ByteArray? = null,
+        maskBw: Int = 0,
+        maskBh: Int = 0,
+        blockOutSize: Int = 0,
     ): Boolean
 
     @JvmStatic
@@ -362,6 +410,10 @@ object NativeTileBridge {
         isLastInRow: Boolean,
         applyAlphaFromSrc: Boolean,
         stripHandle: Long,
+        maskBlocks: ByteArray? = null,
+        maskBw: Int = 0,
+        maskBh: Int = 0,
+        blockOutSize: Int = 0,
     ): Boolean
 
     @JvmStatic
@@ -370,5 +422,44 @@ object NativeTileBridge {
         srcTileOutSize: Int,
         dstByteBuffer: ByteBuffer,
         dstTileOutSize: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeExtractSubTilePlanarBlurred(
+        srcByteBuffer: ByteBuffer,
+        srcSize: Int,
+        cropX: Int,
+        cropY: Int,
+        dstByteBuffer: ByteBuffer,
+        dstSize: Int,
+        sigma: Float,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeBlurBitmapRegion(
+        bitmap: Bitmap,
+        rectX: Int,
+        rectY: Int,
+        rectW: Int,
+        rectH: Int,
+        sigma: Float,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeApplyTwoPassPostRegion(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        rectX: Int,
+        rectY: Int,
+        rectW: Int,
+        rectH: Int,
+        flatGamma: Float,
+        usmAmount: Float,
+        usmSigma: Float,
+        hasAlpha: Boolean,
+        maskBlocks: ByteArray? = null,
+        maskBw: Int = 0,
+        maskBh: Int = 0,
+        blockOutSize: Int = 0,
     ): Boolean
 }

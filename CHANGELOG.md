@@ -6,6 +6,27 @@
 
 ---
 
+## [v2.0.2.10-enhance.8] - 2026-12-04
+
+> `versionCode: 119` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.8)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.7` 覆盖升级）
+
+### 画质与性能优化
+- **`TwoPass2x` 4× 抗涂抹与虚拟分块时序复用**：
+  - 为 2× 轻量模型（如默认动图模型 `AnimeJaNai UltraCompact`）的 3×/4× `TwoPass2x` 级联打通完整时序增量管线（小范围运动走 2 次浮点直传 `nativeExtractSubTilePlanarBlurred`，局部网格按需运行 Pass 1 子集 + 复用 `cascadeMidBitmap` + 虚拟 `128×128` Pass 2）。
+  - 针对 `TwoPass2x` 二遍级联引入 `σ=0.9` 中间图滤波 + 可分离 Catmull-Rom 双三次平坦区融合（`γ=0.5`）+ 单通道 Luma 对称折叠 ARM64 NEON 边缘自适应 USM（`amount=1.5, σ=2.0`）与 `(2s+1)` 极值防振铃钳制，消除油画涂抹感；`AnimeVideo v3`、`Real-CUGAN` 等原生 4× `SinglePass` 模型保持原始直出细节。
+- **膨胀块级双线性时序写回掩膜（`WriteMask`）**：
+  - 全画幅 Tile / ROI 推理完整保留邻域上下文，仅在写回参考帧时按模型架构感受野膨胀 `d=2/3` 块并做块中心双线性羽化（`>=70%` 脏块切镜自动回退整帧刷新），消除帧间静止区域纹理闪烁；`TilePlan` 重叠上限放宽至 `tileSize / 4`。
+- **双槽异步 `WebPMux` 直接子帧编码 + `WebPDemux` 零中转双缓冲播放**：
+  - 移除多候选同步重编码的 `WebPAnimEncoder`，改用双槽 C++ 异步工作线程直接封装 16px 宏块对齐的 `DISPOSE_NONE + NO_BLEND` 子帧，修复不透明动画误写原始 `ALPH` 平面导致的体积膨胀，编码耗时与 NPU 推理并行隐藏。
+  - `AnimPlayerCtx` 对全帧 `DISPOSE_NONE` 且无 Alpha 混合的 WebP 跳过 `WebPAnimDecoder` 直接 `WebPDecode` 进双缓冲（1920×2816 立省 `43.2 MB` 画布内存），并将活跃页 `ImageTexture$AnimateTask` 提权至 `THREAD_PRIORITY_DISPLAY`。
+- **缓存升版**：`EnhanceDiskCache` 缓存键升至 `v3|`，自动淘汰旧版涂抹/膨胀临时缓存（离线超分区 `ehviewer_enhanced/` 已落盘文件保持兼容直读）。
+
+### 验证结果
+- **JVM 单元测试**：全部套件与新增 `WriteMask`、`TwoPass2x` 时序复用、`TilePlan` `tileSize/4` 用例通过。
+- **实机验证（骁龙 8 Elite `HONOR PTP-AN70 / SM8750`）**：
+  - 41 帧 480×704 → 1920×2816 动图：默认 `UltraCompact` TwoPass 4× 体积由 `212.4 MB` 降至 **`10.66 MB`（`-95.0%`）**、静止区闪烁 `0.000`、发丝细节清晰无涂抹；原生 4× `AnimeVideo v3` 端到端耗时由 `10.60 s` 降至 **`6.50 s`（`-38.7%`）**，100% 原速流畅播放零丢帧。
+  - 24 帧局部运动 480×640 → 1920×2560 GIF：默认 `UltraCompact` TwoPass 4× 耗时由 `7.49 s` 降至 **`2.60 s`（提速 `2.88×`）**，`AnimeVideo v3` 4× 由 `2.85 s` 降至 **`1.82 s`**。
+
 ## [v2.0.2.10-enhance.7] - 2026-12-04
 
 > `versionCode: 118` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.7)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1/.2/.3/.4/.5/.6` 覆盖升级）

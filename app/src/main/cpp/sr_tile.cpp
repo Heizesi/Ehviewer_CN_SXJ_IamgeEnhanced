@@ -21,7 +21,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define SR_USE_NEON 1
+#else
+#define SR_USE_NEON 0
+#endif
 
 #define LOG_TAG "SrTileBridge"
 #include "ehviewer.h"
@@ -218,6 +226,88 @@ inline void blendWeightedPixelToDst(
     outPx[3] = static_cast<uint8_t>(aOut);
 }
 
+struct BlockMaskSampler {
+    bool enabled = false;
+    int bw = 0;
+    int bh = 0;
+    int blockOutSize = 0;
+    float invBlock = 0.0f;
+    std::vector<uint8_t> data;
+
+    struct RowState {
+        const uint8_t *r0 = nullptr;
+        const uint8_t *r1 = nullptr;
+        float wy = 0.0f;
+    };
+
+    bool init(JNIEnv *env, jbyteArray maskArr, jint maskBw, jint maskBh, jint blkOut) {
+        if (maskArr == nullptr || maskBw <= 0 || maskBh <= 0 || blkOut <= 0) {
+            enabled = false;
+            return true;
+        }
+        const jsize len = env->GetArrayLength(maskArr);
+        const int64_t needed = static_cast<int64_t>(maskBw) * static_cast<int64_t>(maskBh);
+        if (needed <= 0 || needed > static_cast<int64_t>(len)) {
+            return false;
+        }
+        bw = static_cast<int>(maskBw);
+        bh = static_cast<int>(maskBh);
+        blockOutSize = static_cast<int>(blkOut);
+        invBlock = 1.0f / static_cast<float>(blockOutSize);
+        data.resize(static_cast<size_t>(needed));
+        env->GetByteArrayRegion(
+                maskArr,
+                0,
+                static_cast<jsize>(needed),
+                reinterpret_cast<jbyte *>(data.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        enabled = true;
+        return true;
+    }
+
+    RowState prepareRow(int dstYGlobal) const {
+        RowState st{};
+        if (!enabled) return st;
+        const float fy = (static_cast<float>(dstYGlobal) + 0.5f) * invBlock - 0.5f;
+        const int iy = static_cast<int>(std::floor(fy));
+        const int by0 = clampInt(iy, 0, bh - 1);
+        const int by1 = clampInt(iy + 1, 0, bh - 1);
+        st.r0 = data.data() + static_cast<size_t>(by0) * static_cast<size_t>(bw);
+        st.r1 = data.data() + static_cast<size_t>(by1) * static_cast<size_t>(bw);
+        st.wy = fy - static_cast<float>(iy);
+        return st;
+    }
+
+    inline float sample(const RowState &row, int dstXGlobal) const {
+        if (!enabled) return 1.0f;
+        const float fx = (static_cast<float>(dstXGlobal) + 0.5f) * invBlock - 0.5f;
+        const int ix = static_cast<int>(std::floor(fx));
+        const int bx0 = clampInt(ix, 0, bw - 1);
+        const int bx1 = clampInt(ix + 1, 0, bw - 1);
+        const uint8_t m00 = row.r0[bx0];
+        const uint8_t m10 = row.r0[bx1];
+        const uint8_t m01 = row.r1[bx0];
+        const uint8_t m11 = row.r1[bx1];
+        if ((m00 | m10 | m01 | m11) == 0U) {
+            return 0.0f;
+        }
+        if ((m00 != 0U) && (m10 != 0U) && (m01 != 0U) && (m11 != 0U)) {
+            return 1.0f;
+        }
+        const float wx = fx - static_cast<float>(ix);
+        const float f00 = m00 != 0U ? 1.0f : 0.0f;
+        const float f10 = m10 != 0U ? 1.0f : 0.0f;
+        const float f01 = m01 != 0U ? 1.0f : 0.0f;
+        const float f11 = m11 != 0U ? 1.0f : 0.0f;
+        const float top = f00 + (f10 - f00) * wx;
+        const float bot = f01 + (f11 - f01) * wx;
+        return clamp01(top + (bot - top) * row.wy);
+    }
+};
+
 } // namespace
 
 extern "C" {
@@ -376,11 +466,20 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
         jboolean keepRightOverlap,
         jboolean keepBottomOverlap,
         jboolean applyAlphaFromSrc,
-        jlong stripHandle) {
+        jlong stripHandle,
+        jbyteArray maskBlocks,
+        jint maskBw,
+        jint maskBh,
+        jint blockOutSize) {
     if (srcByteBuffer == nullptr || dstBitmap == nullptr || tileOutSize <= 0 ||
         validW <= 0 || validH <= 0 || overlapOut < 0 ||
         validX0 < 0 || validY0 < 0 ||
         validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        return JNI_FALSE;
+    }
+
+    BlockMaskSampler mask{};
+    if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
     }
 
@@ -488,8 +587,15 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
 
     const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
     const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
+    const float invScaleX = (applyAlphaFromSrc == JNI_TRUE && dstW > 0)
+            ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
+            : 0.5f;
+    const float invScaleY = (applyAlphaFromSrc == JNI_TRUE && dstH > 0)
+            ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
+            : 0.5f;
 
     for (int r = 0; r < validH; ++r) {
+        const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
         const size_t srcRowBase =
                 static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
                 static_cast<size_t>(validX0);
@@ -558,14 +664,31 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
                 }
 
                 uint8_t *outPx = dstRow + static_cast<size_t>(xLocal) * 4U;
-                if (applyAlphaFromSrc == JNI_FALSE) {
+                if (mask.enabled) {
+                    const float m = mask.sample(maskRow, dstX + xLocal);
+                    if (m > 0.0f) {
+                        blendWeightedPixelToDst(
+                                outPx,
+                                m * clamp01(vr),
+                                m * clamp01(vg),
+                                m * clamp01(vb),
+                                m,
+                                applyAlphaFromSrc == JNI_TRUE,
+                                srcBase,
+                                srcStride,
+                                srcImgW,
+                                srcImgH,
+                                dstX + xLocal,
+                                dstY + r,
+                                invScaleX,
+                                invScaleY);
+                    }
+                } else if (applyAlphaFromSrc == JNI_FALSE) {
                     outPx[0] = floatToUint8(vr);
                     outPx[1] = floatToUint8(vg);
                     outPx[2] = floatToUint8(vb);
                     outPx[3] = 255;
                 } else {
-                    const float invScaleX = static_cast<float>(srcImgW) / static_cast<float>(dstW);
-                    const float invScaleY = static_cast<float>(srcImgH) / static_cast<float>(dstH);
                     const uint8_t aOut = sampleBilinearAlpha(
                             srcBase, srcStride, srcImgW, srcImgH, dstX + xLocal, dstY + r, invScaleX, invScaleY);
                     if (aOut == 0) {
@@ -637,11 +760,20 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
         jboolean featherTop,
         jboolean featherRight,
         jboolean featherBottom,
-        jboolean applyAlphaFromSrc) {
+        jboolean applyAlphaFromSrc,
+        jbyteArray maskBlocks,
+        jint maskBw,
+        jint maskBh,
+        jint blockOutSize) {
     if (srcByteBuffer == nullptr || dstBitmap == nullptr || tileOutSize <= 0 ||
         overlapOut < 0 || validW <= 0 || validH <= 0 ||
         validX0 < 0 || validY0 < 0 ||
         validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        return JNI_FALSE;
+    }
+
+    BlockMaskSampler mask{};
+    if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
     }
 
@@ -711,6 +843,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
     const float invOverlap = overlapOut > 0 ? (1.0f / static_cast<float>(overlapOut)) : 0.0f;
 
     for (int r = 0; r < validH; ++r) {
+        const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
         float wy = 1.0f;
         if (overlapOut > 0) {
             if (featherTop == JNI_TRUE && r < overlapOut) {
@@ -739,7 +872,10 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
                 }
             }
 
-            const float w = wx * wy;
+            const float w = wx * wy * (mask.enabled ? mask.sample(maskRow, dstX + x) : 1.0f);
+            if (w <= 0.0f) {
+                continue;
+            }
             const size_t sIdx = srcRowBase + static_cast<size_t>(x);
             const float cR = clamp01(srcR[sIdx]);
             const float cG = clamp01(srcG[sIdx]);
@@ -813,10 +949,19 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
         jboolean,
         jboolean isLastInRow,
         jboolean applyAlphaFromSrc,
-        jlong stripHandle) {
+        jlong stripHandle,
+        jbyteArray maskBlocks,
+        jint maskBw,
+        jint maskBh,
+        jint blockOutSize) {
     if (dstBitmap == nullptr || tileOutSize <= 0 || overlapOut < 0 ||
         validW <= 0 || validH <= 0 || validX0 < 0 || validY0 < 0 ||
         validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        return JNI_FALSE;
+    }
+
+    BlockMaskSampler mask{};
+    if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
     }
 
@@ -920,6 +1065,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
         std::vector<float> tmpRight4;
 
         for (int r = 0; r < validH; ++r) {
+            const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
             const size_t srcRowBase =
                     static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
                     static_cast<size_t>(validX0);
@@ -987,21 +1133,24 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
                         vB += prevTopRow4[tIdx + 2U];
                         vW += prevTopRow4[tIdx + 3U];
                     }
-                    blendWeightedPixelToDst(
-                            dstRow + static_cast<size_t>(xLocal) * 4U,
-                            vR,
-                            vG,
-                            vB,
-                            vW,
-                            applyAlphaFromSrc == JNI_TRUE,
-                            srcBase,
-                            srcStride,
-                            srcImgW,
-                            srcImgH,
-                            dstX + xLocal,
-                            dstY + r,
-                            invScaleX,
-                            invScaleY);
+                    const float m = mask.enabled ? mask.sample(maskRow, dstX + xLocal) : 1.0f;
+                    if (m > 0.0f) {
+                        blendWeightedPixelToDst(
+                                dstRow + static_cast<size_t>(xLocal) * 4U,
+                                m * vR,
+                                m * vG,
+                                m * vB,
+                                m * vW,
+                                applyAlphaFromSrc == JNI_TRUE,
+                                srcBase,
+                                srcStride,
+                                srcImgW,
+                                srcImgH,
+                                dstX + xLocal,
+                                dstY + r,
+                                invScaleX,
+                                invScaleY);
+                    }
                 } else {
                     const size_t bIdx = static_cast<size_t>(xLocal) * 4U;
                     nextBottomRow4[bIdx + 0U] = vR;
@@ -1040,6 +1189,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
                 }
                 continue;
             }
+            const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
             const int xLimit = checkTop ? emitW : std::min(emitW, overlapOut);
             uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
             const float *prevTopRow4 = checkTop
@@ -1070,21 +1220,24 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
                     vW += leftColRow4[cIdx + 3U];
                 }
                 if (vW > 0.0f) {
-                    blendWeightedPixelToDst(
-                            dstRow + static_cast<size_t>(xLocal) * 4U,
-                            vR,
-                            vG,
-                            vB,
-                            vW,
-                            applyAlphaFromSrc == JNI_TRUE,
-                            srcBase,
-                            srcStride,
-                            srcImgW,
-                            srcImgH,
-                            dstX + xLocal,
-                            dstY + r,
-                            invScaleX,
-                            invScaleY);
+                    const float m = mask.enabled ? mask.sample(maskRow, dstX + xLocal) : 1.0f;
+                    if (m > 0.0f) {
+                        blendWeightedPixelToDst(
+                                dstRow + static_cast<size_t>(xLocal) * 4U,
+                                m * vR,
+                                m * vG,
+                                m * vB,
+                                m * vW,
+                                applyAlphaFromSrc == JNI_TRUE,
+                                srcBase,
+                                srcStride,
+                                srcImgW,
+                                srcImgH,
+                                dstX + xLocal,
+                                dstY + r,
+                                invScaleX,
+                                invScaleY);
+                    }
                 }
             }
         }
@@ -1215,6 +1368,880 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResampleTilePlanarChw(
             }
         }
     }
+    return JNI_TRUE;
+}
+
+namespace {
+
+int buildGaussianKernel1D(float sigma, std::vector<float> *outKernel) {
+    if (sigma <= 0.05f) {
+        outKernel->assign(1U, 1.0f);
+        return 0;
+    }
+    const int radius = clampInt(static_cast<int>(std::ceil(3.0f * sigma)), 1, 8);
+    const int size = 2 * radius + 1;
+    outKernel->resize(static_cast<size_t>(size));
+    const float inv2Sigma2 = 1.0f / (2.0f * sigma * sigma);
+    float sum = 0.0f;
+    for (int i = -radius; i <= radius; ++i) {
+        const float w = std::exp(-static_cast<float>(i * i) * inv2Sigma2);
+        (*outKernel)[static_cast<size_t>(i + radius)] = w;
+        sum += w;
+    }
+    const float invSum = sum > 0.0f ? (1.0f / sum) : 1.0f;
+    for (float &w : *outKernel) {
+        w *= invSum;
+    }
+    return radius;
+}
+
+inline float cubicHermite(float A, float B, float C, float D, float t) {
+    const float a = -0.5f * A + 1.5f * B - 1.5f * C + 0.5f * D;
+    const float b = A - 2.5f * B + 2.0f * C - 0.5f * D;
+    const float c = -0.5f * A + 0.5f * C;
+    const float d = B;
+    return ((a * t + b) * t + c) * t + d;
+}
+
+inline void sampleBicubicRgb(
+        const uint8_t *srcBase,
+        uint32_t srcStride,
+        int srcW,
+        int srcH,
+        float fx,
+        float fy,
+        bool unpremultiplyAlpha,
+        float *outRgb) {
+    const int ix = static_cast<int>(std::floor(fx));
+    const int iy = static_cast<int>(std::floor(fy));
+    const float tx = fx - static_cast<float>(ix);
+    const float ty = fy - static_cast<float>(iy);
+
+    float colR[4];
+    float colG[4];
+    float colB[4];
+    for (int m = -1; m <= 2; ++m) {
+        const int sy = clampInt(iy + m, 0, srcH - 1);
+        const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
+        float pxR[4];
+        float pxG[4];
+        float pxB[4];
+        for (int n = -1; n <= 2; ++n) {
+            const int sx = clampInt(ix + n, 0, srcW - 1);
+            const uint8_t *p = row + static_cast<size_t>(sx) * 4U;
+            float r = static_cast<float>(p[0]);
+            float g = static_cast<float>(p[1]);
+            float b = static_cast<float>(p[2]);
+            if (unpremultiplyAlpha) {
+                const uint8_t a = p[3];
+                if (a == 0U) {
+                    r = 0.0f;
+                    g = 0.0f;
+                    b = 0.0f;
+                } else if (a < 255U) {
+                    const float invA = 255.0f / static_cast<float>(a);
+                    r = std::min(255.0f, r * invA);
+                    g = std::min(255.0f, g * invA);
+                    b = std::min(255.0f, b * invA);
+                }
+            }
+            pxR[n + 1] = r;
+            pxG[n + 1] = g;
+            pxB[n + 1] = b;
+        }
+        colR[m + 1] = cubicHermite(pxR[0], pxR[1], pxR[2], pxR[3], tx);
+        colG[m + 1] = cubicHermite(pxG[0], pxG[1], pxG[2], pxG[3], tx);
+        colB[m + 1] = cubicHermite(pxB[0], pxB[1], pxB[2], pxB[3], tx);
+    }
+    outRgb[0] = std::max(0.0f, std::min(255.0f, cubicHermite(colR[0], colR[1], colR[2], colR[3], ty)));
+    outRgb[1] = std::max(0.0f, std::min(255.0f, cubicHermite(colG[0], colG[1], colG[2], colG[3], ty)));
+    outRgb[2] = std::max(0.0f, std::min(255.0f, cubicHermite(colB[0], colB[1], colB[2], colB[3], ty)));
+}
+
+} // namespace
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractSubTilePlanarBlurred(
+        JNIEnv *env,
+        jclass,
+        jobject srcByteBuffer,
+        jint srcSize,
+        jint cropX,
+        jint cropY,
+        jobject dstByteBuffer,
+        jint dstSize,
+        jfloat sigma) {
+    if (srcByteBuffer == nullptr || dstByteBuffer == nullptr || srcSize <= 0 || dstSize <= 0) {
+        return JNI_FALSE;
+    }
+    const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
+    void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
+    const jlong srcCap = env->GetDirectBufferCapacity(srcByteBuffer);
+    const jlong dstCap = env->GetDirectBufferCapacity(dstByteBuffer);
+    const jlong srcBytes =
+            static_cast<jlong>(srcSize) * static_cast<jlong>(srcSize) * 3LL * static_cast<jlong>(sizeof(float));
+    const jlong dstBytes =
+            static_cast<jlong>(dstSize) * static_cast<jlong>(dstSize) * 3LL * static_cast<jlong>(sizeof(float));
+    if (srcRaw == nullptr || dstRaw == nullptr || srcCap < srcBytes || dstCap < dstBytes || srcRaw == dstRaw) {
+        return JNI_FALSE;
+    }
+
+    const auto *src = static_cast<const float *>(srcRaw);
+    auto *dst = static_cast<float *>(dstRaw);
+    const size_t srcPlane = static_cast<size_t>(srcSize) * static_cast<size_t>(srcSize);
+    const size_t dstPlane = static_cast<size_t>(dstSize) * static_cast<size_t>(dstSize);
+
+    std::vector<float> kernel;
+    const int radius = buildGaussianKernel1D(sigma, &kernel);
+    if (radius == 0) {
+        for (int c = 0; c < 3; ++c) {
+            const float *sp = src + static_cast<size_t>(c) * srcPlane;
+            float *dp = dst + static_cast<size_t>(c) * dstPlane;
+            for (int y = 0; y < dstSize; ++y) {
+                const int sy = clampInt(cropY + y, 0, srcSize - 1);
+                const float *sr = sp + static_cast<size_t>(sy) * static_cast<size_t>(srcSize);
+                float *dr = dp + static_cast<size_t>(y) * static_cast<size_t>(dstSize);
+                for (int x = 0; x < dstSize; ++x) {
+                    const int sx = clampInt(cropX + x, 0, srcSize - 1);
+                    dr[x] = clamp01(sr[sx]);
+                }
+            }
+        }
+        return JNI_TRUE;
+    }
+
+    const int extH = dstSize + 2 * radius;
+    std::vector<float> hTmp(static_cast<size_t>(extH) * static_cast<size_t>(dstSize));
+    for (int c = 0; c < 3; ++c) {
+        const float *sp = src + static_cast<size_t>(c) * srcPlane;
+        float *dp = dst + static_cast<size_t>(c) * dstPlane;
+        for (int ey = 0; ey < extH; ++ey) {
+            const int sy = clampInt(cropY + ey - radius, 0, srcSize - 1);
+            const float *sr = sp + static_cast<size_t>(sy) * static_cast<size_t>(srcSize);
+            float *hr = hTmp.data() + static_cast<size_t>(ey) * static_cast<size_t>(dstSize);
+            for (int x = 0; x < dstSize; ++x) {
+                float acc = 0.0f;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sx = clampInt(cropX + x + k, 0, srcSize - 1);
+                    acc += kernel[static_cast<size_t>(k + radius)] * clamp01(sr[sx]);
+                }
+                hr[x] = acc;
+            }
+        }
+        for (int y = 0; y < dstSize; ++y) {
+            float *dr = dp + static_cast<size_t>(y) * static_cast<size_t>(dstSize);
+            for (int x = 0; x < dstSize; ++x) {
+                float acc = 0.0f;
+                for (int k = -radius; k <= radius; ++k) {
+                    const float *hr = hTmp.data() + static_cast<size_t>(y + radius + k) * static_cast<size_t>(dstSize);
+                    acc += kernel[static_cast<size_t>(k + radius)] * hr[x];
+                }
+                dr[x] = clamp01(acc);
+            }
+        }
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlurBitmapRegion(
+        JNIEnv *env,
+        jclass,
+        jobject bitmap,
+        jint rectX,
+        jint rectY,
+        jint rectW,
+        jint rectH,
+        jfloat sigma) {
+    if (bitmap == nullptr) {
+        return JNI_FALSE;
+    }
+    if (sigma <= 0.05f || rectW <= 0 || rectH <= 0) {
+        return JNI_TRUE;
+    }
+    AndroidBitmapInfo info{};
+    void *pixels = nullptr;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width == 0 || info.height == 0 ||
+        AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        pixels == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const int imgW = static_cast<int>(info.width);
+    const int imgH = static_cast<int>(info.height);
+    const uint32_t stride = info.stride;
+    const int x0 = clampInt(rectX, 0, imgW);
+    const int y0 = clampInt(rectY, 0, imgH);
+    const int x1 = clampInt(rectX + rectW, x0, imgW);
+    const int y1 = clampInt(rectY + rectH, y0, imgH);
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    if (rw <= 0 || rh <= 0) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return JNI_TRUE;
+    }
+
+    std::vector<float> kernel;
+    const int radius = buildGaussianKernel1D(sigma, &kernel);
+    const int ringRows = 2 * radius + 1;
+    const int extW = rw + 2 * radius;
+    const int rowFloats = rw * 3;
+    std::vector<int> clampedX(static_cast<size_t>(extW));
+    for (int i = 0; i < extW; ++i) {
+        clampedX[static_cast<size_t>(i)] = clampInt(x0 - radius + i, 0, imgW - 1);
+    }
+    std::vector<float> srcRowF(static_cast<size_t>(extW) * 3U, 0.0f);
+    std::vector<float> hRing(static_cast<size_t>(ringRows) * static_cast<size_t>(rowFloats), 0.0f);
+    std::vector<float> vAcc(static_cast<size_t>(rowFloats), 0.0f);
+    std::vector<const float *> ringPtrs(static_cast<size_t>(ringRows), nullptr);
+    auto *base = static_cast<uint8_t *>(pixels);
+
+    auto computeHRow = [&](int srcY, float *dstHRow) {
+        const int cy = clampInt(srcY, 0, imgH - 1);
+        const uint8_t *row = base + static_cast<size_t>(cy) * stride;
+        for (int i = 0; i < extW; ++i) {
+            const uint8_t *p = row + static_cast<size_t>(clampedX[static_cast<size_t>(i)]) * 4U;
+            srcRowF[static_cast<size_t>(i) * 3U + 0U] = static_cast<float>(p[0]);
+            srcRowF[static_cast<size_t>(i) * 3U + 1U] = static_cast<float>(p[1]);
+            srcRowF[static_cast<size_t>(i) * 3U + 2U] = static_cast<float>(p[2]);
+        }
+        const float w0 = kernel[0];
+        const float *s0 = srcRowF.data();
+        for (int j = 0; j < rowFloats; ++j) {
+            dstHRow[j] = w0 * s0[j];
+        }
+        for (int k = 1; k < ringRows; ++k) {
+            const float wk = kernel[static_cast<size_t>(k)];
+            const float *sk = srcRowF.data() + static_cast<size_t>(k) * 3U;
+            for (int j = 0; j < rowFloats; ++j) {
+                dstHRow[j] += wk * sk[j];
+            }
+        }
+    };
+
+    for (int y = y0 - radius; y < y0 + radius; ++y) {
+        const int slot = ((y - (y0 - radius)) % ringRows + ringRows) % ringRows;
+        computeHRow(y, hRing.data() + static_cast<size_t>(slot) * static_cast<size_t>(rowFloats));
+    }
+
+    for (int y = y0; y < y1; ++y) {
+        const int nextY = y + radius;
+        const int nextSlot = ((nextY - (y0 - radius)) % ringRows + ringRows) % ringRows;
+        computeHRow(nextY, hRing.data() + static_cast<size_t>(nextSlot) * static_cast<size_t>(rowFloats));
+
+        for (int k = -radius; k <= radius; ++k) {
+            const int slot = (((y + k) - (y0 - radius)) % ringRows + ringRows) % ringRows;
+            ringPtrs[static_cast<size_t>(k + radius)] =
+                    hRing.data() + static_cast<size_t>(slot) * static_cast<size_t>(rowFloats);
+        }
+        const float w0 = kernel[0];
+        const float *r0 = ringPtrs[0];
+        for (int j = 0; j < rowFloats; ++j) {
+            vAcc[j] = w0 * r0[j];
+        }
+        for (int k = 1; k < ringRows; ++k) {
+            const float wk = kernel[static_cast<size_t>(k)];
+            const float *rk = ringPtrs[static_cast<size_t>(k)];
+            for (int j = 0; j < rowFloats; ++j) {
+                vAcc[j] += wk * rk[j];
+            }
+        }
+
+        uint8_t *outRow = base + static_cast<size_t>(y) * stride + static_cast<size_t>(x0) * 4U;
+        for (int i = 0; i < rw; ++i) {
+            uint8_t *px = outRow + static_cast<size_t>(i) * 4U;
+            const int aMax = static_cast<int>(px[3]);
+            px[0] = static_cast<uint8_t>(clampInt(static_cast<int>(vAcc[static_cast<size_t>(i) * 3U + 0U] + 0.5f), 0, aMax));
+            px[1] = static_cast<uint8_t>(clampInt(static_cast<int>(vAcc[static_cast<size_t>(i) * 3U + 1U] + 0.5f), 0, aMax));
+            px[2] = static_cast<uint8_t>(clampInt(static_cast<int>(vAcc[static_cast<size_t>(i) * 3U + 2U] + 0.5f), 0, aMax));
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jobject dstBitmap,
+        jint rectX,
+        jint rectY,
+        jint rectW,
+        jint rectH,
+        jfloat flatGamma,
+        jfloat usmAmount,
+        jfloat usmSigma,
+        jboolean hasAlpha,
+        jbyteArray maskBlocks,
+        jint maskBw,
+        jint maskBh,
+        jint blockOutSize) {
+    if (srcBitmap == nullptr || dstBitmap == nullptr) {
+        return JNI_FALSE;
+    }
+    if (rectW <= 0 || rectH <= 0 || (flatGamma >= 0.999f && usmAmount <= 0.001f)) {
+        return JNI_TRUE;
+    }
+
+    BlockMaskSampler mask{};
+    if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo srcInfo{};
+    AndroidBitmapInfo dstInfo{};
+    void *srcPixels = nullptr;
+    void *dstPixels = nullptr;
+    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        srcInfo.width == 0 || srcInfo.height == 0 ||
+        dstInfo.width == 0 || dstInfo.height == 0) {
+        return JNI_FALSE;
+    }
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        srcPixels == nullptr) {
+        return JNI_FALSE;
+    }
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstPixels == nullptr) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+
+    const int srcW = static_cast<int>(srcInfo.width);
+    const int srcH = static_cast<int>(srcInfo.height);
+    const int dstW = static_cast<int>(dstInfo.width);
+    const int dstH = static_cast<int>(dstInfo.height);
+    const uint32_t srcStride = srcInfo.stride;
+    const uint32_t dstStride = dstInfo.stride;
+    const int scale = std::max(1, dstW / std::max(1, srcW));
+
+    const int x0 = clampInt(rectX, 0, dstW);
+    const int y0 = clampInt(rectY, 0, dstH);
+    const int x1 = clampInt(rectX + rectW, x0, dstW);
+    const int y1 = clampInt(rectY + rectH, y0, dstH);
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    if (rw <= 0 || rh <= 0) {
+        AndroidBitmap_unlockPixels(env, dstBitmap);
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_TRUE;
+    }
+
+    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
+    auto *dstBase = static_cast<uint8_t *>(dstPixels);
+    const bool alphaGuard = (hasAlpha == JNI_TRUE);
+    const float invScaleX = static_cast<float>(srcW) / static_cast<float>(dstW);
+    const float invScaleY = static_cast<float>(srcH) / static_cast<float>(dstH);
+
+    // 1) Preload unpremultiplied source RGB + 3x3 dilated Sobel edge weight map on the needed source window.
+    const bool doUsm = usmAmount > 0.001f && usmSigma > 0.05f;
+    std::vector<float> usmKernel;
+    const int blurR = doUsm ? buildGaussianKernel1D(usmSigma, &usmKernel) : 0;
+    const int clampR = doUsm ? clampInt(scale, 2, 6) : 0;
+    const int padR = std::max(blurR, clampR);
+    const int extW = rw + 2 * padR;
+    const int ringRows = 2 * padR + 1;
+    const float cleanGamma = clamp01(flatGamma);
+
+    const int sx0 = clampInt((x0 - padR) / scale - 4, 0, srcW - 1);
+    const int sy0 = clampInt((y0 - padR) / scale - 4, 0, srcH - 1);
+    const int sx1 = clampInt((x1 + padR + scale - 1) / scale + 4, sx0 + 1, srcW);
+    const int sy1 = clampInt((y1 + padR + scale - 1) / scale + 4, sy0 + 1, srcH);
+    const int sw = sx1 - sx0;
+    const int sh = sy1 - sy0;
+
+    std::vector<float> srcRgb(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 3U, 0.0f);
+    std::vector<float> srcLuma(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0.0f);
+    std::vector<uint8_t> srcOpaque(static_cast<size_t>(sw) * static_cast<size_t>(sh), 1U);
+    for (int j = 0; j < sh; ++j) {
+        const uint8_t *row = srcBase + static_cast<size_t>(sy0 + j) * srcStride;
+        float *rgbOut = srcRgb.data() + static_cast<size_t>(j) * static_cast<size_t>(sw) * 3U;
+        for (int i = 0; i < sw; ++i) {
+            const uint8_t *p = row + static_cast<size_t>(sx0 + i) * 4U;
+            float r = static_cast<float>(p[0]);
+            float g = static_cast<float>(p[1]);
+            float b = static_cast<float>(p[2]);
+            const uint8_t a = p[3];
+            if (alphaGuard) {
+                srcOpaque[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] =
+                        (a >= 240U) ? 1U : 0U;
+                if (a == 0U) {
+                    r = 0.0f;
+                    g = 0.0f;
+                    b = 0.0f;
+                } else if (a < 255U) {
+                    const float invA = 255.0f / static_cast<float>(a);
+                    r = std::min(255.0f, r * invA);
+                    g = std::min(255.0f, g * invA);
+                    b = std::min(255.0f, b * invA);
+                }
+            }
+            rgbOut[static_cast<size_t>(i) * 3U + 0U] = r;
+            rgbOut[static_cast<size_t>(i) * 3U + 1U] = g;
+            rgbOut[static_cast<size_t>(i) * 3U + 2U] = b;
+            srcLuma[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] =
+                    0.299f * r + 0.587f * g + 0.114f * b;
+        }
+    }
+
+    std::vector<float> edgeRaw(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0.0f);
+    for (int j = 0; j < sh; ++j) {
+        const int jm1 = std::max(0, j - 1);
+        const int jp1 = std::min(sh - 1, j + 1);
+        for (int i = 0; i < sw; ++i) {
+            const int im1 = std::max(0, i - 1);
+            const int ip1 = std::min(sw - 1, i + 1);
+            if (alphaGuard) {
+                const uint8_t allOpaque =
+                        srcOpaque[jm1 * sw + im1] & srcOpaque[jm1 * sw + i] & srcOpaque[jm1 * sw + ip1] &
+                        srcOpaque[j * sw + im1] & srcOpaque[j * sw + i] & srcOpaque[j * sw + ip1] &
+                        srcOpaque[jp1 * sw + im1] & srcOpaque[jp1 * sw + i] & srcOpaque[jp1 * sw + ip1];
+                if (allOpaque == 0U) {
+                    edgeRaw[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] = 0.0f;
+                    continue;
+                }
+            }
+            const float p00 = srcLuma[jm1 * sw + im1];
+            const float p10 = srcLuma[jm1 * sw + i];
+            const float p20 = srcLuma[jm1 * sw + ip1];
+            const float p01 = srcLuma[j * sw + im1];
+            const float p21 = srcLuma[j * sw + ip1];
+            const float p02 = srcLuma[jp1 * sw + im1];
+            const float p12 = srcLuma[jp1 * sw + i];
+            const float p22 = srcLuma[jp1 * sw + ip1];
+            const float gx = (-p00 + p20) + 2.0f * (-p01 + p21) + (-p02 + p22);
+            const float gy = (-p00 - 2.0f * p10 - p20) + (p02 + 2.0f * p12 + p22);
+            const float grad = 0.25f * std::sqrt(gx * gx + gy * gy);
+            edgeRaw[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] =
+                    clamp01((grad - 6.0f) * (1.0f / 18.0f));
+        }
+    }
+
+    std::vector<float> edgeDil(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0.0f);
+    for (int j = 0; j < sh; ++j) {
+        const int jm1 = std::max(0, j - 1);
+        const int jp1 = std::min(sh - 1, j + 1);
+        for (int i = 0; i < sw; ++i) {
+            const int im1 = std::max(0, i - 1);
+            const int ip1 = std::min(sw - 1, i + 1);
+            float mx = 0.0f;
+            for (int yy = jm1; yy <= jp1; ++yy) {
+                for (int xx = im1; xx <= ip1; ++xx) {
+                    mx = std::max(mx, edgeRaw[static_cast<size_t>(yy) * static_cast<size_t>(sw) + static_cast<size_t>(xx)]);
+                }
+            }
+            edgeDil[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] = mx;
+        }
+    }
+
+    // 2) Precompute horizontal lookup tables once for extW and rw (eliminates per-pixel std::floor / cubic / sdiv).
+    std::vector<int> extDstX(static_cast<size_t>(extW));
+    std::vector<int> extEdgeIx(static_cast<size_t>(extW));
+    std::vector<int> extEdgeIx1(static_cast<size_t>(extW));
+    std::vector<float> extEdgeWx(static_cast<size_t>(extW));
+    std::vector<int> extNearSx(static_cast<size_t>(extW));
+    std::vector<int> bicOff0(static_cast<size_t>(extW));
+    std::vector<int> bicOff1(static_cast<size_t>(extW));
+    std::vector<int> bicOff2(static_cast<size_t>(extW));
+    std::vector<int> bicOff3(static_cast<size_t>(extW));
+    std::vector<float> bicWx(static_cast<size_t>(extW) * 4U);
+
+    for (int i = 0; i < extW; ++i) {
+        const int gx = clampInt(x0 - padR + i, 0, dstW - 1);
+        extDstX[static_cast<size_t>(i)] = gx;
+        const float fx = std::max(0.0f, std::min(static_cast<float>(srcW - 1),
+                                                 (static_cast<float>(gx) + 0.5f) * invScaleX - 0.5f));
+        const float lx = std::max(0.0f, std::min(static_cast<float>(sw - 1), fx - static_cast<float>(sx0)));
+        const int ix = static_cast<int>(lx);
+        extEdgeIx[static_cast<size_t>(i)] = ix;
+        extEdgeIx1[static_cast<size_t>(i)] = std::min(ix + 1, sw - 1);
+        extEdgeWx[static_cast<size_t>(i)] = lx - static_cast<float>(ix);
+        extNearSx[static_cast<size_t>(i)] = clampInt(static_cast<int>(fx + 0.5f) - sx0, 0, sw - 1);
+
+        const int bix = static_cast<int>(std::floor(fx));
+        const float btx = fx - static_cast<float>(bix);
+        const float t2 = btx * btx;
+        const float t3 = t2 * btx;
+        bicWx[static_cast<size_t>(i) * 4U + 0U] = -0.5f * t3 + t2 - 0.5f * btx;
+        bicWx[static_cast<size_t>(i) * 4U + 1U] = 1.5f * t3 - 2.5f * t2 + 1.0f;
+        bicWx[static_cast<size_t>(i) * 4U + 2U] = -1.5f * t3 + 2.0f * t2 + 0.5f * btx;
+        bicWx[static_cast<size_t>(i) * 4U + 3U] = 0.5f * t3 - 0.5f * t2;
+        bicOff0[static_cast<size_t>(i)] = clampInt(bix - 1 - sx0, 0, sw - 1) * 3;
+        bicOff1[static_cast<size_t>(i)] = clampInt(bix + 0 - sx0, 0, sw - 1) * 3;
+        bicOff2[static_cast<size_t>(i)] = clampInt(bix + 1 - sx0, 0, sw - 1) * 3;
+        bicOff3[static_cast<size_t>(i)] = clampInt(bix + 2 - sx0, 0, sw - 1) * 3;
+    }
+
+    std::vector<int> maskBx0(mask.enabled ? static_cast<size_t>(rw) : 1U, 0);
+    std::vector<int> maskBx1(mask.enabled ? static_cast<size_t>(rw) : 1U, 0);
+    std::vector<float> maskWx(mask.enabled ? static_cast<size_t>(rw) : 1U, 0.0f);
+    int maskMinBx = 0;
+    int maskMaxBx = -1;
+    if (mask.enabled) {
+        maskMinBx = mask.bw - 1;
+        maskMaxBx = 0;
+        for (int i = 0; i < rw; ++i) {
+            const float fx = (static_cast<float>(x0 + i) + 0.5f) * mask.invBlock - 0.5f;
+            const int ix = static_cast<int>(std::floor(fx));
+            const int b0 = clampInt(ix, 0, mask.bw - 1);
+            const int b1 = clampInt(ix + 1, 0, mask.bw - 1);
+            maskBx0[static_cast<size_t>(i)] = b0;
+            maskBx1[static_cast<size_t>(i)] = b1;
+            maskWx[static_cast<size_t>(i)] = fx - static_cast<float>(ix);
+            maskMinBx = std::min(maskMinBx, b0);
+            maskMaxBx = std::max(maskMaxBx, b1);
+        }
+    }
+
+    const int srcRowFloats = sw * 3;
+    std::vector<float> vBicRow(static_cast<size_t>(srcRowFloats), 0.0f);
+    std::vector<float> edgeRow1D(static_cast<size_t>(sw), 0.0f);
+    std::vector<float> fusedRing(static_cast<size_t>(ringRows) * static_cast<size_t>(extW) * 3U, 0.0f);
+    std::vector<float> fLumaRow(doUsm ? static_cast<size_t>(extW) : 1U, 0.0f);
+    std::vector<float> hBlurRing(doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U, 0.0f);
+    std::vector<float> hMinRing(doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U, 0.0f);
+    std::vector<float> hMaxRing(doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U, 0.0f);
+    std::vector<float> vBlur(doUsm ? static_cast<size_t>(rw) : 1U, 0.0f);
+    std::vector<float> vMin(doUsm ? static_cast<size_t>(rw) : 1U, 0.0f);
+    std::vector<float> vMax(doUsm ? static_cast<size_t>(rw) : 1U, 0.0f);
+    std::vector<const float *> blurPtrs(static_cast<size_t>(2 * blurR + 1), nullptr);
+    std::vector<const float *> minPtrs(static_cast<size_t>(2 * clampR + 1), nullptr);
+    std::vector<const float *> maxPtrs(static_cast<size_t>(2 * clampR + 1), nullptr);
+
+    auto prepareRingRow = [&](int dstYGlobal, int slot) {
+        const int cy = clampInt(dstYGlobal, 0, dstH - 1);
+        const uint8_t *dRow = dstBase + static_cast<size_t>(cy) * dstStride;
+        const float fy = std::max(0.0f, std::min(static_cast<float>(srcH - 1),
+                                                 (static_cast<float>(cy) + 0.5f) * invScaleY - 0.5f));
+        const float ly = std::max(0.0f, std::min(static_cast<float>(sh - 1), fy - static_cast<float>(sy0)));
+        const int eiy = static_cast<int>(ly);
+        const int eiy1 = std::min(eiy + 1, sh - 1);
+        const float ewy = ly - static_cast<float>(eiy);
+        const float oneMinusEwy = 1.0f - ewy;
+        const float *eRow0 = edgeDil.data() + static_cast<size_t>(eiy) * static_cast<size_t>(sw);
+        const float *eRow1 = edgeDil.data() + static_cast<size_t>(eiy1) * static_cast<size_t>(sw);
+        for (int s = 0; s < sw; ++s) {
+            edgeRow1D[static_cast<size_t>(s)] = oneMinusEwy * eRow0[s] + ewy * eRow1[s];
+        }
+
+        if (cleanGamma < 0.999f) {
+            const int biy = static_cast<int>(std::floor(fy));
+            const float bty = fy - static_cast<float>(biy);
+            const float t2 = bty * bty;
+            const float t3 = t2 * bty;
+            const float wy0 = -0.5f * t3 + t2 - 0.5f * bty;
+            const float wy1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
+            const float wy2 = -1.5f * t3 + 2.0f * t2 + 0.5f * bty;
+            const float wy3 = 0.5f * t3 - 0.5f * t2;
+            const float * __restrict sr0 = srcRgb.data() + static_cast<size_t>(clampInt(biy - 1 - sy0, 0, sh - 1)) * static_cast<size_t>(srcRowFloats);
+            const float * __restrict sr1 = srcRgb.data() + static_cast<size_t>(clampInt(biy + 0 - sy0, 0, sh - 1)) * static_cast<size_t>(srcRowFloats);
+            const float * __restrict sr2 = srcRgb.data() + static_cast<size_t>(clampInt(biy + 1 - sy0, 0, sh - 1)) * static_cast<size_t>(srcRowFloats);
+            const float * __restrict sr3 = srcRgb.data() + static_cast<size_t>(clampInt(biy + 2 - sy0, 0, sh - 1)) * static_cast<size_t>(srcRowFloats);
+            float * __restrict vb = vBicRow.data();
+            for (int j = 0; j < srcRowFloats; ++j) {
+                vb[j] = wy0 * sr0[j] + wy1 * sr1[j] + wy2 * sr2[j] + wy3 * sr3[j];
+            }
+        }
+
+        const int syNear = clampInt(static_cast<int>(fy + 0.5f) - sy0, 0, sh - 1);
+        const uint8_t *opaqueRow = srcOpaque.data() + static_cast<size_t>(syNear) * static_cast<size_t>(sw);
+        float * __restrict fRow = fusedRing.data() + static_cast<size_t>(slot) * static_cast<size_t>(extW) * 3U;
+        float * __restrict fLum = fLumaRow.data();
+
+        for (int i = 0; i < extW; ++i) {
+            const uint8_t *dp = dRow + static_cast<size_t>(extDstX[static_cast<size_t>(i)]) * 4U;
+            float srR = static_cast<float>(dp[0]);
+            float srG = static_cast<float>(dp[1]);
+            float srB = static_cast<float>(dp[2]);
+            const uint8_t da = dp[3];
+            if (!(alphaGuard && da < 240U) && cleanGamma < 0.999f) {
+                const float e0 = edgeRow1D[static_cast<size_t>(extEdgeIx[static_cast<size_t>(i)])];
+                const float e1 = edgeRow1D[static_cast<size_t>(extEdgeIx1[static_cast<size_t>(i)])];
+                const float e = e0 + (e1 - e0) * extEdgeWx[static_cast<size_t>(i)];
+                if (e < 0.999f && (!alphaGuard || opaqueRow[extNearSx[static_cast<size_t>(i)]] != 0U)) {
+                    const float *bw = bicWx.data() + static_cast<size_t>(i) * 4U;
+                    const float *c0 = vBicRow.data() + bicOff0[static_cast<size_t>(i)];
+                    const float *c1 = vBicRow.data() + bicOff1[static_cast<size_t>(i)];
+                    const float *c2 = vBicRow.data() + bicOff2[static_cast<size_t>(i)];
+                    const float *c3 = vBicRow.data() + bicOff3[static_cast<size_t>(i)];
+                    const float bicR = std::max(0.0f, std::min(255.0f, bw[0] * c0[0] + bw[1] * c1[0] + bw[2] * c2[0] + bw[3] * c3[0]));
+                    const float bicG = std::max(0.0f, std::min(255.0f, bw[0] * c0[1] + bw[1] * c1[1] + bw[2] * c2[1] + bw[3] * c3[1]));
+                    const float bicB = std::max(0.0f, std::min(255.0f, bw[0] * c0[2] + bw[1] * c1[2] + bw[2] * c2[2] + bw[3] * c3[2]));
+                    const float wSr = e + (1.0f - e) * cleanGamma;
+                    const float wBic = 1.0f - wSr;
+                    srR = wSr * srR + wBic * bicR;
+                    srG = wSr * srG + wBic * bicG;
+                    srB = wSr * srB + wBic * bicB;
+                }
+            }
+            fRow[static_cast<size_t>(i) * 3U + 0U] = srR;
+            fRow[static_cast<size_t>(i) * 3U + 1U] = srG;
+            fRow[static_cast<size_t>(i) * 3U + 2U] = srB;
+            if (doUsm) {
+                fLum[i] = 0.299f * srR + 0.587f * srG + 0.114f * srB;
+            }
+        }
+
+        if (doUsm) {
+            float * __restrict hb = hBlurRing.data() + static_cast<size_t>(slot) * static_cast<size_t>(rw);
+            float * __restrict hmn = hMinRing.data() + static_cast<size_t>(slot) * static_cast<size_t>(rw);
+            float * __restrict hmx = hMaxRing.data() + static_cast<size_t>(slot) * static_cast<size_t>(rw);
+            const float * __restrict centerLum = fLum + padR;
+            const float wc = usmKernel[static_cast<size_t>(blurR)];
+            const int clampTaps = 2 * clampR + 1;
+            const float * __restrict cs0 = fLum + (padR - clampR);
+
+#if SR_USE_NEON
+            int x = 0;
+            for (; x + 4 <= rw; x += 4) {
+                float32x4_t acc = vmulq_n_f32(vld1q_f32(centerLum + x), wc);
+                for (int r = 1; r <= blurR; ++r) {
+                    const float wr = usmKernel[static_cast<size_t>(blurR + r)];
+                    const float32x4_t sPair = vaddq_f32(vld1q_f32(centerLum + x - r), vld1q_f32(centerLum + x + r));
+                    acc = vfmaq_n_f32(acc, sPair, wr);
+                }
+                vst1q_f32(hb + x, acc);
+
+                float32x4_t mn = vld1q_f32(cs0 + x);
+                float32x4_t mx = mn;
+                for (int k = 1; k < clampTaps; ++k) {
+                    const float32x4_t v = vld1q_f32(cs0 + x + k);
+                    mn = vminq_f32(mn, v);
+                    mx = vmaxq_f32(mx, v);
+                }
+                vst1q_f32(hmn + x, mn);
+                vst1q_f32(hmx + x, mx);
+            }
+            for (; x < rw; ++x) {
+                float acc = wc * centerLum[x];
+                for (int r = 1; r <= blurR; ++r) {
+                    acc += usmKernel[static_cast<size_t>(blurR + r)] * (centerLum[x - r] + centerLum[x + r]);
+                }
+                hb[x] = acc;
+                float mn = cs0[x];
+                float mx = mn;
+                for (int k = 1; k < clampTaps; ++k) {
+                    const float v = cs0[x + k];
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                }
+                hmn[x] = mn;
+                hmx[x] = mx;
+            }
+#else
+            for (int x = 0; x < rw; ++x) {
+                float acc = wc * centerLum[x];
+                for (int r = 1; r <= blurR; ++r) {
+                    acc += usmKernel[static_cast<size_t>(blurR + r)] * (centerLum[x - r] + centerLum[x + r]);
+                }
+                hb[x] = acc;
+                float mn = cs0[x];
+                float mx = mn;
+                for (int k = 1; k < clampTaps; ++k) {
+                    const float v = cs0[x + k];
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                }
+                hmn[x] = mn;
+                hmx[x] = mx;
+            }
+#endif
+        }
+    };
+
+    for (int y = y0 - padR; y < y0 + padR; ++y) {
+        const int slot = ((y - (y0 - padR)) % ringRows + ringRows) % ringRows;
+        prepareRingRow(y, slot);
+    }
+
+    for (int y = y0; y < y1; ++y) {
+        const int nextY = y + padR;
+        const int nextSlot = ((nextY - (y0 - padR)) % ringRows + ringRows) % ringRows;
+        prepareRingRow(nextY, nextSlot);
+
+        const BlockMaskSampler::RowState maskRow = mask.prepareRow(y);
+        if (mask.enabled) {
+            uint8_t rowAny = 0U;
+            for (int bx = maskMinBx; bx <= maskMaxBx; ++bx) {
+                rowAny |= (maskRow.r0[bx] | maskRow.r1[bx]);
+                if (rowAny != 0U) break;
+            }
+            if (rowAny == 0U) {
+                continue;
+            }
+        }
+
+        const int cSlot = ((y - (y0 - padR)) % ringRows + ringRows) % ringRows;
+        const float * __restrict cFused =
+                fusedRing.data() + (static_cast<size_t>(cSlot) * static_cast<size_t>(extW) + static_cast<size_t>(padR)) * 3U;
+
+        const float fy = std::max(0.0f, std::min(static_cast<float>(srcH - 1),
+                                                 (static_cast<float>(y) + 0.5f) * invScaleY - 0.5f));
+        const float ly = std::max(0.0f, std::min(static_cast<float>(sh - 1), fy - static_cast<float>(sy0)));
+        const int eiy = static_cast<int>(ly);
+        const int eiy1 = std::min(eiy + 1, sh - 1);
+        const float ewy = ly - static_cast<float>(eiy);
+        const float oneMinusEwy = 1.0f - ewy;
+        const float *eRow0 = edgeDil.data() + static_cast<size_t>(eiy) * static_cast<size_t>(sw);
+        const float *eRow1 = edgeDil.data() + static_cast<size_t>(eiy1) * static_cast<size_t>(sw);
+        for (int s = 0; s < sw; ++s) {
+            edgeRow1D[static_cast<size_t>(s)] = oneMinusEwy * eRow0[s] + ewy * eRow1[s];
+        }
+
+        if (doUsm) {
+            const int blurTaps = 2 * blurR + 1;
+            for (int k = 0; k < blurTaps; ++k) {
+                const int s = (((y - blurR + k) - (y0 - padR)) % ringRows + ringRows) % ringRows;
+                blurPtrs[static_cast<size_t>(k)] = hBlurRing.data() + static_cast<size_t>(s) * static_cast<size_t>(rw);
+            }
+            const int clampTaps = 2 * clampR + 1;
+            for (int k = 0; k < clampTaps; ++k) {
+                const int s = (((y - clampR + k) - (y0 - padR)) % ringRows + ringRows) % ringRows;
+                minPtrs[static_cast<size_t>(k)] = hMinRing.data() + static_cast<size_t>(s) * static_cast<size_t>(rw);
+                maxPtrs[static_cast<size_t>(k)] = hMaxRing.data() + static_cast<size_t>(s) * static_cast<size_t>(rw);
+            }
+            float * __restrict vb = vBlur.data();
+            float * __restrict vmn = vMin.data();
+            float * __restrict vmx = vMax.data();
+            const float wc = usmKernel[static_cast<size_t>(blurR)];
+            const float * __restrict bpCenter = blurPtrs[static_cast<size_t>(blurR)];
+
+#if SR_USE_NEON
+            int x = 0;
+            for (; x + 4 <= rw; x += 4) {
+                float32x4_t acc = vmulq_n_f32(vld1q_f32(bpCenter + x), wc);
+                for (int r = 1; r <= blurR; ++r) {
+                    const float wr = usmKernel[static_cast<size_t>(blurR + r)];
+                    const float32x4_t sPair = vaddq_f32(
+                            vld1q_f32(blurPtrs[static_cast<size_t>(blurR - r)] + x),
+                            vld1q_f32(blurPtrs[static_cast<size_t>(blurR + r)] + x));
+                    acc = vfmaq_n_f32(acc, sPair, wr);
+                }
+                vst1q_f32(vb + x, acc);
+
+                float32x4_t mn = vld1q_f32(minPtrs[0] + x);
+                float32x4_t mx = vld1q_f32(maxPtrs[0] + x);
+                for (int k = 1; k < clampTaps; ++k) {
+                    mn = vminq_f32(mn, vld1q_f32(minPtrs[static_cast<size_t>(k)] + x));
+                    mx = vmaxq_f32(mx, vld1q_f32(maxPtrs[static_cast<size_t>(k)] + x));
+                }
+                vst1q_f32(vmn + x, mn);
+                vst1q_f32(vmx + x, mx);
+            }
+            for (; x < rw; ++x) {
+                float acc = wc * bpCenter[x];
+                for (int r = 1; r <= blurR; ++r) {
+                    acc += usmKernel[static_cast<size_t>(blurR + r)] *
+                           (blurPtrs[static_cast<size_t>(blurR - r)][x] + blurPtrs[static_cast<size_t>(blurR + r)][x]);
+                }
+                vb[x] = acc;
+                float mn = minPtrs[0][x];
+                float mx = maxPtrs[0][x];
+                for (int k = 1; k < clampTaps; ++k) {
+                    mn = std::min(mn, minPtrs[static_cast<size_t>(k)][x]);
+                    mx = std::max(mx, maxPtrs[static_cast<size_t>(k)][x]);
+                }
+                vmn[x] = mn;
+                vmx[x] = mx;
+            }
+#else
+            for (int x = 0; x < rw; ++x) {
+                float acc = wc * bpCenter[x];
+                for (int r = 1; r <= blurR; ++r) {
+                    acc += usmKernel[static_cast<size_t>(blurR + r)] *
+                           (blurPtrs[static_cast<size_t>(blurR - r)][x] + blurPtrs[static_cast<size_t>(blurR + r)][x]);
+                }
+                vb[x] = acc;
+                float mn = minPtrs[0][x];
+                float mx = maxPtrs[0][x];
+                for (int k = 1; k < clampTaps; ++k) {
+                    mn = std::min(mn, minPtrs[static_cast<size_t>(k)][x]);
+                    mx = std::max(mx, maxPtrs[static_cast<size_t>(k)][x]);
+                }
+                vmn[x] = mn;
+                vmx[x] = mx;
+            }
+#endif
+        }
+
+        uint8_t *outRow = dstBase + static_cast<size_t>(y) * dstStride + static_cast<size_t>(x0) * 4U;
+        for (int i = 0; i < rw; ++i) {
+            float m = 1.0f;
+            if (mask.enabled) {
+                const int bx0 = maskBx0[static_cast<size_t>(i)];
+                const int bx1 = maskBx1[static_cast<size_t>(i)];
+                const uint8_t m00 = maskRow.r0[bx0];
+                const uint8_t m10 = maskRow.r0[bx1];
+                const uint8_t m01 = maskRow.r1[bx0];
+                const uint8_t m11 = maskRow.r1[bx1];
+                if ((m00 | m10 | m01 | m11) == 0U) {
+                    continue;
+                }
+                if (!((m00 != 0U) && (m10 != 0U) && (m01 != 0U) && (m11 != 0U))) {
+                    const float wx = maskWx[static_cast<size_t>(i)];
+                    const float f00 = m00 != 0U ? 1.0f : 0.0f;
+                    const float f10 = m10 != 0U ? 1.0f : 0.0f;
+                    const float f01 = m01 != 0U ? 1.0f : 0.0f;
+                    const float f11 = m11 != 0U ? 1.0f : 0.0f;
+                    const float top = f00 + (f10 - f00) * wx;
+                    const float bot = f01 + (f11 - f01) * wx;
+                    m = clamp01(top + (bot - top) * maskRow.wy);
+                    if (m <= 0.0f) continue;
+                }
+            }
+
+            uint8_t *px = outRow + static_cast<size_t>(i) * 4U;
+            const uint8_t da = px[3];
+            if (alphaGuard && da < 240U) {
+                continue;
+            }
+            const size_t off3 = static_cast<size_t>(i) * 3U;
+            float postR = cFused[off3 + 0U];
+            float postG = cFused[off3 + 1U];
+            float postB = cFused[off3 + 2U];
+
+            if (doUsm) {
+                const size_t ei = static_cast<size_t>(i + padR);
+                const float e0 = edgeRow1D[static_cast<size_t>(extEdgeIx[ei])];
+                const float e1 = edgeRow1D[static_cast<size_t>(extEdgeIx1[ei])];
+                const float e = e0 + (e1 - e0) * extEdgeWx[ei];
+                if (e > 0.001f) {
+                    const float yCur = 0.299f * postR + 0.587f * postG + 0.114f * postB;
+                    const float gain = usmAmount * e;
+                    const float ySharp = std::max(
+                            vMin[static_cast<size_t>(i)],
+                            std::min(vMax[static_cast<size_t>(i)], yCur + gain * (yCur - vBlur[static_cast<size_t>(i)])));
+                    const float dY = ySharp - yCur;
+                    postR = std::max(0.0f, std::min(255.0f, postR + dY));
+                    postG = std::max(0.0f, std::min(255.0f, postG + dY));
+                    postB = std::max(0.0f, std::min(255.0f, postB + dY));
+                }
+            }
+
+            const int aMax = static_cast<int>(da);
+            if (m >= 0.9999f) {
+                px[0] = static_cast<uint8_t>(clampInt(static_cast<int>(postR + 0.5f), 0, aMax));
+                px[1] = static_cast<uint8_t>(clampInt(static_cast<int>(postG + 0.5f), 0, aMax));
+                px[2] = static_cast<uint8_t>(clampInt(static_cast<int>(postB + 0.5f), 0, aMax));
+            } else {
+                const float oneMinusM = 1.0f - m;
+                px[0] = static_cast<uint8_t>(clampInt(static_cast<int>(m * postR + oneMinusM * static_cast<float>(px[0]) + 0.5f), 0, aMax));
+                px[1] = static_cast<uint8_t>(clampInt(static_cast<int>(m * postG + oneMinusM * static_cast<float>(px[1]) + 0.5f), 0, aMax));
+                px[2] = static_cast<uint8_t>(clampInt(static_cast<int>(m * postB + oneMinusM * static_cast<float>(px[2]) + 0.5f), 0, aMax));
+            }
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    AndroidBitmap_unlockPixels(env, srcBitmap);
     return JNI_TRUE;
 }
 

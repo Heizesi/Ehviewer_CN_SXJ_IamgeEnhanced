@@ -75,6 +75,14 @@ data class TilePlan(
 
     companion object {
         const val SCALE = EnhanceConfig.FIXED_SCALE
+        const val MAX_OVERLAP_DIVISOR = 4
+
+        @JvmStatic
+        fun clampOverlapIn(tileSize: Int, overlapIn: Int): Int {
+            val effTile = tileSize.coerceAtLeast(32)
+            val clamped = overlapIn.coerceIn(4, (effTile / MAX_OVERLAP_DIVISOR).coerceAtLeast(4))
+            return (clamped - (clamped and 1)).coerceAtLeast(4)
+        }
 
         @JvmStatic
         fun blendWeight(offset: Int, overlapOut: Int): Float {
@@ -103,8 +111,7 @@ data class TilePlan(
 
             // Force even input overlap so overlapOut = scale * effOverlapIn is always even
             // and marginOut = overlapOut / 2 stays exact even for 3x.
-            val clampedOverlap = overlapIn.coerceIn(4, tileSize / 6)
-            val effOverlapIn = (clampedOverlap - (clampedOverlap and 1)).coerceAtLeast(4)
+            val effOverlapIn = clampOverlapIn(tileSize, overlapIn)
             val overlapOut = scale * effOverlapIn
             val tileOutSize = scale * tileSize
             val outW = scale * inputWidth

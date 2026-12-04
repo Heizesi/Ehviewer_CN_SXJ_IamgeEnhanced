@@ -393,6 +393,16 @@ object NativeAnimBridge {
         fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta?
     }
 
+    data class EncoderStats(
+        val encodeWorkerMs: Long = 0L,
+        val encodeWaitMs: Long = 0L,
+        val rectPixels: Long = 0L,
+        val canvasPixels: Long = 0L,
+    ) {
+        val rectAreaPercent: Double
+            get() = if (canvasPixels > 0L) (rectPixels.toDouble() * 100.0) / canvasPixels.toDouble() else 100.0
+    }
+
     interface AnimEncoderSession : Closeable {
         fun addFrame(
             frameBitmap: Bitmap,
@@ -405,6 +415,8 @@ object NativeAnimBridge {
         ): Boolean
 
         fun finish(endTimestampMs: Int): ByteArray?
+
+        fun stats(): EncoderStats = EncoderStats()
     }
 
     private class NativeAnimDecoderSession(
@@ -471,6 +483,21 @@ object NativeAnimBridge {
                 return null
             }
             return nativeAnimEncoderFinish(h, endTimestampMs)
+        }
+
+        override fun stats(): EncoderStats {
+            val h = nativeHandle
+            if (h == 0L) {
+                return EncoderStats()
+            }
+            val raw = LongArray(4)
+            nativeAnimEncoderGetStats(h, raw)
+            return EncoderStats(
+                encodeWorkerMs = raw[0] / 1000L,
+                encodeWaitMs = raw[1] / 1000L,
+                rectPixels = raw[2],
+                canvasPixels = raw[3],
+            )
         }
 
         override fun close() {
@@ -542,6 +569,9 @@ object NativeAnimBridge {
 
     @JvmStatic
     external fun nativeAnimEncoderFinish(handle: Long, endTimestampMs: Int): ByteArray?
+
+    @JvmStatic
+    external fun nativeAnimEncoderGetStats(handle: Long, outStats: LongArray)
 
     @JvmStatic
     external fun nativeAnimEncoderClose(handle: Long)
