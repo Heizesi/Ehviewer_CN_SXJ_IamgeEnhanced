@@ -34,7 +34,7 @@
 
 ## 内置模型矩阵（全 12 款打包于 APK）
 
-APK 已内置 7 大模型家族共 **12 款静态 Shape `.onnx` 模型**（均已通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape `.onnx` 模型：
+APK 已内置 7 大模型家族共 **12 款原生 FP16 静态 Shape `.onnx` 模型**（总计仅 `38.99 MiB`，均已通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape FP32 / FP16 `.onnx` 模型：
 
 | 模型家族 | 档位 / 资产 | 适用场景 | 开源协议 |
 | :--- | :--- | :--- | :--- |
@@ -43,8 +43,8 @@ APK 已内置 7 大模型家族共 **12 款静态 Shape `.onnx` 模型**（均�
 | **APISR RRDB** | 2× / 4× | 6-RRDB 网络，擅长重建手绘线稿与修复压缩伪影 | MIT |
 | **Real-ESRGAN Anime 6B** | 4×（支持端侧重采样 2×/3×） | 高画质彩色插画 / CG 细节精修 | BSD-3-Clause |
 | **AnimeJaNai HD V3 Compact** | 2× | 动漫纹理、暗部网点与细笔画保真 | CC-BY-NC-SA-4.0 |
-| **AnimeJaNai UltraCompact**（默认动图） | 2× | ~1.2 MB 轻量高速，专为多帧动图流畅超分优化 | CC-BY-NC-SA-4.0 |
-| **AnimeJaNai SuperUltraCompact** | 2× | ~0.2 MB 极致轻量，适合百帧级高频动图批处理 | CC-BY-NC-SA-4.0 |
+| **AnimeJaNai UltraCompact**（默认动图） | 2× | ~0.6 MB 轻量高速，专为多帧动图流畅超分优化 | CC-BY-NC-SA-4.0 |
+| **AnimeJaNai SuperUltraCompact** | 2× | ~0.1 MB 极致轻量，适合百帧级高频动图批处理 | CC-BY-NC-SA-4.0 |
 
 > 完整模型清单、SHA-256 与上游来源见 [`app/src/main/assets/enhance_models/THIRD_PARTY_NOTICES.md`](app/src/main/assets/enhance_models/THIRD_PARTY_NOTICES.md)。
 
@@ -75,6 +75,11 @@ APK 已内置 7 大模型家族共 **12 款静态 Shape `.onnx` 模型**（均�
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
 
 ## 2026/12/04
+### EhViewer Enhanced v2.0.2.10-enhance.9
+- **M3 原生 FP16 内置模型矩阵与双栈动态 I/O**：全部 12 款内置模型重导出原生 FP16（模型总体积减半至 `38.99 MiB`，APK 缩减约 `35 MiB`），运行时动态分派 `FLOAT16 / FLOAT`，完整兼容外部导入 FP32 / FP16 `.onnx` 模型
+- **VTCM 感知 4× 分块与 CPU/NPU 双缓冲流水线**：`Real-CUGAN / APISR / Anime 6B` 4× 升级 `192` 分块，`AnimeVideo v3` 4× 驻留 `8 MB` VTCM；双槽 Direct `ByteBuffer` 并行重叠 NPU 推理与 ARM64 NEON 提取融合
+- **双线程保序异步 `WebPMux` 编码与快速精确 GME**：骁龙 8 Elite (`SM8750`) 实测 41 帧 4× 动图热缓存超分降至 **`5.24 s`（提速 `2.02×`）**、24 帧 GIF 降至 **`1.25 s`（提速 `2.29×`）**
+
 ### EhViewer Enhanced v2.0.2.10-enhance.8
 - **动图 4× 画质去涂抹与 `TwoPass2x` 虚拟分块时序复用**：为 2× 模型 4× 级联打通时序 ROI/局部网格复用，并引入 `σ=0.9` 中间图滤波、可分离双三次平坦融合与单通道 Luma NEON 边缘自适应 USM 消除涂抹感（原生 4× 模型保持原始锐利直出）
 - **膨胀块双线性写回掩膜（`WriteMask`）**：保留完整 Tile 邻域上下文的同时收窄参考帧写回范围，根治静止背景帧间细节闪烁

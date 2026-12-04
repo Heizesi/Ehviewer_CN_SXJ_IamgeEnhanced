@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.8",
-  "versionCode": 119,
+  "version": "2.0.2.10-enhance.9",
+  "versionCode": 120,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.8/EhViewer-Enhanced-v2.0.2.10-enhance.8-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.8",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.9/EhViewer-Enhanced-v2.0.2.10-enhance.9-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.9",
     "content": [
-      "动图 4× 画质去涂抹与时序一致性升级：TwoPass2x 引入虚拟分块时序复用、σ=0.9 中间图滤波、可分离双三次平坦融合与单通道 Luma NEON 自适应锐化（原生 4× 模型保持锐利直出），膨胀块掩膜写回消除静止背景帧间闪烁",
-      "双槽异步 WebPMux 子帧编码与 WebPDemux 零中转双缓冲直解：修复不透明动图 ALPH 体积膨胀（41 帧 4× 产物由 212 MB 降至 ~10.7 MB），局部运动 4× 提速最高 2.88×，回放内存立省 ~43 MB",
-      "升级临时超分磁盘缓存键至 v3 自动淘汰旧版涂抹缓存，骁龙 8 Elite (SM8750) 全套基准与 16KB 页对齐校验通过"
+      "M3 原生 FP16 模型矩阵与 FP16/FP32 动态双栈 I/O：全部 12 款内置模型升级原生 FP16（模型总体积减半至 38.99 MiB，安装包缩减约 35 MiB），完整兼容外部导入 FP32 / FP16 .onnx 模型",
+      "VTCM 感知 4× 分块与 CPU/NPU 双缓冲流水线：Real-CUGAN / APISR / Anime 6B 4× 升级 192 分块，AnimeVideo v3 4× 驻留 8 MB VTCM，双线程并行重叠 NPU 推理与 ARM64 NEON 提取融合",
+      "双线程保序异步 WebPMux 编码与快速精确 GME：骁龙 8 Elite (SM8750) 实测 41 帧 4× 动图热缓存超分降至 5.24s（提速 2.02×）、24 帧 GIF 降至 1.25s（提速 2.29×）"
     ]
   }
 }

@@ -34,6 +34,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -305,6 +309,18 @@ class OrtQnnUpscaler(
     private var workspace: NativeTileBridge.Workspace? = null
     private var cascadePass1Workspace: NativeTileBridge.Workspace? = null
     private var cascadeMidBitmap: Bitmap? = null
+    private val npuExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(
+            {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                } catch (_: Throwable) {
+                }
+                runnable.run()
+            },
+            "EhEnhanceNpuPipe",
+        ).apply { isDaemon = true }
+    }
 
     companion object {
         private const val MAX_CACHED_SESSIONS = 2
@@ -588,8 +604,9 @@ class OrtQnnUpscaler(
                 outputWidth = plan.outputWidth,
                 scale = targetScale,
                 rawNativeScale = holder.nativeScale,
+                inputFp16 = holder.inputFp16,
+                rawOutputFp16 = holder.outputFp16,
             )
-            holder.bindWorkspaceBuffers(ws)
 
             val dstBitmap = createBitmap(plan.outputWidth, plan.outputHeight)
             val hasAlpha = softwareSrc.hasAlpha()
@@ -597,37 +614,29 @@ class OrtQnnUpscaler(
 
             var finished = false
             try {
-                for (step in plan.tiles) {
-                    if (isCancelled()) {
-                        return UpscaleOutcome.Cancelled
-                    }
-                    ws.inputByteBuffer.clear()
-                    val extracted = ws.extractTile(
-                        srcBitmap = softwareSrc,
-                        srcX = step.srcX,
-                        srcY = step.srcY,
-                        unpremultiplyAlpha = hasAlpha,
-                    )
-                    if (!extracted) {
-                        return UpscaleOutcome.Failed("Native extractTile failed at (${step.tx}, ${step.ty})")
-                    }
-
-                    holder.runSingleTile(ws)
-
-                    if (isCancelled()) {
-                        return UpscaleOutcome.Cancelled
-                    }
-
-                    val blended = ws.blendTile(
-                        srcBitmap = if (hasAlpha) softwareSrc else null,
+                when (
+                    val pipe = runTileGridPipeline(
+                        holder = holder,
+                        ws = ws,
+                        gridPlan = plan,
+                        dirtyMask = null,
+                        extractSrcBitmap = softwareSrc,
+                        srcCoordinateScale = 1,
+                        unpremultiplyExtractAlpha = hasAlpha,
+                        blendAlphaSrcBitmap = if (hasAlpha) softwareSrc else null,
                         dstBitmap = dstBitmap,
-                        step = step,
-                        overlapOut = plan.overlapOut,
                         applyAlphaFromSrc = hasAlpha,
+                        maskBlocks = null,
+                        maskBw = 0,
+                        maskBh = 0,
+                        blockOutSize = 0,
+                        isCancelled = isCancelled,
+                        labelPrefix = "Static",
                     )
-                    if (!blended) {
-                        return UpscaleOutcome.Failed("Native blendTile failed at (${step.tx}, ${step.ty})")
-                    }
+                ) {
+                    is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
+                    is GridPipeResult.Failed -> return UpscaleOutcome.Failed(pipe.reason)
+                    is GridPipeResult.Ok -> Unit
                 }
                 finished = true
             } finally {
@@ -713,6 +722,8 @@ class OrtQnnUpscaler(
                 outputWidth = dstBitmap.width,
                 scale = targetScale,
                 rawNativeScale = holder.nativeScale,
+                inputFp16 = holder.inputFp16,
+                rawOutputFp16 = holder.outputFp16,
             )
             holder.bindWorkspaceBuffers(ws)
 
@@ -720,29 +731,29 @@ class OrtQnnUpscaler(
             when (plan) {
                 is FrameExecutionPlan.FullKeyframe -> {
                     val gridPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
-                    tileCount = gridPlan.tileCount
-                    for (step in gridPlan.tiles) {
-                        if (isCancelled()) return UpscaleOutcome.Cancelled
-                        ws.inputByteBuffer.clear()
-                        if (!ws.extractTile(softwareSrc, step.srcX, step.srcY, hasAlpha)) {
-                            return UpscaleOutcome.Failed("Native extractTile failed at (${step.tx}, ${step.ty})")
-                        }
-                        holder.runSingleTile(ws)
-                        if (isCancelled()) return UpscaleOutcome.Cancelled
-                        if (!ws.blendTile(
-                                srcBitmap = if (hasAlpha) softwareSrc else null,
-                                dstBitmap = dstBitmap,
-                                step = step,
-                                overlapOut = gridPlan.overlapOut,
-                                applyAlphaFromSrc = hasAlpha,
-                                maskBlocks = wm?.blocks,
-                                maskBw = wm?.blockWidth ?: 0,
-                                maskBh = wm?.blockHeight ?: 0,
-                                blockOutSize = blockOutSize,
-                            )
-                        ) {
-                            return UpscaleOutcome.Failed("Native blendTile failed at (${step.tx}, ${step.ty})")
-                        }
+                    when (
+                        val pipe = runTileGridPipeline(
+                            holder = holder,
+                            ws = ws,
+                            gridPlan = gridPlan,
+                            dirtyMask = null,
+                            extractSrcBitmap = softwareSrc,
+                            srcCoordinateScale = 1,
+                            unpremultiplyExtractAlpha = hasAlpha,
+                            blendAlphaSrcBitmap = if (hasAlpha) softwareSrc else null,
+                            dstBitmap = dstBitmap,
+                            applyAlphaFromSrc = hasAlpha,
+                            maskBlocks = wm?.blocks,
+                            maskBw = wm?.blockWidth ?: 0,
+                            maskBh = wm?.blockHeight ?: 0,
+                            blockOutSize = blockOutSize,
+                            isCancelled = isCancelled,
+                            labelPrefix = "FullKeyframe",
+                        )
+                    ) {
+                        is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
+                        is GridPipeResult.Failed -> return UpscaleOutcome.Failed(pipe.reason)
+                        is GridPipeResult.Ok -> tileCount = pipe.inferredTiles
                     }
                 }
 
@@ -750,11 +761,10 @@ class OrtQnnUpscaler(
                     val roi = plan.roi
                     tileCount = 1
                     if (isCancelled()) return UpscaleOutcome.Cancelled
-                    ws.inputByteBuffer.clear()
-                    if (!ws.extractTile(softwareSrc, roi.roiSrcX, roi.roiSrcY, hasAlpha)) {
+                    if (!ws.extractTile(softwareSrc, roi.roiSrcX, roi.roiSrcY, hasAlpha, slotIndex = 0)) {
                         return UpscaleOutcome.Failed("Native ROI extractTile failed")
                     }
-                    holder.runSingleTile(ws)
+                    holder.runSingleTile(ws, slotIndex = 0)
                     if (isCancelled()) return UpscaleOutcome.Cancelled
                     if (!ws.blendRoi(
                             srcBitmap = if (hasAlpha) softwareSrc else null,
@@ -765,6 +775,7 @@ class OrtQnnUpscaler(
                             maskBw = wm?.blockWidth ?: 0,
                             maskBh = wm?.blockHeight ?: 0,
                             blockOutSize = blockOutSize,
+                            slotIndex = 0,
                         )
                     ) {
                         return UpscaleOutcome.Failed("Native blendRoi failed")
@@ -793,46 +804,30 @@ class OrtQnnUpscaler(
                             onFirstCompileNotice = onFirstCompileNotice,
                         )
                     }
-                    if (!ws.resetPartialStripPass(dstBitmap.width)) {
-                        return UpscaleOutcome.Failed("Native resetPartialStripPass failed")
+                    when (
+                        val pipe = runTileGridPipeline(
+                            holder = holder,
+                            ws = ws,
+                            gridPlan = gridPlan,
+                            dirtyMask = plan.dirtyTiles,
+                            extractSrcBitmap = softwareSrc,
+                            srcCoordinateScale = 1,
+                            unpremultiplyExtractAlpha = hasAlpha,
+                            blendAlphaSrcBitmap = if (hasAlpha) softwareSrc else null,
+                            dstBitmap = dstBitmap,
+                            applyAlphaFromSrc = hasAlpha,
+                            maskBlocks = wm?.blocks,
+                            maskBw = wm?.blockWidth ?: 0,
+                            maskBh = wm?.blockHeight ?: 0,
+                            blockOutSize = blockOutSize,
+                            isCancelled = isCancelled,
+                            labelPrefix = "PartialGrid",
+                        )
+                    ) {
+                        is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
+                        is GridPipeResult.Failed -> return UpscaleOutcome.Failed(pipe.reason)
+                        is GridPipeResult.Ok -> tileCount = pipe.inferredTiles
                     }
-                    val cols = gridPlan.xSlices.size
-                    var inferred = 0
-                    for (i in gridPlan.tiles.indices) {
-                        val step = gridPlan.tiles[i]
-                        val dirty = plan.dirtyTiles[i]
-                        if (dirty) {
-                            if (isCancelled()) return UpscaleOutcome.Cancelled
-                            ws.inputByteBuffer.clear()
-                            if (!ws.extractTile(softwareSrc, step.srcX, step.srcY, hasAlpha)) {
-                                return UpscaleOutcome.Failed("Native extractTile failed at (${step.tx}, ${step.ty})")
-                            }
-                            holder.runSingleTile(ws)
-                            if (isCancelled()) return UpscaleOutcome.Cancelled
-                            inferred++
-                        }
-                        val leftDirty = step.tx > 0 && plan.dirtyTiles[i - 1]
-                        val topDirty = step.ty > 0 && plan.dirtyTiles[i - cols]
-                        val isLastInRow = step.tx == cols - 1
-                        if (!ws.blendPartialGridTile(
-                                srcBitmap = if (hasAlpha) softwareSrc else null,
-                                dstBitmap = dstBitmap,
-                                step = step,
-                                isDirty = dirty,
-                                leftDirty = leftDirty,
-                                topDirty = topDirty,
-                                isLastInRow = isLastInRow,
-                                applyAlphaFromSrc = hasAlpha,
-                                maskBlocks = wm?.blocks,
-                                maskBw = wm?.blockWidth ?: 0,
-                                maskBh = wm?.blockHeight ?: 0,
-                                blockOutSize = blockOutSize,
-                            )
-                        ) {
-                            return UpscaleOutcome.Failed("Native blendPartialGridTile failed at (${step.tx}, ${step.ty})")
-                        }
-                    }
-                    tileCount = inferred
                 }
 
                 is FrameExecutionPlan.CoalesceWithPrevious,
@@ -926,6 +921,8 @@ class OrtQnnUpscaler(
                 scale = targetScale,
                 rawNativeScale = holder.nativeScale,
                 effectiveTileOutSize = virtTile * targetScale,
+                inputFp16 = holder.inputFp16,
+                rawOutputFp16 = holder.outputFp16,
             )
 
             var effectivePlan: FrameExecutionPlan = plan
@@ -977,28 +974,30 @@ class OrtQnnUpscaler(
                     val cropY = (roi.roiSrcY - p1SrcY) * 2
 
                     if (isCancelled()) return UpscaleOutcome.Cancelled
-                    ws2.inputByteBuffer.clear()
-                    if (!ws2.extractTile(softwareSrc, p1SrcX, p1SrcY, hasAlpha)) {
+                    holder.bindWorkspaceBuffers(ws2)
+                    if (!ws2.extractTile(softwareSrc, p1SrcX, p1SrcY, hasAlpha, slotIndex = 0)) {
                         return UpscaleOutcome.Failed("Native TwoPass Pass-1 ROI extractTile failed")
                     }
-                    holder.runSingleTileRawOnly(ws2)
+                    holder.runSingleTileRawOnly(ws2, slotIndex = 0)
                     if (isCancelled()) return UpscaleOutcome.Cancelled
 
-                    ws2.inputByteBuffer.clear()
+                    ws2.slots[0].inputByteBuffer.clear()
                     NativeTileBridge.ensureLoaded()
                     if (!NativeTileBridge.nativeExtractSubTilePlanarBlurred(
-                            srcByteBuffer = ws2.modelOutputByteBuffer,
+                            srcByteBuffer = ws2.slots[0].modelOutputByteBuffer,
                             srcSize = ws2.rawTileOutSize,
+                            srcIsFp16 = ws2.rawOutputFp16,
                             cropX = cropX,
                             cropY = cropY,
-                            dstByteBuffer = ws2.inputByteBuffer,
+                            dstByteBuffer = ws2.slots[0].inputByteBuffer,
                             dstSize = tileSize,
+                            dstIsFp16 = ws2.inputFp16,
                             sigma = EnhanceConfig.TWOPASS_MID_BLUR_SIGMA,
                         )
                     ) {
                         return UpscaleOutcome.Failed("Native extractSubTilePlanarBlurred failed")
                     }
-                    holder.runSingleTile(ws2)
+                    holder.runSingleTile(ws2, slotIndex = 0)
                     if (isCancelled()) return UpscaleOutcome.Cancelled
 
                     if (!ws2.blendRoi(
@@ -1010,6 +1009,7 @@ class OrtQnnUpscaler(
                             maskBw = wm?.blockWidth ?: 0,
                             maskBh = wm?.blockHeight ?: 0,
                             blockOutSize = blockOutSize,
+                            slotIndex = 0,
                         )
                     ) {
                         return UpscaleOutcome.Failed("Native TwoPass blendRoi failed")
@@ -1118,59 +1118,35 @@ class OrtQnnUpscaler(
                             overlapOut = p1Plan.overlapOut,
                             outputWidth = midW,
                             rawNativeScale = holder.nativeScale,
+                            inputFp16 = holder.inputFp16,
+                            rawOutputFp16 = holder.outputFp16,
                         )
                     }
 
-                    var inferred = 0
-                    if (p1Dirty == null) {
-                        for (step in p1Plan.tiles) {
-                            if (isCancelled()) return UpscaleOutcome.Cancelled
-                            ws1.inputByteBuffer.clear()
-                            if (!ws1.extractTile(softwareSrc, step.srcX, step.srcY, hasAlpha)) {
-                                return UpscaleOutcome.Failed("Native TwoPass Pass-1 extractTile failed at (${step.tx}, ${step.ty})")
-                            }
-                            holder.runSingleTile(ws1)
-                            if (isCancelled()) return UpscaleOutcome.Cancelled
-                            if (!ws1.blendTile(null, midBitmap, step, p1Plan.overlapOut, applyAlphaFromSrc = false)) {
-                                return UpscaleOutcome.Failed("Native TwoPass Pass-1 blendTile failed at (${step.tx}, ${step.ty})")
-                            }
-                            inferred++
-                        }
-                    } else {
-                        if (!ws1.resetPartialStripPass(midW)) {
-                            return UpscaleOutcome.Failed("Native TwoPass Pass-1 resetPartialStripPass failed")
-                        }
-                        val p1Cols = p1Plan.xSlices.size
-                        for (k in p1Plan.tiles.indices) {
-                            val step = p1Plan.tiles[k]
-                            val dirty = p1Dirty[k]
-                            if (dirty) {
-                                if (isCancelled()) return UpscaleOutcome.Cancelled
-                                ws1.inputByteBuffer.clear()
-                                if (!ws1.extractTile(softwareSrc, step.srcX, step.srcY, hasAlpha)) {
-                                    return UpscaleOutcome.Failed("Native TwoPass Pass-1 extractTile failed at (${step.tx}, ${step.ty})")
-                                }
-                                holder.runSingleTile(ws1)
-                                if (isCancelled()) return UpscaleOutcome.Cancelled
-                                inferred++
-                            }
-                            val leftDirty = step.tx > 0 && p1Dirty[k - 1]
-                            val topDirty = step.ty > 0 && p1Dirty[k - p1Cols]
-                            val isLastInRow = step.tx == p1Cols - 1
-                            if (!ws1.blendPartialGridTile(
-                                    srcBitmap = null,
-                                    dstBitmap = midBitmap,
-                                    step = step,
-                                    isDirty = dirty,
-                                    leftDirty = leftDirty,
-                                    topDirty = topDirty,
-                                    isLastInRow = isLastInRow,
-                                    applyAlphaFromSrc = false,
-                                )
-                            ) {
-                                return UpscaleOutcome.Failed("Native TwoPass Pass-1 blendPartialGridTile failed at (${step.tx}, ${step.ty})")
-                            }
-                        }
+                    val p1Inferred: Int
+                    when (
+                        val p1Pipe = runTileGridPipeline(
+                            holder = holder,
+                            ws = ws1,
+                            gridPlan = p1Plan,
+                            dirtyMask = p1Dirty,
+                            extractSrcBitmap = softwareSrc,
+                            srcCoordinateScale = 1,
+                            unpremultiplyExtractAlpha = hasAlpha,
+                            blendAlphaSrcBitmap = null,
+                            dstBitmap = midBitmap,
+                            applyAlphaFromSrc = false,
+                            maskBlocks = null,
+                            maskBw = 0,
+                            maskBh = 0,
+                            blockOutSize = 0,
+                            isCancelled = isCancelled,
+                            labelPrefix = "TwoPass Pass-1",
+                        )
+                    ) {
+                        is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
+                        is GridPipeResult.Failed -> return UpscaleOutcome.Failed(p1Pipe.reason)
+                        is GridPipeResult.Ok -> p1Inferred = p1Pipe.inferredTiles
                     }
 
                     NativeTileBridge.ensureLoaded()
@@ -1186,72 +1162,32 @@ class OrtQnnUpscaler(
                         return UpscaleOutcome.Failed("Native blurBitmapRegion failed")
                     }
 
-                    holder.bindWorkspaceBuffers(ws2)
-                    if (p2Dirty == null) {
-                        for (step in p2Plan.tiles) {
-                            if (isCancelled()) return UpscaleOutcome.Cancelled
-                            ws2.inputByteBuffer.clear()
-                            if (!ws2.extractTile(midBitmap, 2 * step.srcX, 2 * step.srcY, unpremultiplyAlpha = false)) {
-                                return UpscaleOutcome.Failed("Native TwoPass Pass-2 extractTile failed at (${step.tx}, ${step.ty})")
-                            }
-                            holder.runSingleTile(ws2)
-                            if (isCancelled()) return UpscaleOutcome.Cancelled
-                            if (!ws2.blendTile(
-                                    srcBitmap = if (hasAlpha) softwareSrc else null,
-                                    dstBitmap = dstBitmap,
-                                    step = step,
-                                    overlapOut = p2Plan.overlapOut,
-                                    applyAlphaFromSrc = hasAlpha,
-                                    maskBlocks = wm?.blocks,
-                                    maskBw = wm?.blockWidth ?: 0,
-                                    maskBh = wm?.blockHeight ?: 0,
-                                    blockOutSize = blockOutSize,
-                                )
-                            ) {
-                                return UpscaleOutcome.Failed("Native TwoPass Pass-2 blendTile failed at (${step.tx}, ${step.ty})")
-                            }
-                            inferred++
-                        }
-                    } else {
-                        if (!ws2.resetPartialStripPass(dstBitmap.width)) {
-                            return UpscaleOutcome.Failed("Native TwoPass Pass-2 resetPartialStripPass failed")
-                        }
-                        val p2Cols = p2Plan.xSlices.size
-                        for (i in p2Plan.tiles.indices) {
-                            val step = p2Plan.tiles[i]
-                            val dirty = p2Dirty[i]
-                            if (dirty) {
-                                if (isCancelled()) return UpscaleOutcome.Cancelled
-                                ws2.inputByteBuffer.clear()
-                                if (!ws2.extractTile(midBitmap, 2 * step.srcX, 2 * step.srcY, unpremultiplyAlpha = false)) {
-                                    return UpscaleOutcome.Failed("Native TwoPass Pass-2 extractTile failed at (${step.tx}, ${step.ty})")
-                                }
-                                holder.runSingleTile(ws2)
-                                if (isCancelled()) return UpscaleOutcome.Cancelled
-                                inferred++
-                            }
-                            val leftDirty = step.tx > 0 && p2Dirty[i - 1]
-                            val topDirty = step.ty > 0 && p2Dirty[i - p2Cols]
-                            val isLastInRow = step.tx == p2Cols - 1
-                            if (!ws2.blendPartialGridTile(
-                                    srcBitmap = if (hasAlpha) softwareSrc else null,
-                                    dstBitmap = dstBitmap,
-                                    step = step,
-                                    isDirty = dirty,
-                                    leftDirty = leftDirty,
-                                    topDirty = topDirty,
-                                    isLastInRow = isLastInRow,
-                                    applyAlphaFromSrc = hasAlpha,
-                                    maskBlocks = wm?.blocks,
-                                    maskBw = wm?.blockWidth ?: 0,
-                                    maskBh = wm?.blockHeight ?: 0,
-                                    blockOutSize = blockOutSize,
-                                )
-                            ) {
-                                return UpscaleOutcome.Failed("Native TwoPass Pass-2 blendPartialGridTile failed at (${step.tx}, ${step.ty})")
-                            }
-                        }
+                    val p2Inferred: Int
+                    when (
+                        val p2Pipe = runTileGridPipeline(
+                            holder = holder,
+                            ws = ws2,
+                            gridPlan = p2Plan,
+                            dirtyMask = p2Dirty,
+                            extractSrcBitmap = midBitmap,
+                            srcCoordinateScale = 2,
+                            unpremultiplyExtractAlpha = false,
+                            blendAlphaSrcBitmap = if (hasAlpha) softwareSrc else null,
+                            dstBitmap = dstBitmap,
+                            applyAlphaFromSrc = hasAlpha,
+                            maskBlocks = wm?.blocks,
+                            maskBw = wm?.blockWidth ?: 0,
+                            maskBh = wm?.blockHeight ?: 0,
+                            blockOutSize = blockOutSize,
+                            isCancelled = isCancelled,
+                            labelPrefix = "TwoPass Pass-2",
+                        )
+                    ) {
+                        is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
+                        is GridPipeResult.Failed -> return UpscaleOutcome.Failed(p2Pipe.reason)
+                        is GridPipeResult.Ok -> p2Inferred = p2Pipe.inferredTiles
                     }
+                    val inferred = p1Inferred + p2Inferred
 
                     val postRect = when {
                         wm != null -> wm.alignedEncoderRect(targetScale, dstBitmap.width, dstBitmap.height)
@@ -1305,6 +1241,233 @@ class OrtQnnUpscaler(
         }
     }
 
+    private sealed class GridPipeResult {
+        data class Ok(val inferredTiles: Int) : GridPipeResult()
+        object Cancelled : GridPipeResult()
+        data class Failed(val reason: String) : GridPipeResult()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    private fun runTileGridPipeline(
+        holder: OrtSessionHolder,
+        ws: NativeTileBridge.Workspace,
+        gridPlan: TilePlan,
+        dirtyMask: BooleanArray?,
+        extractSrcBitmap: Bitmap,
+        srcCoordinateScale: Int,
+        unpremultiplyExtractAlpha: Boolean,
+        blendAlphaSrcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        applyAlphaFromSrc: Boolean,
+        maskBlocks: ByteArray?,
+        maskBw: Int,
+        maskBh: Int,
+        blockOutSize: Int,
+        isCancelled: () -> Boolean,
+        labelPrefix: String,
+    ): GridPipeResult {
+        holder.bindWorkspaceBuffers(ws)
+        if (dirtyMask != null && !ws.resetPartialStripPass(dstBitmap.width)) {
+            return GridPipeResult.Failed("Native $labelPrefix resetPartialStripPass failed")
+        }
+
+        val totalTiles = gridPlan.tiles.size
+        val dirtyIndices: IntArray = if (dirtyMask == null) {
+            IntArray(totalTiles) { it }
+        } else {
+            var count = 0
+            for (i in 0 until totalTiles) {
+                if (dirtyMask[i]) count++
+            }
+            val arr = IntArray(count)
+            var pos = 0
+            for (i in 0 until totalTiles) {
+                if (dirtyMask[i]) arr[pos++] = i
+            }
+            arr
+        }
+
+        val cols = gridPlan.xSlices.size
+
+        fun flushNonDirtyRange(fromInclusive: Int, toExclusive: Int): String? {
+            val mask = dirtyMask ?: return null
+            for (idx in fromInclusive until toExclusive) {
+                val step = gridPlan.tiles[idx]
+                val leftDirty = step.tx > 0 && mask[idx - 1]
+                val topDirty = step.ty > 0 && mask[idx - cols]
+                val isLastInRow = step.tx == cols - 1
+                if (!ws.blendPartialGridTile(
+                        srcBitmap = blendAlphaSrcBitmap,
+                        dstBitmap = dstBitmap,
+                        step = step,
+                        isDirty = false,
+                        leftDirty = leftDirty,
+                        topDirty = topDirty,
+                        isLastInRow = isLastInRow,
+                        applyAlphaFromSrc = applyAlphaFromSrc,
+                        maskBlocks = maskBlocks,
+                        maskBw = maskBw,
+                        maskBh = maskBh,
+                        blockOutSize = blockOutSize,
+                        slotIndex = 0,
+                    )
+                ) {
+                    return "Native $labelPrefix blendPartialGridTile failed at (${step.tx}, ${step.ty})"
+                }
+            }
+            return null
+        }
+
+        fun blendDirtyTile(tileIdx: Int, slotIdx: Int): String? {
+            if (!ws.resampleModelOutputToOutputIfNeeded(slotIdx)) {
+                return "Native $labelPrefix resampleTilePlanarChw failed (${ws.rawTileOutSize}->${ws.tileOutSize})"
+            }
+            val step = gridPlan.tiles[tileIdx]
+            if (dirtyMask == null) {
+                if (!ws.blendTile(
+                        srcBitmap = blendAlphaSrcBitmap,
+                        dstBitmap = dstBitmap,
+                        step = step,
+                        overlapOut = gridPlan.overlapOut,
+                        applyAlphaFromSrc = applyAlphaFromSrc,
+                        maskBlocks = maskBlocks,
+                        maskBw = maskBw,
+                        maskBh = maskBh,
+                        blockOutSize = blockOutSize,
+                        slotIndex = slotIdx,
+                    )
+                ) {
+                    return "Native $labelPrefix blendTile failed at (${step.tx}, ${step.ty})"
+                }
+            } else {
+                val leftDirty = step.tx > 0 && dirtyMask[tileIdx - 1]
+                val topDirty = step.ty > 0 && dirtyMask[tileIdx - cols]
+                val isLastInRow = step.tx == cols - 1
+                if (!ws.blendPartialGridTile(
+                        srcBitmap = blendAlphaSrcBitmap,
+                        dstBitmap = dstBitmap,
+                        step = step,
+                        isDirty = true,
+                        leftDirty = leftDirty,
+                        topDirty = topDirty,
+                        isLastInRow = isLastInRow,
+                        applyAlphaFromSrc = applyAlphaFromSrc,
+                        maskBlocks = maskBlocks,
+                        maskBw = maskBw,
+                        maskBh = maskBh,
+                        blockOutSize = blockOutSize,
+                        slotIndex = slotIdx,
+                    )
+                ) {
+                    return "Native $labelPrefix blendPartialGridTile failed at (${step.tx}, ${step.ty})"
+                }
+            }
+            return null
+        }
+
+        val dirtyCount = dirtyIndices.size
+        if (dirtyCount == 0) {
+            flushNonDirtyRange(0, totalTiles)?.let { return GridPipeResult.Failed(it) }
+            return GridPipeResult.Ok(0)
+        }
+
+        if (dirtyCount == 1) {
+            if (isCancelled()) return GridPipeResult.Cancelled
+            val onlyIdx = dirtyIndices[0]
+            flushNonDirtyRange(0, onlyIdx)?.let { return GridPipeResult.Failed(it) }
+            val step = gridPlan.tiles[onlyIdx]
+            if (!ws.extractTile(
+                    srcBitmap = extractSrcBitmap,
+                    srcX = srcCoordinateScale * step.srcX,
+                    srcY = srcCoordinateScale * step.srcY,
+                    unpremultiplyAlpha = unpremultiplyExtractAlpha,
+                    slotIndex = 0,
+                )
+            ) {
+                return GridPipeResult.Failed("Native $labelPrefix extractTile failed at (${step.tx}, ${step.ty})")
+            }
+            holder.runSingleTileRawOnly(ws, slotIndex = 0)
+            if (isCancelled()) return GridPipeResult.Cancelled
+            blendDirtyTile(onlyIdx, 0)?.let { return GridPipeResult.Failed(it) }
+            flushNonDirtyRange(onlyIdx + 1, totalTiles)?.let { return GridPipeResult.Failed(it) }
+            return GridPipeResult.Ok(1)
+        }
+
+        if (isCancelled()) return GridPipeResult.Cancelled
+        val firstIdx = dirtyIndices[0]
+        flushNonDirtyRange(0, firstIdx)?.let { return GridPipeResult.Failed(it) }
+        val firstStep = gridPlan.tiles[firstIdx]
+        if (!ws.extractTile(
+                srcBitmap = extractSrcBitmap,
+                srcX = srcCoordinateScale * firstStep.srcX,
+                srcY = srcCoordinateScale * firstStep.srcY,
+                unpremultiplyAlpha = unpremultiplyExtractAlpha,
+                slotIndex = 0,
+            )
+        ) {
+            return GridPipeResult.Failed("Native $labelPrefix extractTile failed at (${firstStep.tx}, ${firstStep.ty})")
+        }
+
+        for (m in 0 until dirtyCount) {
+            val curSlot = m and 1
+            val altSlot = (m + 1) and 1
+            val future = npuExecutor.submit(Callable { holder.runSingleTileRawOnly(ws, curSlot) })
+
+            var cpuFailReason: String? = null
+            var cpuCancelled = false
+            var cpuThrowable: Throwable? = null
+            try {
+                if (m > 0) {
+                    val prevIdx = dirtyIndices[m - 1]
+                    val curIdx = dirtyIndices[m]
+                    cpuFailReason = blendDirtyTile(prevIdx, altSlot)
+                    if (cpuFailReason == null) {
+                        cpuFailReason = flushNonDirtyRange(prevIdx + 1, curIdx)
+                    }
+                }
+                if (cpuFailReason == null) {
+                    cpuCancelled = isCancelled()
+                }
+                if (cpuFailReason == null && !cpuCancelled && m + 1 < dirtyCount) {
+                    val nextIdx = dirtyIndices[m + 1]
+                    val nextStep = gridPlan.tiles[nextIdx]
+                    if (!ws.extractTile(
+                            srcBitmap = extractSrcBitmap,
+                            srcX = srcCoordinateScale * nextStep.srcX,
+                            srcY = srcCoordinateScale * nextStep.srcY,
+                            unpremultiplyAlpha = unpremultiplyExtractAlpha,
+                            slotIndex = altSlot,
+                        )
+                    ) {
+                        cpuFailReason = "Native $labelPrefix extractTile failed at (${nextStep.tx}, ${nextStep.ty})"
+                    }
+                }
+            } catch (t: Throwable) {
+                cpuThrowable = t
+            }
+
+            var npuThrowable: Throwable? = null
+            try {
+                future.get()
+            } catch (ee: ExecutionException) {
+                npuThrowable = ee.cause ?: ee
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                npuThrowable = ie
+            }
+            if (npuThrowable != null) throw npuThrowable
+            if (cpuThrowable != null) throw cpuThrowable
+            if (cpuFailReason != null) return GridPipeResult.Failed(cpuFailReason)
+            if (cpuCancelled || isCancelled()) return GridPipeResult.Cancelled
+        }
+
+        val lastSlot = (dirtyCount - 1) and 1
+        val lastIdx = dirtyIndices[dirtyCount - 1]
+        blendDirtyTile(lastIdx, lastSlot)?.let { return GridPipeResult.Failed(it) }
+        flushNonDirtyRange(lastIdx + 1, totalTiles)?.let { return GridPipeResult.Failed(it) }
+        return GridPipeResult.Ok(dirtyCount)
+    }
+
     private fun computeDirtyOutputBounds(tilePlan: TilePlan, dirtyTiles: BooleanArray): IntArray {
         var minX = tilePlan.outputWidth
         var minY = tilePlan.outputHeight
@@ -1335,6 +1498,8 @@ class OrtQnnUpscaler(
         scale: Int,
         rawNativeScale: Int,
         effectiveTileOutSize: Int = tileSize * scale,
+        inputFp16: Boolean = false,
+        rawOutputFp16: Boolean = false,
     ): NativeTileBridge.Workspace {
         val current = workspace
         if (current != null &&
@@ -1342,7 +1507,9 @@ class OrtQnnUpscaler(
             current.overlapOut == overlapOut &&
             current.scale == scale &&
             current.rawNativeScale == rawNativeScale &&
-            current.tileOutSize == effectiveTileOutSize
+            current.tileOutSize == effectiveTileOutSize &&
+            current.inputFp16 == inputFp16 &&
+            current.rawOutputFp16 == rawOutputFp16
         ) {
             current.ensureStripHandle(outputWidth)
             return current
@@ -1360,6 +1527,8 @@ class OrtQnnUpscaler(
             scale = scale,
             rawNativeScale = rawNativeScale,
             effectiveTileOutSize = effectiveTileOutSize,
+            inputFp16 = inputFp16,
+            rawOutputFp16 = rawOutputFp16,
         )
         workspace = created
         return created
@@ -1370,6 +1539,8 @@ class OrtQnnUpscaler(
         overlapOut: Int,
         outputWidth: Int,
         rawNativeScale: Int,
+        inputFp16: Boolean = false,
+        rawOutputFp16: Boolean = false,
     ): NativeTileBridge.Workspace {
         val tileOut = tileSize * 2
         val current = cascadePass1Workspace
@@ -1378,7 +1549,9 @@ class OrtQnnUpscaler(
             current.overlapOut == overlapOut &&
             current.scale == 2 &&
             current.rawNativeScale == rawNativeScale &&
-            current.tileOutSize == tileOut
+            current.tileOutSize == tileOut &&
+            current.inputFp16 == inputFp16 &&
+            current.rawOutputFp16 == rawOutputFp16
         ) {
             current.ensureStripHandle(outputWidth)
             return current
@@ -1396,6 +1569,8 @@ class OrtQnnUpscaler(
             scale = 2,
             rawNativeScale = rawNativeScale,
             effectiveTileOutSize = tileOut,
+            inputFp16 = inputFp16,
+            rawOutputFp16 = rawOutputFp16,
         )
         cascadePass1Workspace = created
         return created
@@ -1711,6 +1886,7 @@ class OrtQnnUpscaler(
     @Synchronized
     override fun close() {
         releaseSession()
+        npuExecutor.shutdown()
     }
 }
 
@@ -1721,10 +1897,12 @@ private interface OrtSessionHolder : Closeable {
     val perfMode: String
     val tileSize: Int
     val nativeScale: Int
+    val inputFp16: Boolean
+    val outputFp16: Boolean
 
     fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace)
-    fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace)
-    fun runSingleTile(ws: NativeTileBridge.Workspace)
+    fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int = 0)
+    fun runSingleTile(ws: NativeTileBridge.Workspace, slotIndex: Int = 0)
     fun clearPinnedTensors()
 }
 
@@ -1752,13 +1930,17 @@ private class Api24OrtSessionHolder(
     val outputName: String
     override val tileSize: Int
     override val nativeScale: Int
+    override val inputFp16: Boolean
+    override val outputFp16: Boolean
     val tileOutSize: Int
     val inputShape: LongArray
     val outputShape: LongArray
 
     private var boundWorkspace: NativeTileBridge.Workspace? = null
-    private var inputTensor: OnnxTensor? = null
-    private var outputTensor: OnnxTensor? = null
+    private val inputTensors = arrayOfNulls<OnnxTensor>(NativeTileBridge.Workspace.SLOT_COUNT)
+    private val outputTensors = arrayOfNulls<OnnxTensor>(NativeTileBridge.Workspace.SLOT_COUNT)
+
+    @Volatile
     private var pinnedOutputSupported: Boolean = true
 
     init {
@@ -1770,6 +1952,7 @@ private class Api24OrtSessionHolder(
         outputName = outEntry.key
 
         val inInfo = inEntry.value.info as? TensorInfo
+        inputFp16 = (inInfo?.onnxType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
         val shape = inInfo?.shape
         val resolvedTile = if (shape != null && shape.size == 4 && shape[2] > 0L) {
             shape[2].toInt()
@@ -1779,6 +1962,7 @@ private class Api24OrtSessionHolder(
         tileSize = resolvedTile
 
         val outInfo = outEntry.value.info as? TensorInfo
+        outputFp16 = (outInfo?.onnxType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
         val outTensorShape = outInfo?.shape
         val resolvedOutH = if (outTensorShape != null && outTensorShape.size == 4 && outTensorShape[2] > 0L) {
             outTensorShape[2].toInt()
@@ -1796,24 +1980,38 @@ private class Api24OrtSessionHolder(
     }
 
     override fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace) {
-        check(ws.tileSize == tileSize && ws.rawTileOutSize == tileOutSize) {
-            "Workspace geometry mismatch: ws=${ws.tileSize}->${ws.rawTileOutSize} vs model=${tileSize}->${tileOutSize}"
+        check(
+            ws.tileSize == tileSize &&
+                ws.rawTileOutSize == tileOutSize &&
+                ws.inputFp16 == inputFp16 &&
+                ws.rawOutputFp16 == outputFp16
+        ) {
+            "Workspace geometry/dtype mismatch: ws=${ws.tileSize}(fp16=${ws.inputFp16})->${ws.rawTileOutSize}(fp16=${ws.rawOutputFp16}) " +
+                "vs model=${tileSize}(fp16=$inputFp16)->${tileOutSize}(fp16=$outputFp16)"
         }
-        if (boundWorkspace === ws && inputTensor != null && outputTensor != null) {
+        if (boundWorkspace === ws && inputTensors[0] != null && outputTensors[0] != null) {
             return
         }
         clearPinnedTensors()
-        ws.inputByteBuffer.clear()
-        ws.modelOutputByteBuffer.clear()
-        inputTensor = OnnxTensor.createTensor(env, ws.inputByteBuffer, inputShape, OnnxJavaType.FLOAT)
-        outputTensor = OnnxTensor.createTensor(env, ws.modelOutputByteBuffer, outputShape, OnnxJavaType.FLOAT)
+        val inJavaType = if (inputFp16) OnnxJavaType.FLOAT16 else OnnxJavaType.FLOAT
+        val outJavaType = if (outputFp16) OnnxJavaType.FLOAT16 else OnnxJavaType.FLOAT
+        for (s in 0 until NativeTileBridge.Workspace.SLOT_COUNT) {
+            val slot = ws.slots[s]
+            slot.inputByteBuffer.clear()
+            slot.modelOutputByteBuffer.clear()
+            inputTensors[s] = OnnxTensor.createTensor(env, slot.inputByteBuffer, inputShape, inJavaType)
+            outputTensors[s] = OnnxTensor.createTensor(env, slot.modelOutputByteBuffer, outputShape, outJavaType)
+        }
         boundWorkspace = ws
     }
 
-    override fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace) {
-        bindWorkspaceBuffers(ws)
-        val inT = checkNotNull(inputTensor)
-        val outT = checkNotNull(outputTensor)
+    override fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int) {
+        val s = slotIndex and 1
+        if (boundWorkspace !== ws || inputTensors[s] == null || outputTensors[s] == null) {
+            bindWorkspaceBuffers(ws)
+        }
+        val inT = checkNotNull(inputTensors[s])
+        val outT = checkNotNull(outputTensors[s])
         val inputs = Collections.singletonMap(inputName, inT)
 
         var wrotePinned = false
@@ -1833,30 +2031,35 @@ private class Api24OrtSessionHolder(
             session.run(inputs).use { result ->
                 val rawOut = result.get(0) as? OnnxTensor
                     ?: throw IllegalStateException("Unexpected non-tensor ORT output")
-                ws.modelOutputByteBuffer.clear()
-                ws.modelOutputByteBuffer.asFloatBuffer().put(rawOut.floatBuffer)
+                val dstBuf = ws.slots[s].modelOutputByteBuffer
+                dstBuf.clear()
+                dstBuf.put(rawOut.byteBuffer)
+                dstBuf.rewind()
             }
         }
     }
 
-    override fun runSingleTile(ws: NativeTileBridge.Workspace) {
-        runSingleTileRawOnly(ws)
-        check(ws.resampleModelOutputToOutputIfNeeded()) {
+    override fun runSingleTile(ws: NativeTileBridge.Workspace, slotIndex: Int) {
+        bindWorkspaceBuffers(ws)
+        runSingleTileRawOnly(ws, slotIndex)
+        check(ws.resampleModelOutputToOutputIfNeeded(slotIndex)) {
             "Native resampleTilePlanarChw failed (${ws.rawTileOutSize} -> ${ws.tileOutSize})"
         }
     }
 
     override fun clearPinnedTensors() {
-        try {
-            inputTensor?.close()
-        } catch (_: Throwable) {
+        for (s in 0 until NativeTileBridge.Workspace.SLOT_COUNT) {
+            try {
+                inputTensors[s]?.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                outputTensors[s]?.close()
+            } catch (_: Throwable) {
+            }
+            inputTensors[s] = null
+            outputTensors[s] = null
         }
-        try {
-            outputTensor?.close()
-        } catch (_: Throwable) {
-        }
-        inputTensor = null
-        outputTensor = null
         boundWorkspace = null
     }
 

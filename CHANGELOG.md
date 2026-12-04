@@ -6,6 +6,28 @@
 
 ---
 
+## [v2.0.2.10-enhance.9] - 2026-12-04
+
+> `versionCode: 120` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.9)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.8` 覆盖升级）
+
+### 性能与体积优化（M3 里程碑）
+- **12 款内置 `.onnx` 模型原生 FP16 化与安装包瘦身**：
+  - 扩展 `export_sr_2x.py` / `prepare_builtin_models.py`，将全部 12 款内置模型重导出为原生 `float16` 输入/权重/输出（含 `apisr_rrdb_x2` 6D `PixelUnshuffle` → `float16` 4D 跨步卷积重写），内置模型总体积由 `~78.0 MiB` 减半至 **`38.99 MiB`**，APK 安装包体积大幅缩减约 **`35 MiB`**。
+  - 根据 Hexagon v79（`8 MB` VTCM）片上存储特性差异化配置 4× 模型分块：`Real-CUGAN Conservative 4×`、`APISR RRDB 4×`、`Real-ESRGAN Anime 6B 4×` 升级至 **`192` Tile（`overlap=16`）**（`480×704` 单图仅 15 块、`200 ms`），平铺卷积架构 `AnimeVideo v3 4×` 保持 `128` Tile 使特征图 100% 驻留片上 VTCM。
+- **FP16/FP32 动态双栈 I/O 与 ARM64 NEON 加速**：
+  - `EnhanceModelRegistry`、`OrtQnnUpscaler`（`Api24OrtSessionHolder`）与 `NativeTileBridge` 动态分派 `FLOAT16` / `FLOAT`，100% 保留 SAF 导入外部 FP32 / FP16 `.onnx` 模型兼容性。
+  - `sr_tile.cpp` 引入 `vld4_u8` 向量化提取与 `vcvt_f16_f32` / `vcvt_f32_f16` 硬件半精度转换，分块重叠条带累加保持 FP32 精度。
+- **CPU/NPU 分块双缓冲流水线 + 双线程保序异步编码 + 快速精确 GME**：
+  - `NativeTileBridge.Workspace` 升级双槽 Direct `ByteBuffer` 乒乓缓冲，在双 `THREAD_PRIORITY_DISPLAY` 线程上并行重叠 NPU 推理与 CPU 分块提取/融合。
+  - `sr_anim.cpp` 升级双工作线程按帧序号保序提交 `WebPMux`（`>= 2 MP` `method=0`）、ARM64 NEON `RGBA→ARGB` 向量化入队，以及 `nativeEstimateGlobalMotion` 亮度预计算 + `bestSad` 提前截断。
+
+### 验证结果
+- **JVM 单元测试**：`60 / 60` 用例全部通过（含 FP16/FP32 张量契约与 `192` Tile 4× 融合几何校验）。
+- **实机验证（骁龙 8 Elite `HONOR PTP-AN70 / SM8750`）**：
+  - 41 帧 `480×704 → 1920×2816` 动图：原生 4× `AnimeVideo v3` 热缓存端到端耗时降至 **`5.24 s`（较基线 `10.60 s` 提速 `2.02×`）**，首次在线编译冷启动 `5.79 s`；产物 `12.27 MiB`（`ALPH=0`，与 M2 像素均差仅 `0.32 px`）。
+  - 24 帧局部运动 `480×640 → 1920×2560` GIF：`AnimeVideo v3` 4× 耗时降至 **`1.25 s`（较基线 `2.85 s` 提速 `2.29×`）**。
+  - 静态图 `480×704`：`Real-CUGAN Conservative 4×`（`192` Tile）仅 **`200 ms`**，`APISR RRDB 2×`（FP16 4D-Conv）仅 **`201 ms`**（零 QNN `6007` 报错）。
+
 ## [v2.0.2.10-enhance.8] - 2026-12-04
 
 > `versionCode: 119` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.8)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.7` 覆盖升级）

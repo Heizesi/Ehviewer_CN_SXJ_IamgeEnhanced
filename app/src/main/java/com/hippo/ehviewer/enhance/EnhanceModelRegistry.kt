@@ -37,13 +37,15 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
 
-data class ParsedModelHeader(
+data class ParsedModelHeader @JvmOverloads constructor(
     val inputCount: Int,
     val outputCount: Int,
     val inputIsFloat: Boolean,
     val outputIsFloat: Boolean,
     val inputShape: LongArray,
     val outputShape: LongArray,
+    val inputIsFloat16: Boolean = false,
+    val outputIsFloat16: Boolean = false,
 )
 
 sealed class ModelValidationResult {
@@ -685,8 +687,8 @@ class EnhanceModelRegistry internal constructor(
 
         /**
          * Enforces the unified ONNX contract for NPU super-resolution models:
-         * single NCHW FP32 static square input `[1, 3, H, H]` (`64 <= H <= 1024`) ->
-         * single NCHW FP32 output `[1, 3, s*H, s*H]` (`s in 2..4`).
+         * single NCHW FP32/FP16 static square input `[1, 3, H, H]` (`64 <= H <= 1024`) ->
+         * single NCHW FP32/FP16 output `[1, 3, s*H, s*H]` (`s in 2..4`).
          */
         @JvmStatic
         fun validateTensorContract(header: ParsedModelHeader): ModelValidationResult {
@@ -695,9 +697,11 @@ class EnhanceModelRegistry internal constructor(
                     "Model must have 1 input and 1 output (found ${header.inputCount} in / ${header.outputCount} out)"
                 )
             }
-            if (!header.inputIsFloat || !header.outputIsFloat) {
+            val validInType = header.inputIsFloat || header.inputIsFloat16
+            val validOutType = header.outputIsFloat || header.outputIsFloat16
+            if (!validInType || !validOutType) {
                 return ModelValidationResult.Invalid(
-                    "Model input and output tensors must be FP32 FLOAT"
+                    "Model input and output tensors must be FP32 FLOAT or FP16 FLOAT16"
                 )
             }
             val inShape = header.inputShape
@@ -802,13 +806,17 @@ private object Api24OrtModelHeaderInspector {
                 val outEntries = session.outputInfo.entries.toList()
                 val inTensorInfo = inEntries.firstOrNull()?.value?.info as? TensorInfo
                 val outTensorInfo = outEntries.firstOrNull()?.value?.info as? TensorInfo
+                val inType = inTensorInfo?.onnxType
+                val outType = outTensorInfo?.onnxType
                 return ParsedModelHeader(
                     inputCount = session.numInputs.toInt(),
                     outputCount = session.numOutputs.toInt(),
-                    inputIsFloat = inTensorInfo?.onnxType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                    outputIsFloat = outTensorInfo?.onnxType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    inputIsFloat = inType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    outputIsFloat = outType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
                     inputShape = inTensorInfo?.shape ?: LongArray(0),
                     outputShape = outTensorInfo?.shape ?: LongArray(0),
+                    inputIsFloat16 = inType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    outputIsFloat16 = outType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                 )
             }
         }

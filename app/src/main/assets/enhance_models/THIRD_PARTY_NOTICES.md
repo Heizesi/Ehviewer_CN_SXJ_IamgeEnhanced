@@ -1,8 +1,8 @@
 # Third-Party Notices for Built-in Super-Resolution Models
 
 All `.onnx` models under `app/src/main/assets/enhance_models/` are converted directly
-from upstream public PyTorch checkpoints into standard static-shape ONNX models
-(`input: [1, 3, T, T]` float32 `[0, 1]`, `output: [1, 3, s*T, s*T]` float32 `[0, 1]`).
+from upstream public PyTorch checkpoints into standard static-shape FP16 ONNX models
+(`input: [1, 3, T, T]` float16 `[0, 1]`, `output: [1, 3, s*T, s*T]` float16 `[0, 1]`).
 
 ## AnimeVideo v3 (BSD-3-Clause)
 
@@ -48,15 +48,15 @@ from upstream public PyTorch checkpoints into standard static-shape ONNX models
 
 ## Model Artifact Inventory
 
-- `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`): scale=2x, tile=256, overlap=16, size=2498231 bytes, sha256=`9d1b1d97cd1ceff73f1089f26701ecf3ff6f075cc1260027dcec447e3469b1f8`
-- `realesr_animevideov3_x3.onnx` (`realesr_animevideov3_x3`): scale=3x, tile=192, overlap=12, size=2498603 bytes, sha256=`fc0306e249fcef53e064c755b6f8c3703ff1fe51773d072595d5efe1d05d7180`
-- `realesr_animevideov3_x4.onnx` (`realesr_animevideov3_x4`): scale=4x, tile=128, overlap=12, size=2495505 bytes, sha256=`f234b1ba205503076c5e4f6e318e685cd8d742e16bd1f850b5542329d3df155f`
-- `realcugan_conservative_x2.onnx` (`realcugan_conservative_x2`): scale=2x, tile=256, overlap=16, size=5165415 bytes, sha256=`9d1375aa372609a94385a8bd50ef35e367fd51989fcdea186460e0617662c247`
-- `realcugan_conservative_x3.onnx` (`realcugan_conservative_x3`): scale=3x, tile=192, overlap=12, size=5172315 bytes, sha256=`2cc71fc17dbb29db7da1d265841b62c563c22254ae5dcaf565b3bd704452756a`
-- `realcugan_conservative_x4.onnx` (`realcugan_conservative_x4`): scale=4x, tile=128, overlap=12, size=5655842 bytes, sha256=`ece0c99d8a9d4e29f0a5b66c4e5b1d6519cdce7cb0ac02301c624121b92fa2bb`
-- `apisr_rrdb_x2.onnx` (`apisr_rrdb_x2`): scale=2x, tile=256, overlap=16, size=18005077 bytes, sha256=`be7d722d162e58926892ad94e060b8344e28d88830413c98597cb195d073ba6e`
-- `apisr_rrdb_x4.onnx` (`apisr_rrdb_x4`): scale=4x, tile=128, overlap=12, size=17983694 bytes, sha256=`f4d25d0eb1d4ebb4575d799cd813b230867b23ced4283905f16539258ead3c99`
-- `realesrgan_anime_6b_x4.onnx` (`realesrgan_anime_6b_x4`): scale=4x, tile=128, overlap=12, size=17983694 bytes, sha256=`b7ea666a91a61a7237c4291b871dac7819373b2211ff82a86c522f24387d3e54`
-- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=2412415 bytes, sha256=`52cf3b11d7ce844b0321906d94a08f97d769e668f035fe36dd5b38a50a3bc9d4`
-- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=1224796 bytes, sha256=`23739d907d6fa9d4b0bb3b3a07a1d877c33e61bb5b9f83024e5a8832c20c290a`
-- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=186518 bytes, sha256=`106885b68ce28fcac9135f2eb290180e1efa7c7844f658f5fee74f688d13fb7f`
+- `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`): scale=2x, tile=256, overlap=16, size=1255380 bytes, sha256=`c00541c03d7665f4b697864446084e5c2839ef31bed2d5fa657771d1d5739308`
+- `realesr_animevideov3_x3.onnx` (`realesr_animevideov3_x3`): scale=3x, tile=192, overlap=12, size=1255752 bytes, sha256=`f0db5be2035c7556bd85debb85e10d30dc81a818cd6998d5d8e4b96613876f61`
+- `realesr_animevideov3_x4.onnx` (`realesr_animevideov3_x4`): scale=4x, tile=128, overlap=12, size=1252654 bytes, sha256=`9bf24be72ed1611c4fe6a40163c51c4e7e1a9c6bff9fc751753a77cc3d303503`
+- `realcugan_conservative_x2.onnx` (`realcugan_conservative_x2`): scale=2x, tile=256, overlap=16, size=2597883 bytes, sha256=`273681d10173611fed201ee91ca2b19ab0908b61229dbfc6ad27e5b491efbdd3`
+- `realcugan_conservative_x3.onnx` (`realcugan_conservative_x3`): scale=3x, tile=192, overlap=12, size=2601323 bytes, sha256=`1c9bd871ad5584298238b4056fb0c5ab5c93ad72ea6f03c20eec0927338787db`
+- `realcugan_conservative_x4.onnx` (`realcugan_conservative_x4`): scale=4x, tile=192, overlap=16, size=2843876 bytes, sha256=`20177c0e4fd92eb192b92541b33e993449a25fa2b8eacd1098e96d621c71db5d`
+- `apisr_rrdb_x2.onnx` (`apisr_rrdb_x2`): scale=2x, tile=256, overlap=16, size=9058715 bytes, sha256=`9a16031e2f6c04ea93c3d90651b20ea04b00831740c5773ba308903326f98e89`
+- `apisr_rrdb_x4.onnx` (`apisr_rrdb_x4`): scale=4x, tile=192, overlap=16, size=9047990 bytes, sha256=`bebfbf19cc8106b5ccbed09e82ac03a86b5e9348ad2209a47f03625497a82301`
+- `realesrgan_anime_6b_x4.onnx` (`realesrgan_anime_6b_x4`): scale=4x, tile=192, overlap=16, size=9047990 bytes, sha256=`a85752da0ffa73e4f2db613a619fa1ea87c10610648f640607d06783dcb4e356`
+- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=1211108 bytes, sha256=`34bd7b41a24b30d5dc9033d1642673e8a3ff099c3fb353097c3558e254d2d73a`
+- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=615362 bytes, sha256=`8c09e58e09c979529affa952a8a958ae8ae98ec2b4bb30af3b73bdbfb526ecb3`
+- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=96190 bytes, sha256=`fbf762f9b5d819ee46a4c99e3af0510c4fe40e112ad10bff8749d52e60d0069e`

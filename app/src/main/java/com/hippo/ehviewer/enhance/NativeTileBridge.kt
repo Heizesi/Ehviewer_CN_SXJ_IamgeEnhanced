@@ -75,42 +75,56 @@ object NativeTileBridge {
     }
 
     /**
-     * Reusable direct NCHW FP32 buffers + C++ dual-strip blending workspace confined to the
-     * single enhancement worker thread.
+     * Reusable direct NCHW FP32/FP16 double-buffered slots + C++ dual-strip blending workspace.
      */
-    class Workspace(
+    class Workspace @JvmOverloads constructor(
         val tileSize: Int,
         val overlapOut: Int,
         maxOutputWidth: Int,
         val scale: Int = EnhanceConfig.FIXED_SCALE,
         val rawNativeScale: Int = scale,
         effectiveTileOutSize: Int = tileSize * scale,
+        val inputFp16: Boolean = false,
+        val rawOutputFp16: Boolean = false,
     ) : Closeable {
+        companion object {
+            const val SLOT_COUNT = 2
+        }
+
+        class BufferSlot(
+            inputByteCount: Int,
+            outputByteCount: Int,
+            rawOutputByteCount: Int,
+            shareModelOutputWithOutput: Boolean,
+        ) {
+            val inputByteBuffer: ByteBuffer =
+                ByteBuffer.allocateDirect(inputByteCount).order(ByteOrder.nativeOrder())
+            val outputByteBuffer: ByteBuffer =
+                ByteBuffer.allocateDirect(outputByteCount).order(ByteOrder.nativeOrder())
+            val modelOutputByteBuffer: ByteBuffer =
+                if (shareModelOutputWithOutput) outputByteBuffer
+                else ByteBuffer.allocateDirect(rawOutputByteCount).order(ByteOrder.nativeOrder())
+        }
+
         val tileOutSize: Int = effectiveTileOutSize
         val rawTileOutSize: Int = tileSize * rawNativeScale
-        val inputByteCount: Int = tileSize * tileSize * 3 * 4
-        val outputByteCount: Int = tileOutSize * tileOutSize * 3 * 4
-        val rawOutputByteCount: Int = rawTileOutSize * rawTileOutSize * 3 * 4
+        val outputFp16: Boolean = if (rawTileOutSize == tileOutSize) rawOutputFp16 else false
+        val inputByteCount: Int = tileSize * tileSize * 3 * (if (inputFp16) 2 else 4)
+        val outputByteCount: Int = tileOutSize * tileOutSize * 3 * (if (outputFp16) 2 else 4)
+        val rawOutputByteCount: Int = rawTileOutSize * rawTileOutSize * 3 * (if (rawOutputFp16) 2 else 4)
 
-        val inputByteBuffer: ByteBuffer =
-            ByteBuffer.allocateDirect(inputByteCount).order(ByteOrder.nativeOrder())
-        val outputByteBuffer: ByteBuffer =
-            ByteBuffer.allocateDirect(outputByteCount).order(ByteOrder.nativeOrder())
-        val modelOutputByteBuffer: ByteBuffer =
-            if (rawTileOutSize == tileOutSize) outputByteBuffer
-            else ByteBuffer.allocateDirect(rawOutputByteCount).order(ByteOrder.nativeOrder())
-
-        private var cascadeMidBuffer: ByteBuffer? = null
-
-        fun obtainCascadeMidBuffer(): ByteBuffer {
-            var buf = cascadeMidBuffer
-            if (buf == null || buf.capacity() < rawOutputByteCount) {
-                buf = ByteBuffer.allocateDirect(rawOutputByteCount).order(ByteOrder.nativeOrder())
-                cascadeMidBuffer = buf
-            }
-            buf.clear()
-            return buf
+        val slots: Array<BufferSlot> = Array(SLOT_COUNT) {
+            BufferSlot(
+                inputByteCount = inputByteCount,
+                outputByteCount = outputByteCount,
+                rawOutputByteCount = rawOutputByteCount,
+                shareModelOutputWithOutput = (rawTileOutSize == tileOutSize && rawOutputFp16 == outputFp16),
+            )
         }
+
+        val inputByteBuffer: ByteBuffer get() = slots[0].inputByteBuffer
+        val outputByteBuffer: ByteBuffer get() = slots[0].outputByteBuffer
+        val modelOutputByteBuffer: ByteBuffer get() = slots[0].modelOutputByteBuffer
 
         @Volatile
         private var stripHandle: Long = 0L
@@ -135,32 +149,40 @@ object NativeTileBridge {
             return stripHandle
         }
 
+        @JvmOverloads
         fun extractTile(
             srcBitmap: Bitmap,
             srcX: Int,
             srcY: Int,
             unpremultiplyAlpha: Boolean,
+            slotIndex: Int = 0,
         ): Boolean {
             ensureLoaded()
+            val slot = slots[slotIndex and 1]
+            slot.inputByteBuffer.clear()
             return nativeExtractTileToNchwFloat(
                 srcBitmap = srcBitmap,
-                dstByteBuffer = inputByteBuffer,
+                dstByteBuffer = slot.inputByteBuffer,
                 srcX = srcX,
                 srcY = srcY,
                 tileSize = tileSize,
                 unpremultiplyAlpha = unpremultiplyAlpha,
+                dstIsFp16 = inputFp16,
             )
         }
 
-        fun resampleModelOutputToOutputIfNeeded(): Boolean {
+        @JvmOverloads
+        fun resampleModelOutputToOutputIfNeeded(slotIndex: Int = 0): Boolean {
             if (rawTileOutSize == tileOutSize) {
                 return true
             }
             ensureLoaded()
+            val slot = slots[slotIndex and 1]
             return nativeResampleTilePlanarChw(
-                srcByteBuffer = modelOutputByteBuffer,
+                srcByteBuffer = slot.modelOutputByteBuffer,
                 srcTileOutSize = rawTileOutSize,
-                dstByteBuffer = outputByteBuffer,
+                srcIsFp16 = rawOutputFp16,
+                dstByteBuffer = slot.outputByteBuffer,
                 dstTileOutSize = tileOutSize,
             )
         }
@@ -176,11 +198,13 @@ object NativeTileBridge {
             maskBw: Int = 0,
             maskBh: Int = 0,
             blockOutSize: Int = 0,
+            slotIndex: Int = 0,
         ): Boolean {
             ensureLoaded()
             val handle = ensureStripHandle(dstBitmap.width)
+            val slot = slots[slotIndex and 1]
             return nativeBlendTileRowStripToBitmap(
-                srcByteBuffer = outputByteBuffer,
+                srcByteBuffer = slot.outputByteBuffer,
                 srcBitmap = srcBitmap,
                 dstBitmap = dstBitmap,
                 tileOutSize = tileOutSize,
@@ -201,6 +225,7 @@ object NativeTileBridge {
                 maskBw = maskBw,
                 maskBh = maskBh,
                 blockOutSize = blockOutSize,
+                srcIsFp16 = outputFp16,
             )
         }
 
@@ -214,10 +239,12 @@ object NativeTileBridge {
             maskBw: Int = 0,
             maskBh: Int = 0,
             blockOutSize: Int = 0,
+            slotIndex: Int = 0,
         ): Boolean {
             ensureLoaded()
+            val slot = slots[slotIndex and 1]
             return nativeBlendRoiToBitmap(
-                srcByteBuffer = outputByteBuffer,
+                srcByteBuffer = slot.outputByteBuffer,
                 srcBitmap = srcBitmap,
                 dstBitmap = dstBitmap,
                 tileOutSize = tileOutSize,
@@ -237,6 +264,7 @@ object NativeTileBridge {
                 maskBw = maskBw,
                 maskBh = maskBh,
                 blockOutSize = blockOutSize,
+                srcIsFp16 = outputFp16,
             )
         }
 
@@ -260,11 +288,13 @@ object NativeTileBridge {
             maskBw: Int = 0,
             maskBh: Int = 0,
             blockOutSize: Int = 0,
+            slotIndex: Int = 0,
         ): Boolean {
             ensureLoaded()
             val handle = ensureStripHandle(dstBitmap.width)
+            val slot = slots[slotIndex and 1]
             return nativeBlendPartialGridTile(
-                srcByteBuffer = if (isDirty) outputByteBuffer else null,
+                srcByteBuffer = if (isDirty) slot.outputByteBuffer else null,
                 srcBitmap = srcBitmap,
                 dstBitmap = dstBitmap,
                 tileOutSize = tileOutSize,
@@ -289,6 +319,7 @@ object NativeTileBridge {
                 maskBw = maskBw,
                 maskBh = maskBh,
                 blockOutSize = blockOutSize,
+                srcIsFp16 = outputFp16,
             )
         }
 
@@ -328,6 +359,7 @@ object NativeTileBridge {
         srcY: Int,
         tileSize: Int,
         unpremultiplyAlpha: Boolean,
+        dstIsFp16: Boolean = false,
     ): Boolean
 
     @JvmStatic
@@ -353,6 +385,7 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
+        srcIsFp16: Boolean = false,
     ): Boolean
 
     @JvmStatic
@@ -377,6 +410,7 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
+        srcIsFp16: Boolean = false,
     ): Boolean
 
     @JvmStatic
@@ -414,12 +448,14 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
+        srcIsFp16: Boolean = false,
     ): Boolean
 
     @JvmStatic
     external fun nativeResampleTilePlanarChw(
         srcByteBuffer: ByteBuffer,
         srcTileOutSize: Int,
+        srcIsFp16: Boolean = false,
         dstByteBuffer: ByteBuffer,
         dstTileOutSize: Int,
     ): Boolean
@@ -428,10 +464,12 @@ object NativeTileBridge {
     external fun nativeExtractSubTilePlanarBlurred(
         srcByteBuffer: ByteBuffer,
         srcSize: Int,
+        srcIsFp16: Boolean = false,
         cropX: Int,
         cropY: Int,
         dstByteBuffer: ByteBuffer,
         dstSize: Int,
+        dstIsFp16: Boolean = false,
         sigma: Float,
     ): Boolean
 

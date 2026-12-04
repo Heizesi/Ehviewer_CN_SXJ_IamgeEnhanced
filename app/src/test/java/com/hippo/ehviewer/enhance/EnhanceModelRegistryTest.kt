@@ -80,10 +80,10 @@ class EnhanceModelRegistryTest {
             "realesr_animevideov3_x4" to (4 to 128),
             "realcugan_conservative_x2" to (2 to 256),
             "realcugan_conservative_x3" to (3 to 192),
-            "realcugan_conservative_x4" to (4 to 128),
+            "realcugan_conservative_x4" to (4 to 192),
             "apisr_rrdb_x2" to (2 to 256),
-            "apisr_rrdb_x4" to (4 to 128),
-            "realesrgan_anime_6b_x4" to (4 to 128),
+            "apisr_rrdb_x4" to (4 to 192),
+            "realesrgan_anime_6b_x4" to (4 to 192),
             "animejanai_compact_x2" to (2 to 256),
             "animejanai_hd_v3_ultracompact_x2" to (2 to 256),
             "animejanai_hd_v3_suc_x2" to (2 to 256),
@@ -94,6 +94,9 @@ class EnhanceModelRegistryTest {
             val (expScale, expTile) = expectedSpecs.getValue(spec.id)
             assertEquals("Unexpected scale for ${spec.id}", expScale, spec.scale)
             assertEquals("Unexpected tileSize for ${spec.id}", expTile, spec.tileSize)
+            if (expScale == 4 && expTile == 192) {
+                assertEquals("Expected overlap=16 on 192-tile 4x model ${spec.id}", 16, spec.overlap)
+            }
             assertEquals(ModelSource.BUILTIN, spec.source)
             val unpacked = registry.ensureModelFileReady(spec)
             assertTrue(unpacked.isFile)
@@ -123,6 +126,31 @@ class EnhanceModelRegistryTest {
         assertTrue(valid4x is ModelValidationResult.Valid)
         assertEquals(128, (valid4x as ModelValidationResult.Valid).tileSize)
         assertEquals(4, valid4x.scale)
+
+        // Valid FP16 models (both 2x 256 and 4x 192)
+        val validFp162x = EnhanceModelRegistry.validateTensorContract(
+            validHeader(256, 2).copy(
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsFloat16 = true,
+                outputIsFloat16 = true,
+            )
+        )
+        assertTrue(validFp162x is ModelValidationResult.Valid)
+        assertEquals(256, (validFp162x as ModelValidationResult.Valid).tileSize)
+        assertEquals(2, validFp162x.scale)
+
+        val validFp164x = EnhanceModelRegistry.validateTensorContract(
+            validHeader(192, 4).copy(
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsFloat16 = true,
+                outputIsFloat16 = true,
+            )
+        )
+        assertTrue(validFp164x is ModelValidationResult.Valid)
+        assertEquals(192, (validFp164x as ModelValidationResult.Valid).tileSize)
+        assertEquals(4, validFp164x.scale)
 
         // Reject 1x and 5x models
         val r1x = EnhanceModelRegistry.validateTensorContract(

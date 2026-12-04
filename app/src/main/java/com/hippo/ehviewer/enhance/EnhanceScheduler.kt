@@ -360,6 +360,12 @@ class EnhanceScheduler(
 
             val task = nextTask ?: continue
             try {
+                try {
+                    Process.setThreadPriority(
+                        if (task.isPreload) Process.THREAD_PRIORITY_DEFAULT else Process.THREAD_PRIORITY_DISPLAY
+                    )
+                } catch (_: Throwable) {
+                }
                 task.execute()
             } catch (t: Throwable) {
                 EnhanceLog.e("Uncaught exception in enhancement task ${task.key}", t)

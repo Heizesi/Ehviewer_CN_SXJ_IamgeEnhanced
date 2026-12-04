@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import copy
 from dataclasses import dataclass
 import hashlib
 import inspect
@@ -84,6 +85,7 @@ class ExportReport:
     max_abs_diff: float
     mean_abs_diff: float
     op_histogram: dict[str, int]
+    tensor_dtype: str = "float32"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -132,6 +134,13 @@ def rewrite_6d_pixel_unshuffle_to_conv(model_proto: onnx.ModelProto) -> tuple[on
                 nodes_by_output[out] = node
 
     existing_inits = {init.name for init in graph.initializer}
+    elem_types: dict[str, int] = {}
+    for vi in list(graph.input) + list(graph.output) + list(graph.value_info):
+        if vi.type.HasField("tensor_type"):
+            elem_types[vi.name] = int(vi.type.tensor_type.elem_type)
+    for init in graph.initializer:
+        elem_types[init.name] = int(init.data_type)
+
     rewritten_count = 0
     to_remove: set[int] = set()
     replacements: dict[int, onnx.NodeProto] = {}
@@ -167,7 +176,9 @@ def rewrite_6d_pixel_unshuffle_to_conv(model_proto: onnx.ModelProto) -> tuple[on
             continue
 
         r = r_h
-        weight_arr = np.zeros((c * r * r, c, r, r), dtype=np.float32)
+        inp_elem_type = elem_types.get(n0.input[0], onnx.TensorProto.FLOAT)
+        weight_dtype = np.float16 if inp_elem_type == onnx.TensorProto.FLOAT16 else np.float32
+        weight_arr = np.zeros((c * r * r, c, r, r), dtype=weight_dtype)
         for ch in range(c):
             for dy in range(r):
                 for dx in range(r):
@@ -217,11 +228,15 @@ def rewrite_6d_pixel_unshuffle_to_conv(model_proto: onnx.ModelProto) -> tuple[on
     return model_proto, rewritten_count
 
 
-def _extract_static_shape(value_info: onnx.ValueInfoProto) -> list[int]:
+def _extract_static_shape(
+    value_info: onnx.ValueInfoProto,
+    expected_elem_type: int = onnx.TensorProto.FLOAT,
+) -> list[int]:
     tensor_type = value_info.type.tensor_type
-    if tensor_type.elem_type != onnx.TensorProto.FLOAT:
+    if tensor_type.elem_type != expected_elem_type:
         raise ValueError(
-            f"Tensor '{value_info.name}' must be FLOAT(1), got elem_type={tensor_type.elem_type}"
+            f"Tensor '{value_info.name}' must have elem_type={expected_elem_type}, "
+            f"got elem_type={tensor_type.elem_type}"
         )
     dims: list[int] = []
     for dim in tensor_type.shape.dim:
@@ -238,6 +253,7 @@ def verify_onnx_contract(
     model_proto: onnx.ModelProto,
     tile_size: int,
     expected_scale: int = 2,
+    fp16: bool = False,
 ) -> tuple[int, int, dict[str, int]]:
     """Validate ONNX IO contract, IR/opset versions, and HTP-friendly op set."""
     if expected_scale not in SUPPORTED_SCALES:
@@ -257,8 +273,9 @@ def verify_onnx_contract(
             f"{len(model_proto.graph.input)} inputs / {len(model_proto.graph.output)} outputs"
         )
 
-    in_shape = _extract_static_shape(model_proto.graph.input[0])
-    out_shape = _extract_static_shape(model_proto.graph.output[0])
+    expected_elem = onnx.TensorProto.FLOAT16 if fp16 else onnx.TensorProto.FLOAT
+    in_shape = _extract_static_shape(model_proto.graph.input[0], expected_elem_type=expected_elem)
+    out_shape = _extract_static_shape(model_proto.graph.output[0], expected_elem_type=expected_elem)
     expected_in = [1, 3, tile_size, tile_size]
     expected_out = [1, 3, tile_size * expected_scale, tile_size * expected_scale]
     if in_shape != expected_in:
@@ -304,8 +321,10 @@ def verify_numerical_equivalence(
         torch_out = torch_model(torch.from_numpy(sample_np)).cpu().numpy()
 
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    input_name = session.get_inputs()[0].name
-    ort_out = session.run(None, {input_name: sample_np})[0]
+    in_meta = session.get_inputs()[0]
+    input_name = in_meta.name
+    ort_in = sample_np.astype(np.float16) if in_meta.type == "tensor(float16)" else sample_np
+    ort_out = session.run(None, {input_name: ort_in})[0]
 
     if torch_out.shape != ort_out.shape:
         raise ValueError(f"Shape mismatch between PyTorch {torch_out.shape} and ORT {ort_out.shape}")
@@ -329,6 +348,7 @@ def export_pth_to_onnx(
     seed: int = 42,
     allow_4x_downsample: bool = False,
     target_scale: int | None = None,
+    fp16: bool = False,
 ) -> ExportReport:
     """Load a PyTorch SR checkpoint with Spandrel, export to static ONNX, simplify, and verify."""
     if not pth_path.is_file():
@@ -362,13 +382,14 @@ def export_pth_to_onnx(
             f"Unsupported model conversion: native scale={descriptor.scale} -> target={desired_scale}"
         )
     effective_scale = desired_scale
-
-    dummy_input = torch.zeros(1, 3, tile_size, tile_size, dtype=torch.float32)
+    export_model = copy.deepcopy(torch_model).half().eval() if fp16 else torch_model
+    dummy_dtype = torch.float16 if fp16 else torch.float32
+    dummy_input = torch.zeros(1, 3, tile_size, tile_size, dtype=dummy_dtype)
 
     buffer = io.BytesIO()
     with torch.no_grad():
         torch.onnx.export(
-            torch_model,
+            export_model,
             (dummy_input,),
             buffer,
             input_names=["input"],
@@ -386,7 +407,7 @@ def export_pth_to_onnx(
     sim_proto, _ = rewrite_6d_pixel_unshuffle_to_conv(sim_proto)
 
     ir_version, actual_opset, op_hist = verify_onnx_contract(
-        sim_proto, tile_size=tile_size, expected_scale=effective_scale
+        sim_proto, tile_size=tile_size, expected_scale=effective_scale, fp16=fp16
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -417,6 +438,7 @@ def export_pth_to_onnx(
         max_abs_diff=max_abs_diff,
         mean_abs_diff=mean_abs_diff,
         op_histogram=op_hist,
+        tensor_dtype="float16" if fp16 else "float32",
     )
 
 
@@ -444,6 +466,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Wrap native 4x model with AvgPool2d(2, 2) to export 2x output when --target-scale is omitted",
     )
+    parser.add_argument(
+        "--fp16",
+        action="store_true",
+        help="Export native float16 inputs, weights, and outputs instead of float32",
+    )
     return parser.parse_args(argv)
 
 
@@ -457,6 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_diff_threshold=args.max_diff,
         allow_4x_downsample=args.allow_4x_downsample,
         target_scale=args.target_scale,
+        fp16=args.fp16,
     )
     print(f"Exported: {report.output_path}")
     print(

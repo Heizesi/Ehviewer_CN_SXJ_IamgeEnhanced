@@ -83,14 +83,17 @@ class TilePlanTest {
             Triple(3, 192, 12),
             Triple(4, 128, 12),
             Triple(4, 128, 32),
+            Triple(4, 192, 16),
         )
         val dimensions = listOf(
             96 to 80,      // single-tile fast path
             128 to 128,    // exact 4x tile
-            192 to 192,    // exact 3x tile
+            192 to 192,    // exact 3x/4x tile
             313 to 487,    // prime odd multi-tile with 4-tile corners
+            480 to 704,    // benchmark WebP resolution
             520 to 1600,   // tall strip
         )
+        assertEquals(15, TilePlan.create(480, 704, tileSize = 192, overlapIn = 16, scale = 4).tileCount)
         for ((scale, tileSize, overlapIn) in configs) {
             for ((w, h) in dimensions) {
                 val plan = TilePlan.create(w, h, tileSize = tileSize, overlapIn = overlapIn, scale = scale)

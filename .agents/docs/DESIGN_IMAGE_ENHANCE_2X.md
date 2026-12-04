@@ -272,24 +272,24 @@ app/src/main/
 `EnhanceModelRegistry.validateModel` 校验流程：
 1. 拒绝 `> 100 MB` 外部文件；
 2. 纯 CPU `OptLevel.NO_OPT` 快速解析计算图元信息，不触发 QNN 编译；
-3. 强制单输入 `FLOAT [1, 3, H, H]`（`64 <= H <= 1024`，拒绝动态维度）→ 单输出 `FLOAT [1, 3, s*H, s*H]`（`s in 2..4`），且导出工具链保证全图节点与 `value_info` 张量秩 **`<= 5` (`MAX_QNN_TENSOR_RANK`)**。
+3. 支持 **FP16/FP32 双栈动态 I/O**：强制单输入 `FLOAT` 或 `FLOAT16` `[1, 3, H, H]`（`64 <= H <= 1024`，拒绝动态维度）→ 单输出 `FLOAT` 或 `FLOAT16` `[1, 3, s*H, s*H]`（`s in 2..4`），且导出工具链保证全图节点与 `value_info` 张量秩 **`<= 5` (`MAX_QNN_TENSOR_RANK`)**。
 
 ### 4.2 内置模型资产清单（APK `assets/enhance_models/manifest.json` `schemaVersion: 2`，全 7 家族 12 模型）
 
 | 家族 ID (`familyId`) | 模型 ID (`id`) | 倍率 | 输入 Tile / 重叠 | 资产文件名 & 大小 | 推荐用途 | 协议 |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| `animevideo_v3` *(默认静图)* | `animevideo_v3_x2` | `2×` | `256` / `16` | `realesr_animevideov3_x2_256.onnx` (`2,498,231 B`) | 静/动通用 | `BSD-3-Clause` |
-| `animevideo_v3` | `realesr_animevideov3_x3` | `3×` | `192` / `12` | `realesr_animevideov3_x3.onnx` (`2,498,603 B`) | 静/动通用 | `BSD-3-Clause` |
-| `animevideo_v3` | `realesr_animevideov3_x4` | `4×` | `128` / `12` | `realesr_animevideov3_x4.onnx` (`2,495,505 B`) | 静/动通用 | `BSD-3-Clause` |
-| `realcugan_conservative` | `realcugan_conservative_x2` | `2×` | `256` / `16` | `realcugan_conservative_x2.onnx` (`5,165,415 B`) | 静图漫画 | `MIT` |
-| `realcugan_conservative` | `realcugan_conservative_x3` | `3×` | `192` / `12` | `realcugan_conservative_x3.onnx` (`5,172,315 B`) | 静图漫画 | `MIT` |
-| `realcugan_conservative` | `realcugan_conservative_x4` | `4×` | `128` / `12` | `realcugan_conservative_x4.onnx` (`5,655,842 B`) | 静图漫画 | `MIT` |
-| `apisr_rrdb` | `apisr_rrdb_x2` | `2×` | `256` / `16` | `apisr_rrdb_x2.onnx` (`18,005,077 B`) | 手绘/压损线稿 | `MIT` |
-| `apisr_rrdb` | `apisr_rrdb_x4` | `4×` | `128` / `12` | `apisr_rrdb_x4.onnx` (`17,983,694 B`) | 手绘/压损线稿 | `MIT` |
-| `realesrgan_anime_6b` | `realesrgan_anime_6b_x4` | `4×` | `128` / `12` | `realesrgan_anime_6b_x4.onnx` (`17,983,694 B`) | 彩图/CG | `BSD-3-Clause` |
-| `animejanai_compact` | `animejanai_compact_x2` | `2×` | `256` / `16` | `animejanai_compact_x2_256.onnx` (`2,412,415 B`) | 静/动纹理 | `CC-BY-NC-SA-4.0` |
-| `animejanai_ultracompact` *(默认动图)* | `animejanai_hd_v3_ultracompact_x2` | `2×` | `256` / `16` | `animejanai_hd_v3_ultracompact_x2.onnx` (`1,224,796 B`) | 动图高速 | `CC-BY-NC-SA-4.0` |
-| `animejanai_suc` | `animejanai_hd_v3_suc_x2` | `2×` | `256` / `16` | `animejanai_hd_v3_suc_x2.onnx` (`186,518 B`) | 极致轻量动图 | `CC-BY-NC-SA-4.0` |
+| `animevideo_v3` *(默认静图)* | `animevideo_v3_x2` | `2×` | `256` / `16` | `realesr_animevideov3_x2_256.onnx` (`1,255,380 B`) | 静/动通用 | `BSD-3-Clause` |
+| `animevideo_v3` | `realesr_animevideov3_x3` | `3×` | `192` / `12` | `realesr_animevideov3_x3.onnx` (`1,255,752 B`) | 静/动通用 | `BSD-3-Clause` |
+| `animevideo_v3` | `realesr_animevideov3_x4` | `4×` | `128` / `12` | `realesr_animevideov3_x4.onnx` (`1,252,654 B`) | 静/动通用（驻留 8MB VTCM） | `BSD-3-Clause` |
+| `realcugan_conservative` | `realcugan_conservative_x2` | `2×` | `256` / `16` | `realcugan_conservative_x2.onnx` (`2,597,883 B`) | 静图漫画 | `MIT` |
+| `realcugan_conservative` | `realcugan_conservative_x3` | `3×` | `192` / `12` | `realcugan_conservative_x3.onnx` (`2,601,323 B`) | 静图漫画 | `MIT` |
+| `realcugan_conservative` | `realcugan_conservative_x4` | `4×` | `192` / `16` | `realcugan_conservative_x4.onnx` (`2,843,876 B`) | 静图漫画 | `MIT` |
+| `apisr_rrdb` | `apisr_rrdb_x2` | `2×` | `256` / `16` | `apisr_rrdb_x2.onnx` (`9,058,715 B`) | 手绘/压损线稿 | `MIT` |
+| `apisr_rrdb` | `apisr_rrdb_x4` | `4×` | `192` / `16` | `apisr_rrdb_x4.onnx` (`9,047,990 B`) | 手绘/压损线稿 | `MIT` |
+| `realesrgan_anime_6b` | `realesrgan_anime_6b_x4` | `4×` | `192` / `16` | `realesrgan_anime_6b_x4.onnx` (`9,047,990 B`) | 彩图/CG | `BSD-3-Clause` |
+| `animejanai_compact` | `animejanai_compact_x2` | `2×` | `256` / `16` | `animejanai_compact_x2_256.onnx` (`1,211,108 B`) | 静/动纹理 | `CC-BY-NC-SA-4.0` |
+| `animejanai_ultracompact` *(默认动图)* | `animejanai_hd_v3_ultracompact_x2` | `2×` | `256` / `16` | `animejanai_hd_v3_ultracompact_x2.onnx` (`615,362 B`) | 动图高速 | `CC-BY-NC-SA-4.0` |
+| `animejanai_suc` | `animejanai_hd_v3_suc_x2` | `2×` | `256` / `16` | `animejanai_hd_v3_suc_x2.onnx` (`96,190 B`) | 极致轻量动图 | `CC-BY-NC-SA-4.0` |
 | *(SAF 自定义导入)* | *(动态 ID)* | `2×–4×` | `64..1024` | `files/enhance_models/custom/*.onnx` (`≤ 100 MB`) | 用户自选 | — |
 
 ### 4.3 配套导出工具链（`tools/export_sr_onnx/`）

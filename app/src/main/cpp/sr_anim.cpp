@@ -28,10 +28,18 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define SR_ANIM_USE_NEON 1
+#else
+#define SR_ANIM_USE_NEON 0
+#endif
 
 #include "ehviewer.h"
 #include "gif/gif_lib.h"
@@ -327,6 +335,7 @@ struct AnimPlayerCtx {
 };
 
 struct MuxStagingSlot {
+    int seq = 0;
     int x0 = 0;
     int y0 = 0;
     int w = 0;
@@ -354,6 +363,8 @@ struct PendingMuxFrame {
 
 struct AnimEncoderCtx {
     static constexpr int kMaxStagingSlots = 2;
+    static constexpr int kNumEncodeWorkers = 2;
+    static constexpr size_t kMaxReadyCompressed = 4U;
     static constexpr int kMaxGopFrames = 48;
 
     int width = 0;
@@ -376,9 +387,11 @@ struct AnimEncoderCtx {
     std::deque<int> jobQueue;
     bool stopWorker = false;
     bool workerFailed = false;
-    std::thread workerThread;
+    std::thread workerThreads[kNumEncodeWorkers];
 
-    // Worker-owned state.
+    // Ordered commit state protected by mtx.
+    std::map<int, PendingMuxFrame> readyFrames;
+    int nextCommitSeq = 0;
     PendingMuxFrame pendingEncoded{};
     int pushedFrames = 0;
     uint64_t statEncodeWorkerUs = 0;
@@ -387,18 +400,24 @@ struct AnimEncoderCtx {
     uint64_t statCanvasPixels = 0;
 
     void shutdownWorker() {
-        if (workerThread.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                stopWorker = true;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stopWorker = true;
+        }
+        cvWorker.notify_all();
+        for (auto &th : workerThreads) {
+            if (th.joinable()) {
+                th.join();
             }
-            cvWorker.notify_all();
-            workerThread.join();
         }
     }
 
     ~AnimEncoderCtx() {
         shutdownWorker();
+        for (auto &kv : readyFrames) {
+            kv.second.clear();
+        }
+        readyFrames.clear();
         pendingEncoded.clear();
         if (mux != nullptr) {
             WebPMuxDelete(mux);
@@ -874,7 +893,45 @@ bool swizzleAndroidRgbaRectToTightArgb(
         const uint8_t *sRow = srcBase + static_cast<size_t>(y0 + r) * srcStride +
                               static_cast<size_t>(x0) * 4U;
         uint32_t *dRow = dstArgb + static_cast<size_t>(r) * static_cast<size_t>(rw);
-        for (int c = 0; c < rw; ++c) {
+        int c = 0;
+#if defined(__aarch64__)
+        for (; c + 16 <= rw; c += 16) {
+            const uint8x16x4_t rgba = vld4q_u8(sRow + static_cast<size_t>(c) * 4U);
+            if (vminvq_u8(rgba.val[3]) == 255U) {
+                uint8x16x4_t bgra;
+                bgra.val[0] = rgba.val[2];
+                bgra.val[1] = rgba.val[1];
+                bgra.val[2] = rgba.val[0];
+                bgra.val[3] = rgba.val[3];
+                vst4q_u8(reinterpret_cast<uint8_t *>(dRow + c), bgra);
+                continue;
+            }
+            for (int k = 0; k < 16; ++k) {
+                const uint8_t *sp = sRow + static_cast<size_t>(c + k) * 4U;
+                const uint8_t a = sp[3];
+                if (a == 255U) {
+                    dRow[c + k] = 0xFF000000U |
+                                  (static_cast<uint32_t>(sp[0]) << 16U) |
+                                  (static_cast<uint32_t>(sp[1]) << 8U) |
+                                  static_cast<uint32_t>(sp[2]);
+                } else if (a == 0U) {
+                    anyAlpha = true;
+                    dRow[c + k] = 0U;
+                } else {
+                    anyAlpha = true;
+                    const uint32_t halfA = static_cast<uint32_t>(a) / 2U;
+                    const uint32_t cr = std::min<uint32_t>(
+                            255U, (static_cast<uint32_t>(sp[0]) * 255U + halfA) / a);
+                    const uint32_t cg = std::min<uint32_t>(
+                            255U, (static_cast<uint32_t>(sp[1]) * 255U + halfA) / a);
+                    const uint32_t cb = std::min<uint32_t>(
+                            255U, (static_cast<uint32_t>(sp[2]) * 255U + halfA) / a);
+                    dRow[c + k] = (static_cast<uint32_t>(a) << 24U) | (cr << 16U) | (cg << 8U) | cb;
+                }
+            }
+        }
+#endif
+        for (; c < rw; ++c) {
             const uint8_t *sp = sRow + static_cast<size_t>(c) * 4U;
             const uint8_t a = sp[3];
             if (a == 255U) {
@@ -930,12 +987,12 @@ bool encodeTightArgbToMemory(
     const int64_t area = static_cast<int64_t>(rw) * static_cast<int64_t>(rh);
     const int cleanQ = std::clamp(quality, 1, 100);
     cfg.quality = static_cast<float>(cleanQ);
-    cfg.method = (area > 1000000LL) ? 1 : ((area > 250000LL) ? 2 : 3);
+    cfg.method = (area >= 2000000LL) ? 0 : ((area > 1000000LL) ? 1 : ((area > 250000LL) ? 2 : 3));
     cfg.sns_strength = 30;
     cfg.filter_strength = (cleanQ >= 88 && area >= 1500000LL) ? 0 : 20;
     cfg.filter_sharpness = 3;
     cfg.partitions = (area >= 500000LL) ? 2 : 0;
-    cfg.thread_level = 1;
+    cfg.thread_level = 0;
     cfg.use_sharp_yuv = (isFirstKeyframe && area <= 2200000LL) ? 1 : 0;
     cfg.alpha_compression = hasAlpha ? 1 : 0;
     cfg.alpha_quality = 90;
@@ -976,6 +1033,7 @@ bool pushPendingMuxFrame(AnimEncoderCtx *ctx, int nextTimestampMs) {
 void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
     for (;;) {
         int slotIdx = -1;
+        bool aborted = false;
         {
             std::unique_lock<std::mutex> lock(ctx->mtx);
             ctx->cvWorker.wait(lock, [&] { return !ctx->jobQueue.empty() || ctx->stopWorker; });
@@ -984,24 +1042,19 @@ void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
             }
             slotIdx = ctx->jobQueue.front();
             ctx->jobQueue.pop_front();
+            aborted = ctx->workerFailed;
         }
 
         const auto t0 = std::chrono::steady_clock::now();
         MuxStagingSlot &slot = ctx->slots[slotIdx];
-        bool ok = true;
-        {
-            std::lock_guard<std::mutex> lock(ctx->mtx);
-            if (ctx->workerFailed) {
-                ok = false;
-            }
-        }
-        if (ok) {
-            if (!pushPendingMuxFrame(ctx, slot.timestampMs)) {
-                ok = false;
-            }
-        }
+        const int seq = slot.seq;
+        const int sx0 = slot.x0;
+        const int sy0 = slot.y0;
+        const int sts = slot.timestampMs;
+        const bool isFirstKey = (seq == 0);
+
         WebPMemoryWriter writer{};
-        const bool isFirstKey = (ctx->pushedFrames == 0 && !ctx->pendingEncoded.valid);
+        bool ok = !aborted;
         if (ok) {
             ok = encodeTightArgbToMemory(
                     slot.argb.data(),
@@ -1018,17 +1071,39 @@ void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
 
         {
             std::lock_guard<std::mutex> lock(ctx->mtx);
-            ctx->statEncodeWorkerUs += us;
-            if (ok) {
-                ctx->pendingEncoded.valid = true;
-                ctx->pendingEncoded.writer = writer;
-                ctx->pendingEncoded.x0 = slot.x0;
-                ctx->pendingEncoded.y0 = slot.y0;
-                ctx->pendingEncoded.timestampMs = slot.timestampMs;
-            } else {
-                ctx->workerFailed = true;
-            }
             ctx->slotBusy[slotIdx] = false;
+            ctx->statEncodeWorkerUs += us;
+            if (!ok || ctx->workerFailed) {
+                if (ok) {
+                    WebPMemoryWriterClear(&writer);
+                }
+                ctx->workerFailed = true;
+            } else {
+                PendingMuxFrame encoded{};
+                encoded.valid = true;
+                encoded.writer = writer;
+                encoded.x0 = sx0;
+                encoded.y0 = sy0;
+                encoded.timestampMs = sts;
+                ctx->readyFrames[seq] = encoded;
+
+                while (!ctx->workerFailed) {
+                    auto it = ctx->readyFrames.find(ctx->nextCommitSeq);
+                    if (it == ctx->readyFrames.end()) {
+                        break;
+                    }
+                    if (!pushPendingMuxFrame(ctx, it->second.timestampMs)) {
+                        it->second.clear();
+                        ctx->readyFrames.erase(it);
+                        ctx->workerFailed = true;
+                        break;
+                    }
+                    ctx->pendingEncoded = it->second;
+                    it->second.valid = false;
+                    ctx->readyFrames.erase(it);
+                    ctx->nextCommitSeq++;
+                }
+            }
         }
         ctx->cvProducer.notify_all();
     }
@@ -1671,7 +1746,9 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpen(
     ctx->height = static_cast<int>(height);
     ctx->loopCount = animParams.loop_count;
     ctx->mux = mux;
-    ctx->workerThread = std::thread(runMuxEncodeWorkerLoop, ctx.get());
+    for (int i = 0; i < AnimEncoderCtx::kNumEncodeWorkers; ++i) {
+        ctx->workerThreads[i] = std::thread(runMuxEncodeWorkerLoop, ctx.get());
+    }
     return reinterpret_cast<jlong>(ctx.release());
 }
 
@@ -1709,7 +1786,9 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
             const auto wt0 = std::chrono::steady_clock::now();
             std::unique_lock<std::mutex> lock(ctx->mtx);
             ctx->cvProducer.wait(lock, [&] {
-                return ctx->workerFailed || !ctx->slotBusy[0] || !ctx->slotBusy[1];
+                return ctx->workerFailed ||
+                       ((!ctx->slotBusy[0] || !ctx->slotBusy[1]) &&
+                        ctx->readyFrames.size() < AnimEncoderCtx::kMaxReadyCompressed);
             });
             const auto wt1 = std::chrono::steady_clock::now();
             ctx->statEncodeWaitUs += static_cast<uint64_t>(
@@ -1721,6 +1800,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
             ctx->slotBusy[slotIdx] = true;
         }
         MuxStagingSlot &slot = ctx->slots[slotIdx];
+        slot.seq = ctx->queuedFrames;
         slot.x0 = 0;
         slot.y0 = 0;
         slot.w = pw;
@@ -1780,7 +1860,9 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         const auto wt0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lock(ctx->mtx);
         ctx->cvProducer.wait(lock, [&] {
-            return ctx->workerFailed || !ctx->slotBusy[0] || !ctx->slotBusy[1];
+            return ctx->workerFailed ||
+                   ((!ctx->slotBusy[0] || !ctx->slotBusy[1]) &&
+                    ctx->readyFrames.size() < AnimEncoderCtx::kMaxReadyCompressed);
         });
         const auto wt1 = std::chrono::steady_clock::now();
         ctx->statEncodeWaitUs += static_cast<uint64_t>(
@@ -1811,6 +1893,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
     }
 
     MuxStagingSlot &slot = ctx->slots[slotIdx];
+    slot.seq = ctx->queuedFrames;
     slot.x0 = x0;
     slot.y0 = y0;
     slot.w = rw;
@@ -2324,28 +2407,50 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateGlobalMotion(
         }
     }
 
-    auto evalFineSad = [&](int dx, int dy) -> uint64_t {
+    const size_t fullCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uint8_t> curFineY(fullCount), curFineA(fullCount), refFineY(fullCount), refFineA(fullCount);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *cRow = curBase + static_cast<size_t>(y) * curStride;
+        const uint8_t *rRow = refBase + static_cast<size_t>(y) * refStride;
+        const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const uint8_t *cp = cRow + static_cast<size_t>(x) * 4U;
+            const uint8_t *rp = rRow + static_cast<size_t>(x) * 4U;
+            curFineY[rowOff + static_cast<size_t>(x)] = static_cast<uint8_t>(pixelLuma(cp));
+            curFineA[rowOff + static_cast<size_t>(x)] = cp[3];
+            refFineY[rowOff + static_cast<size_t>(x)] = static_cast<uint8_t>(pixelLuma(rp));
+            refFineA[rowOff + static_cast<size_t>(x)] = rp[3];
+        }
+    }
+
+    auto evalFineSad = [&](int dx, int dy, uint64_t cutoff) -> uint64_t {
         uint64_t sad = 0ULL;
         const int xEnd = w - limitShift;
         const int yEnd = h - limitShift;
         for (int y = limitShift; y < yEnd; y += 2) {
-            const uint8_t *cRow = curBase + static_cast<size_t>(y) * curStride;
-            const uint8_t *rRow = refBase + static_cast<size_t>(y - dy) * refStride;
+            const size_t cOff = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const size_t rOff = static_cast<size_t>(y - dy) * static_cast<size_t>(w);
             for (int x = limitShift; x < xEnd; x += 2) {
-                const uint8_t *cp = cRow + static_cast<size_t>(x) * 4U;
-                const uint8_t *rp = rRow + static_cast<size_t>(x - dx) * 4U;
+                const size_t ci = cOff + static_cast<size_t>(x);
+                const size_t ri = rOff + static_cast<size_t>(x - dx);
                 sad += static_cast<uint64_t>(
-                        std::abs(pixelLuma(cp) - pixelLuma(rp)) +
-                        std::abs(static_cast<int>(cp[3]) - static_cast<int>(rp[3])));
+                        std::abs(static_cast<int>(curFineY[ci]) - static_cast<int>(refFineY[ri])) +
+                        std::abs(static_cast<int>(curFineA[ci]) - static_cast<int>(refFineA[ri])));
+            }
+            if (sad > cutoff) {
+                return sad;
             }
         }
         return sad;
     };
 
-    const uint64_t zeroSad = evalFineSad(0, 0);
+    const uint64_t zeroSad = evalFineSad(0, 0, std::numeric_limits<uint64_t>::max());
     int bestDx = 0;
     int bestDy = 0;
     uint64_t bestSad = zeroSad;
+    const int gridSpan = limitShift * 2 + 1;
+    std::vector<uint8_t> visited(static_cast<size_t>(gridSpan * gridSpan), 0U);
+    visited[static_cast<size_t>(limitShift * gridSpan + limitShift)] = 1U;
 
     const int centersX[2] = {best1Cdx * 4, best2Cdx * 4};
     const int centersY[2] = {best1Cdy * 4, best2Cdy * 4};
@@ -2354,7 +2459,12 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateGlobalMotion(
             const int dy = std::clamp(centersY[cIdx] + oy, -limitShift, limitShift);
             for (int ox = -3; ox <= 3; ++ox) {
                 const int dx = std::clamp(centersX[cIdx] + ox, -limitShift, limitShift);
-                const uint64_t s = evalFineSad(dx, dy);
+                const size_t vIdx = static_cast<size_t>((dy + limitShift) * gridSpan + (dx + limitShift));
+                if (visited[vIdx] != 0U) {
+                    continue;
+                }
+                visited[vIdx] = 1U;
+                const uint64_t s = evalFineSad(dx, dy, bestSad);
                 if (s < bestSad ||
                     (s == bestSad && (std::abs(dx) + std::abs(dy)) < (std::abs(bestDx) + std::abs(bestDy)))) {
                     bestSad = s;

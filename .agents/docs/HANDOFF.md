@@ -2,7 +2,7 @@
 
 > **生成日期**：2026-12-04  
 > **当前分支**：`BiLi_PC_Gamer`（远端：`https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced.git`）  
-> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.8`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.8)（`versionCode: 119`，Tag `v2.0.2.10-enhance.8`）  
+> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.9`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.9)（`versionCode: 120`，Tag `v2.0.2.10-enhance.9`）  
 > **包名与并存策略**：`applicationId = "com.xjs.ehviewer.enhanced"`（Debug 带 `.debug` 后缀），与上游原版 `com.xjs.ehviewer` 同机并存。
 
 ---
@@ -14,12 +14,12 @@
 ### 1.1 当前发布工件与分支同步状态
 
 - **最新签名 Release APK（已上传至 GitHub Release）**：
-  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.8-arm64-v8a.apk`
-  - 大小：`165,552,585` bytes（`157.88 MiB`）
-  - APK SHA-256：`470f1d5ea7fb1d423a037d7aadef81ab3599b9157eb3c90395fad7826364c163`
-  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.7` 一致的证书，支持直接覆盖升级）
+  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.9-arm64-v8a.apk`
+  - 大小：`125,166,197` bytes（`119.37 MiB`）
+  - APK SHA-256：`038d45d039d3fa558a786f7c5b1b74a529833b545046afa874a2c787faa26e58`
+  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.8` 一致的证书，支持直接覆盖升级）
 - **分支与文档状态**：
-  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.8`（`versionCode 119`）。
+  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.9`（`versionCode 120`）。
   - 注意：本地工作区若留存未合入的并行草案目录/草稿文件（如待评审方案），切勿随版本发布误提交。
 
 ### 1.2 增强版迭代版本速查（`enhance.1` → `enhance.7`）
@@ -33,7 +33,8 @@
 | `v2.0.2.10-enhance.5` | `116` | `cba15fc` | 离线超分 `PAUSED` 真暂停、每页原子检查点断点续跑、`>= 1` 页即单击零重算预览、超分区长按多选 `FabLayout`（全选/继续/暂停/隔离删除）、下载页弹窗负按钮改为「暂停」 | 骁龙 8 Elite (`SM8750`) |
 | `v2.0.2.10-enhance.6` | `117` | `bcfe801` | 解决 480p 动图 4× 播放撕裂与卡顿：P0 `TILE_FULL` 单纹理直传 + `[dirtyY0, dirtyY1)` `glTexSubImage2D`；P1 Native `-O3` 双缓冲 `AnimPlayerCtx` + 精确 PTS + `Drawable` 单次绘制兜底；P2 `libwebp` GOP 收紧与不透明关 `alpha_compression` | 骁龙 8 Gen 3 (`SM8650`, 8 Elite 于 `enhance.7` 补测) |
 | `v2.0.2.10-enhance.7` | `118` | `81a2436` | 解除动图高帧数/累计输出像素跳过上限、`sr_anim.cpp` `O(1)` 帧内存逐帧流式 GIF 解码、全套架构/设计/交接文档同步 | 骁龙 8 Elite (`SM8750`) |
-| `v2.0.2.10-enhance.8` | `119` | `v2.0.2.10-enhance.8` | `TwoPass2x` 虚拟分块时序复用 + 去涂抹（σ0.9 滤波 + 双三次平坦融合 + Luma NEON USM，原生 4× 保持直出）、`WriteMask` 膨胀块掩膜写回、双槽异步 `WebPMux` 子帧编码（零 `ALPH` 膨胀）+ `WebPDemux` 双缓冲直解、`v3|` 缓存升版 | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.8` | `119` | `9ae5274` | `TwoPass2x` 虚拟分块时序复用 + 去涂抹（σ0.9 滤波 + 双三次平坦融合 + Luma NEON USM，原生 4× 保持直出）、`WriteMask` 膨胀块掩膜写回、双槽异步 `WebPMux` 子帧编码（零 `ALPH` 膨胀）+ `WebPDemux` 双缓冲直解、`v3|` 缓存升版 | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.9` | `120` | `v2.0.2.10-enhance.9` | M3 原生 FP16 12 模型矩阵（模型减半至 `38.99 MiB`，Release APK 降至 `119.37 MiB`）、FP16/FP32 双栈动态 I/O、VTCM 感知 4× 分块（`192`/`128`）、CPU/NPU 双缓冲流水线、双线程保序 `WebPMux` + 快速精确 GME（`00000178.webp` 降至 `5.24 s`） | 骁龙 8 Elite (`SM8750`) |
 
 ---
 
@@ -140,7 +141,6 @@ $env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.13.103-hotspot"
 ## 6. 待跟进事项与后续迭代建议
 
 1. **当前发布状态**：
-   - `enhance.1`–`enhance.7` 已全部完成开发、单元测试、16KB 页对齐与高通骁龙 `SM8650` / `SM8750` 真机验收并发布（含 `v2.0.2.10-enhance.7` 取消高帧数限制、`O(1)` GIF 流式解码及全套文档同步）。
+   - `enhance.1`–`enhance.9` 已全部完成开发、单元测试、16KB 页对齐与高通骁龙 `SM8650` / `SM8750` 真机验收并发布（含 `v2.0.2.10-enhance.9` M3 原生 FP16 模型矩阵、FP16/FP32 双栈动态 I/O、VTCM 感知分块与 CPU/NPU 双缓冲流水线）。
 2. **后续演进方向参考**：
-   - **内置模型按需/分包下载机制**：当前全量 12 模型打入 APK 使安装包约 `157.86 MiB`，远期若继续扩容高体积模型，可考虑主包仅留轻量默认模型、其余模型包按家族云端按需下载。
-   - **M3 算子与 Tile 吞吐进一步演进**：当前已完成 M1–M2（`TwoPass2x` 虚拟分块时序复用 + 去涂抹、膨胀块掩膜写回、异步 `WebPMux` 与 `WebPDemux` 直解）；后续可按 [`DESIGN_ANIM_4X_QUALITY_PERF.md`](DESIGN_ANIM_4X_QUALITY_PERF.md) M3 探索内置模型 FP16 I/O 双栈动态分派（保留外部 FP32 `.onnx` 兼容）与原生 4× `192` Tile 重导出。
+   - **内置模型按需/分包下载机制**：内置模型 FP16 化后 Release 安装包已由 `157.88 MiB` 降至 `119.37 MiB`；远期若继续扩容高体积模型，可考虑主包仅留轻量默认模型、其余模型包按家族云端按需下载。

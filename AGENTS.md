@@ -43,7 +43,7 @@
 - **GL 原地替换不得重置阅读状态**：`ImageView.setImageTexture()` 默认会触发 300ms 淡入动画并重置 `mScaleOffsetDirty`（清空用户缩放与偏移）。热替换增强图必须走专用的原地替换路径，保持屏幕显示区域 `mDst` 不变。
 - **16KB 页对齐**：任何新增 C/C++ 代码编入 `libehviewer.so` 或新增 `.so` 均须保留 `-Wl,-z,max-page-size=16384`，并核查第三方 AAR 内的 native 库对齐情况。
 - **Native 打包与 ABI 策略**：本 fork 仅构建 **`arm64-v8a`**（修改 `app/build.gradle` 的 `abiFilters "arm64-v8a"`），以匹配骁龙 8 Elite 与 QNN HTP 64 位原生库；运行时仍须按 `QNN HTP (NPU) → QNN GPU → ORT CPU` 降级兼容非高通 arm64 设备，且需注入 `ADSP_LIBRARY_PATH` 并保障原生库落盘可读。
-- **内置与外置模型**：APK 默认内置 7 大模型家族共 12 个轻量/高画质 `.onnx` 模型（`AnimeVideo v3` 2×/3×/4×、`Real-CUGAN 保守版` 2×/3×/4×、`APISR RRDB` 2×/4×、`Real-ESRGAN Anime 6B` 4×、`AnimeJaNai Compact / UltraCompact / SuperUltraCompact` 2×），并支持通过 SAF 导入外部标准静态 Shape `.onnx`。
+- **内置与外置模型**：APK 默认内置 7 大模型家族共 12 个原生 FP16 轻量/高画质 `.onnx` 模型（共 `38.99 MiB`：`AnimeVideo v3` 2×/3×/4×(`128` VTCM 驻留)、`Real-CUGAN 保守版` 2×/3×/4×(`192`)、`APISR RRDB` 2×/4×(`192`)、`Real-ESRGAN Anime 6B` 4×(`192`)、`AnimeJaNai Compact / UltraCompact / SuperUltraCompact` 2×），运行时支持 **FP16/FP32 双栈动态 I/O** 与 **CPU/NPU 双缓冲分块流水线**，并完整兼容通过 SAF 导入外部标准静态 Shape FP32 / FP16 `.onnx`。
 - **离线批量超分与超分区隔离**：`OfflineEnhanceManager` / `OfflineEnhanceService` 将离线超分产物、`.thumb` 与 `enhance_meta.json` 写入下载目录下的 `ehviewer_enhanced/` 子目录；支持 `PAUSED` 真暂停、逐页检查点断点续跑（`executeCheckpointedPageLoop`）、已生成 `>= 1` 页即可单击零重算直读，以及 `OfflineEnhanceScene` 对齐下载页的长按多选 `FabLayout`（全选 / 继续 / 暂停 / 隔离删除）。阅读与删除产物均严禁修改或误删原始下载画廊与原图文件。
 - **高清原图默认策略**：默认开启 **智能自适应（`auto`）** 并按防 OOM 像素硬上限自动选择或降级倍率；设置页同时提供可选的 `短边 ≥ 1080px / 1440px 自动跳过` 省电档位。
 - **本地化资源**：默认 `app/src/main/res/values/strings.xml` 为英文，`values-zh-rCN/strings.xml` 为简体中文，新增文案至少同步维护这两份文件。

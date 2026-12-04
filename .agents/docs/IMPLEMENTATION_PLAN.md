@@ -172,3 +172,14 @@
 - [x] **`TwoPass2x` 虚拟分块增量推理 + 抗涂抹流水线（仅限 `TwoPass2x`，原生 4× 保持直出）**：`OrtQnnUpscaler` 实现 `upscalePlanInto` 与 `runTwoPassPlanIntoWithApi24Engine`（`SingleTileRoi` 2 次浮点直传 + `nativeExtractSubTilePlanarBlurred`；局部网格按需 Pass 1 + 复用 `cascadeMidBitmap` + `nativeBlurBitmapRegion(σ=0.9)` + 虚拟 `128×128` Pass 2 + `nativeApplyTwoPassPostRegion` 可分离双三次平坦区融合 `γ=0.5` 与单通道 Luma 对称折叠 ARM64 NEON USM `a=1.5, σ=2.0` + `(2s+1)` 邻域极值防振铃钳制）。
 - [x] **双槽异步 `WebPMux` 直接子帧编码 + `WebPDemux` 零中转双缓冲直解 + `v3|` 缓存升版**：`sr_anim.cpp` 以双槽 C++ 工作线程直接编码 16px 宏块对齐 `DISPOSE_NONE + NO_BLEND` 子帧（不透明源零 `ALPH` 块，`encodeWaitMs` 降至 `80–125 ms`）；`AnimPlayerCtx` 对 `DISPOSE_NONE + NO_BLEND` WebP 跳过 `WebPAnimDecoder` 直解入双缓冲（立省 `43.2 MB` 内存）并提升 `ImageTexture$AnimateTask` 至 `THREAD_PRIORITY_DISPLAY`；`EnhanceDiskCache` 缓存键升至 `v3|`。
 - [x] **验收**：新增 `WriteMask`、`TwoPass2x` 时序复用与 `TilePlan` `tileSize/4` 单测，JVM 单测全绿，`libehviewer.so` 全部 `PT_LOAD` 保持 `0x4000`（16KB 对齐）；在骁龙 8 Elite (`SM8750`, `A4LQ025820000030`) 实测 `00000178.webp`（41 帧 4×：默认 UC 体积 `212.4 MB → 10.66 MB`、静止区闪烁 `0.000`、发丝细节锐利无涂抹；`animevideo_v3` 4× 耗时 `10.60 s → 6.50 s`）与 `001.gif`（24 帧 4×：默认 UC 耗时 `7.49 s → 2.60 s` 提速 **2.88×**，`animevideo_v3` `2.85 s → 1.82 s`）全部通过。
+
+---
+
+### Phase 12：M3 原生 FP16/FP32 双栈 I/O、VTCM 感知分块与 CPU/NPU 双缓冲流水线（状态：`done`）
+
+**目标**：实施 [`DESIGN_ANIM_4X_QUALITY_PERF.md`](DESIGN_ANIM_4X_QUALITY_PERF.md) M3 里程碑，在不牺牲画质与外部 SAF FP32 `.onnx` 兼容性的前提下，压缩内置模型包体积并将高分辨率动图超分吞吐推进至 `00000178.webp <= 5.5 s`。
+
+- [x] **12 款内置模型原生 FP16 重导出与 VTCM 感知 4× 分块**：扩展 `export_sr_2x.py`（`--fp16`、`rewrite_6d_pixel_unshuffle_to_conv` 自适应 `float16/float32` 权重、ORT CPU vs FP32 PyTorch 数值校验）与 `prepare_builtin_models.py`；`realcugan_conservative_x4` / `apisr_rrdb_x4` / `realesrgan_anime_6b_x4` 升至 `tileSize=192, overlap=16`，平铺卷积 `realesr_animevideov3_x4` 保持 `tileSize=128, overlap=12` 以 100% 驻留 Hexagon v79 `8 MB` VTCM；内置模型总体积由 `~78.0 MiB` 降至 `38.99 MiB`。
+- [x] **FP16/FP32 动态双栈 I/O 与 ARM64 NEON 加速**：`EnhanceModelRegistry.validateTensorContract` 同时支持 `FLOAT` 与 `FLOAT16`；`Api24OrtSessionHolder` 动态绑定 `OnnxJavaType.FLOAT16 / FLOAT`；`sr_tile.cpp` 实现 `vld4_u8` + `vcvt_f16_f32` / `vcvt_f32_f16` 零拷贝 Direct `ByteBuffer` 半精度读写（保留 FP32 重叠条带累加精度）。
+- [x] **CPU/NPU 双缓冲乒乓流水线 + 双线程保序异步编码 + 快速精确 GME**：`NativeTileBridge.Workspace` 引入 2-Slot `BufferSlot`，`OrtQnnUpscaler.runTileGridPipeline`（配合 `EhEnhanceWorker` 与 `EhEnhanceNpuPipe` 双 `THREAD_PRIORITY_DISPLAY`）并行重叠 NPU 推理与 CPU 提取/融合；`sr_anim.cpp` 升级 2 工作线程按 `seq` 保序提交 `WebPMux`、ARM64 NEON `RGBA→ARGB` 向量化及 `nativeEstimateGlobalMotion` 亮度预计算 + `bestSad` 提前截断。
+- [x] **验收**：`60 / 60` JVM 单测通过，Debug APK 体积降至 `128.35 MiB`，全部 18 个 AArch64 `.so` 16KB 页对齐（`0x4000`）；在骁龙 8 Elite (`SM8750`, `A4LQ025820000030`) 实测 `00000178.webp` `realesr_animevideov3_x4` 热缓存端到端耗时 **`5,238 ms`**（较基线提速 **2.02×**，达标 `<= 5.5 s`）、`001.gif` **`1,245 ms`**（提速 **2.29×**）、`realcugan_conservative_x4` 192-Tile 静态图 **`200 ms`**、`apisr_rrdb_x2` FP16 4D-Conv **`201 ms`**（零 `6007` 报错），与 M2 产物像素均差 `< 0.5 px` 且 `ALPH = 0`。

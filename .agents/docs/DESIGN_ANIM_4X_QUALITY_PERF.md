@@ -1,7 +1,7 @@
 # 动图超分画质 / 时序一致性 / 速度 优化方案（v4 · 评审修订版）
 
 > **日期**：2026-12-04 · **基线**：`v2.0.2.10-enhance.7`（`81a2436`）+ 本地已验证的 alpha 修复
-> **状态**：P0-0 已实施；本版已吸收架构/数学走查的 9 项修订，进入 M1–M2 代码实施
+> **状态**：M1 + M2（`v2.0.2.10-enhance.8`）及 M3 全部已完成代码实施与 `SM8750` 真机验收
 > **证据**：PC 离线 A/B（ORT CPU）+ 骁龙 8 Elite `SM8750` 真机（QNN_HTP）。复现脚本见 [`tools/anim_sr_bench/`](../../tools/anim_sr_bench/)，详细数据见 [附录](#附录-实测数据)。
 
 ---
@@ -135,11 +135,11 @@ $$P_{\text{final}} = (1 - M \cdot v_W) P_{\text{ref}} + 255 \cdot (M \cdot v_{\t
 
 ---
 
-### P1 / P2（M3 远期吞吐演进）
+### P1 / P2（M3 算子与 Tile 吞吐演进） ✅ 已实施
 
-- **FP16/FP32 双栈动态 I/O**：内置模型重导出 FP16 输入输出，`Api24OrtSessionHolder` 与 `sr_tile.cpp` 按 `TensorInfo.type` 动态分派 `FLOAT16` / `FLOAT`，完整保留 SAF 外部 FP32 `.onnx` 导入兼容性；
-- **4× 模型 192 Tile**：单一 `192` 会话替换 `128`（不额外侵占 2-Slot 会话缓存），降低重叠冗余率 `51% → 31%`；
-- **CPU/NPU Tile 级双缓冲流水**。
+- **FP16/FP32 双栈动态 I/O**：全部 12 款内置 `.onnx` 模型重导出原生 `float16` 输入/权重/输出（内置模型总体积由 `~78.0 MiB` 减半至 `38.99 MiB`，Debug APK 缩减约 `35.3 MiB`）；`EnhanceModelRegistry.validateTensorContract`、`Api24OrtSessionHolder` 与 `sr_tile.cpp`（ARM64 NEON `vcvt_f16_f32` / `vcvt_f32_f16` + `vld4_u8` 向量化提取）按 `TensorInfo.onnxType` 动态分派 `FLOAT16` / `FLOAT`，100% 保留 SAF 外部 FP32 / FP16 `.onnx` 导入兼容性；
+- **按 VTCM 容量感知的 4× 模型 Tile 几何**：实测骁龙 8 Elite Hexagon v79（`8 MB` VTCM）表明，`realcugan_conservative_x4` / `apisr_rrdb_x4` / `realesrgan_anime_6b_x4` 升至 `tileSize = 192, overlap = 16`（`480×704` 单图仅 `15` Tile、`200 ms`），而无空间下采样的 `realesr_animevideov3_x4`（16 层全分辨率 64 通道卷积）在 `192` 下超出 `8 MB` VTCM 触发 DDR 溢出（`inferMs` `4.33 s → 5.83 s`），保持 `tileSize = 128, overlap = 12` 使特征图 `100%` 驻留片上 VTCM；
+- **CPU/NPU Tile 级双缓冲流水线 + 编码/GME 吞吐提速**：`NativeTileBridge.Workspace` 升级为双槽 Direct `ByteBuffer` 乒乓缓冲，`OrtQnnUpscaler.runTileGridPipeline` 在双线程（均运行于 `THREAD_PRIORITY_DISPLAY` 防止 EAS/WALT 将短休眠线程迁出超大核）上重叠 NPU `session.run(slot[m & 1])` 与 CPU `blendTile(m-1) + extractTile(m+1)`（在 `t178` 上隐藏约 `1.2–1.45 s` 分块融合耗时）；`sr_anim.cpp` 升级双工作线程保序异步 `WebPMux` 编码（`>= 2 MP` `method=0`）+ ARM64 NEON `RGBA→ARGB` 向量化入队 + `nativeEstimateGlobalMotion` 亮度预计算与 `bestSad` 提前截断（`analyzeMs` `633 ms → 285 ms`）。
 
 ## 5. 里程碑
 
@@ -188,3 +188,16 @@ $$P_{\text{final}} = (1 - M \cdot v_W) P_{\text{ref}} + 255 \cdot (M \cdot v_{\t
 | `00000178.webp`（`480×704×41 → 1920×2816`）原生 4× `realesr_animevideov3_x4` | 10,598 ms | **6,497 ms**（**-38.7% / 1.63×**） | 5,153 ms（`125.7 ms/帧`，保持原生 4× 直出无后处理） | **122 ms**（5,346 ms 并行隐藏） | 213.7 MB → **12.63 MB**（`-94.1%`，`ALPH=0`，`opaque=1`） | **0.000** | 60 帧 / 3.69 s（**100% 原始帧率零丢帧**，`avgDecodeUs=38.4 ms < 62 ms`） |
 | `srbench/001.gif`（`480×640×24 → 1920×2560`）默认 `animejanai_ultracompact` TwoPass 4× | 7,485 ms（`iFrames=24`） | **2,600 ms**（**-65.3% / 2.88×**） | 2,181 ms（`pFrames=23, iFrames=1`，`tiles=394/936`） | **80 ms**（1,506 ms 并行隐藏，`rectArea=46.7%`） | 101 MB → **5.72 MB**（`-94.3%`，`ALPH=0`，`opaque=1`） | **0.225** | 稳态零丢帧（`avgDecodeUs=32.0 ms`） |
 | `srbench/001.gif`（`480×640×24 → 1920×2560`）原生 4× `realesr_animevideov3_x4` | 2,853 ms | **1,815 ms**（**-36.4% / 1.57×**） | 653 ms（`pFrames=23, iFrames=1`，`tiles=204/840`） | **817 ms**（1,559 ms，`rectArea=46.7%`） | **7.99 MB**（`ALPH=0`，`opaque=1`） | **0.088** | 稳态零丢帧（`avgDecodeUs=31.1 ms`） |
+
+### E. M3 算子与双缓冲流水线落盘后 · SM8750（`A4LQ025820000030`）真机实测对比
+
+> 实测日期：2026-12-04；设备：HONOR PTP-AN70（Snapdragon 8 Elite / `SM8750`，ORT `1.29.0` `QNN_HTP` 原生 FP16 I/O + CPU/NPU 双缓冲流水线 + 双线程保序 `WebPMux` + 快速精确 GME）。
+
+| 素材与模型配置 | 基线耗时 | M2 耗时 | **M3 热缓存耗时** | 推理 `inferMs` / 分析 `analyzeMs` | 异步编码等待 `encodeWaitMs` | 产物大小 & 画质一致性 |
+| :--- | :-: | :-: | :-: | :-: | :-: | :--- |
+| `00000178.webp`（`480×704×41 → 1920×2816`）原生 4× `realesr_animevideov3_x4` | 10,598 ms | 6,497 ms | **5,238 ms**（较基线 **-50.6% / 2.02×**，达标 `≤ 5.5 s`；含首次编译冷启动 `5,787 ms`） | **4,332 ms** / **285 ms**（较 M2 `5,153 ms / 633 ms` 双降） | **102 ms** | **12.27 MiB**（`ALPH=0`，与 M2 帧均差 `0.321 px`） |
+| `00000178.webp`（`480×704×41 → 1920×2816`）默认 `animejanai_ultracompact` TwoPass 4× | 13,534 ms | 13,166 ms | **13,069 ms** | 12,234 ms / **246 ms** | **96 ms** | **10.37 MiB**（`ALPH=0`，与 M2 帧均差 `0.257 px`） |
+| `srbench/001.gif`（`480×640×24 → 1920×2560`）原生 4× `realesr_animevideov3_x4` | 2,853 ms | 1,815 ms | **1,245 ms**（较基线 **-56.4% / 2.29×**，较 M2 **-31.4%**） | **648 ms** / 74 ms | **157 ms**（较 M2 `817 ms` **-80.8%**） | **8.20 MiB**（`ALPH=0`，与 M2 帧均差 `0.486 px`） |
+| `srbench/001.gif`（`480×640×24 → 1920×2560`）默认 `animejanai_ultracompact` TwoPass 4× | 7,485 ms | 2,600 ms | **2,732–2,956 ms**（较基线 **-63.5% / 2.74×**） | 2,326 ms / **47 ms** | **58 ms** | **5.70 MiB**（`ALPH=0`，与 M2 帧均差 `0.298 px`） |
+| 静态图 `480×704 → 1920×2816` `realcugan_conservative_x4`（`tile=192, overlap=16` FP16） | — | — | **200 ms**（`15` Tiles，首次编译 `1,359 ms`） | — | — | `318 KB`，零接缝 |
+| 静态图 `480×704 → 960×1408` `apisr_rrdb_x2`（FP16 4D-Conv 重写） | — | — | **201 ms**（`12` Tiles，零 QNN `6007` 报错） | — | — | `188 KB`，零接缝 |
