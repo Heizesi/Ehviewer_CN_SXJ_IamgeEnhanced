@@ -1,8 +1,8 @@
 # EhViewer Enhanced 项目交接文档（Handoff Guide）
 
-> **生成日期**：2026-12-04  
+> **生成日期**：2026-12-07  
 > **当前分支**：`BiLi_PC_Gamer`（远端：`https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced.git`）  
-> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.10`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.10)（`versionCode: 121`，Tag `v2.0.2.10-enhance.10`）  
+> **最新 Release**：[`EhViewer Enhanced v2.0.2.10-enhance.11`](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.11)（`versionCode: 122`，Tag `v2.0.2.10-enhance.11`）  
 > **包名与并存策略**：`applicationId = "com.xjs.ehviewer.enhanced"`（Debug 带 `.debug` 后缀），与上游原版 `com.xjs.ehviewer` 同机并存。
 
 ---
@@ -14,15 +14,15 @@
 ### 1.1 当前发布工件与分支同步状态
 
 - **最新签名 Release APK（已上传至 GitHub Release）**：
-  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.10-arm64-v8a.apk`
-  - 大小：`122,695,756` bytes（`117.01 MiB`）
-  - APK SHA-256：`2c67ed0a55560bcc3bc5af413d608706f9248c0a44c9f809dcebff1b485392d4`
-  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.9` 一致的证书，支持直接覆盖升级）
+  - 文件名：`EhViewer-Enhanced-v2.0.2.10-enhance.11-arm64-v8a.apk`
+  - 大小：`134,687,753` bytes（`128.45 MiB`）
+  - APK SHA-256：`b248fca1dc32f7a01029ac24cd178eda361da32d3457eb0d1a703236f42e8b85`
+  - 签名证书 SHA-256：`26a1655a65dfc688b052ee382bbc2b2e373426fecc0eb411df1bb58ca17eb12f`（沿用与 `enhance.1`–`enhance.10` 一致的证书，支持直接覆盖升级）
 - **分支与文档状态**：
-  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.10`（`versionCode 121`）。
+  - `BiLi_PC_Gamer` 主干功能代码、`.agents/docs/*`、`AGENTS.md`、`CHANGELOG.md`、`README.md` 与 `feedauthor/update.json` 已同步至 `v2.0.2.10-enhance.11`（`versionCode 122`）。
   - 注意：本地工作区若留存未合入的并行草案目录/草稿文件（如待评审方案），切勿随版本发布误提交。
 
-### 1.2 增强版迭代版本速查（`enhance.1` → `enhance.7`）
+### 1.2 增强版迭代版本速查（`enhance.1` → `enhance.11`）
 
 | Release Tag | `versionCode` | Commit | 核心交付内容 | 主要实测硬件 |
 | :--- | :---: | :---: | :--- | :--- |
@@ -35,7 +35,8 @@
 | `v2.0.2.10-enhance.7` | `118` | `81a2436` | 解除动图高帧数/累计输出像素跳过上限、`sr_anim.cpp` `O(1)` 帧内存逐帧流式 GIF 解码、全套架构/设计/交接文档同步 | 骁龙 8 Elite (`SM8750`) |
 | `v2.0.2.10-enhance.8` | `119` | `9ae5274` | `TwoPass2x` 虚拟分块时序复用 + 去涂抹（σ0.9 滤波 + 双三次平坦融合 + Luma NEON USM，原生 4× 保持直出）、`WriteMask` 膨胀块掩膜写回、双槽异步 `WebPMux` 子帧编码（零 `ALPH` 膨胀）+ `WebPDemux` 双缓冲直解、`v3|` 缓存升版 | 骁龙 8 Elite (`SM8750`) |
 | `v2.0.2.10-enhance.9` | `120` | `02b0e16` | M3 原生 FP16 12 模型矩阵（模型减半至 `38.99 MiB`，Release APK 降至 `119.37 MiB`）、FP16/FP32 双栈动态 I/O、VTCM 感知 4× 分块（`192`/`128`）、CPU/NPU 双缓冲流水线、双线程保序 `WebPMux` + 快速精确 GME（`00000178.webp` 降至 `5.24 s`） | 骁龙 8 Elite (`SM8750`) |
-| `v2.0.2.10-enhance.10` | `121` | `v2.0.2.10-enhance.10` | M4 空域复杂度旁路（`SOLID/SMOOTH`）+ 多脏簇 `MultiTileRoiAtlas`、`16×16` 菱形宏块运动估计与切换式 OBMC Warp、拓扑混合 `W8A16` QDQ（6 款 `SRVGG`）+ 原生 `FP16`（6 款 `UpCunet/RRDB`）（总资产 `36.57 MiB`）、纯离线特化流水线 `OfflineTurboPipeline`（三级异步 + `OutputBitmapPool` + 双线程原生 `libwebp` + CG 差分/重复页增量复用 + 保序批量检查点） | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.10` | `121` | `6c1129e` | M4 空域复杂度旁路（`SOLID/SMOOTH`）+ 多脏簇 `MultiTileRoiAtlas`、`16×16` 菱形宏块运动估计与切换式 OBMC Warp、拓扑混合 `W8A16` QDQ（6 款 `SRVGG`）+ 原生 `FP16`（6 款 `UpCunet/RRDB`）（总资产 `36.57 MiB`）、纯离线特化流水线 `OfflineTurboPipeline`（三级异步 + `OutputBitmapPool` + 双线程原生 `libwebp` + CG 差分/重复页增量复用 + 保序批量检查点） | 骁龙 8 Elite (`SM8750`) |
+| `v2.0.2.10-enhance.11` | `122` | `v2.0.2.10-enhance.11` | 在线与离线统一硬件 HEVC/AVC `.mp4` 流式视频编码（`#FFFFFF` 白底透明合成、`1 ms` VFR PTS、36B `EHMP4M1\0` 奇尺寸裁剪盒）+ `Mp4AnimPlayer` / `OesVideoTile` `GL_TEXTURE_EXTERNAL_OES` 零拷贝播放；内置 `Practical-RIFE v4.25-lite`（`rife_v4_25_lite_384.onnx`）双尺度 `QNN_HTP` 光流 + GLES 3.0 双槽高分纹理 GPU 反向 Warp 智能补帧（最高 60fps，默认开启 + 极简单开关，四重防伪影门控与首尾循环桥接） | 骁龙 8 Elite (`SM8750`) |
 
 ---
 
@@ -55,17 +56,17 @@
 
 ### 3.1 在线阅读超分与 GL 原地热替换
 - **统一拦截层**：[`GalleryProvider.java`](../../app/src/main/java/com/hippo/lib/glgallery/GalleryProvider.java) 统一覆盖 `EhGalleryProvider`、`DirGalleryProvider`、`ArchiveGalleryProvider` 三种阅读源，持有 `mImageCache` + 旁路原图缓存 `mOriginCache`（16–24 MB）与 `NotifyTask`（入队 `obtain`、`onGLIdle` `finally` / `stop` `release`）。
-- **调度与核心门面**：[`ImageEnhanceManager.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/ImageEnhanceManager.kt)（60s 空闲与 `onTrimMemory` 回收）、[`EnhanceScheduler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/EnhanceScheduler.kt)（单并发动态优先级 `current > +1 > -1 > bound > isPreload`、Tile 级可中断、`generation` 隔离）、[`EnhanceDiskCache.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/EnhanceDiskCache.kt)（`cacheDir/image_enhance/`，`v2|galleryKey|p=idx|m=model|s=scale`）。
+- **调度与核心门面**：[`ImageEnhanceManager.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/ImageEnhanceManager.kt)（60s 空闲与 `onTrimMemory` 回收）、[`EnhanceScheduler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/EnhanceScheduler.kt)（单并发动态优先级 `current > +1 > -1 > bound > isPreload`、Tile 级可中断、`generation` 隔离）、[`EnhanceDiskCache.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/EnhanceDiskCache.kt)（`cacheDir/image_enhance/`，`v4|galleryKey|p=idx|m=model|s=scale`，静图 `.webp` + 动图 `.mp4`）。
 - **NPU 会话引擎**：[`OrtQnnUpscaler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/OrtQnnUpscaler.kt)（2-Slot LRU 同时常驻静/动图会话、`tmp_{uuid}/` 保持 `.onnx`/`.bin` 原名原子移入 `noBackupFilesDir/enhance_qnn_cache/`、`QNN_HTP → QNN_GPU → ORT_CPU` 降级）、[`QnnRuntimeEnv.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/QnnRuntimeEnv.kt)（API 24/31 守卫、`ADSP_LIBRARY_PATH` 注入）。
 - **GL 热替换与角标 UI**：[`ImageView.java`](../../app/src/main/java/com/hippo/lib/glgallery/ImageView.java) `replaceImageTextureInPlace`（保持 `mDst`、`SCALE_MIN = 0.02f`、不打断淡入动画）、[`GalleryActivity.java`](../../app/src/main/java/com/hippo/ehviewer/ui/GalleryActivity.java)（`@id/enhance_badge` 与 `GalleryMenuHelper`）。
 
 ### 3.2 内置 12 模型矩阵、多倍率路由与导出工具链
 - **模型家族与执行计划**：[`app/src/main/assets/enhance_models/manifest.json`](../../app/src/main/assets/enhance_models/manifest.json)（`schemaVersion: 2`，7 大家族 12 模型）、[`EnhanceModelRegistry.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/EnhanceModelRegistry.kt)（`normalizeFamilyOrModelId` 兼容旧版 spec ID 归一化、`resolveExecutionPlan` 路由原生 `SinglePass` / 重采样 `SinglePass` / `TwoPass2x` 级联 3×/4×、`OptLevel.NO_OPT` 校验外部 `.onnx` `≤ 100 MB`）、[`EnhanceConfig.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/EnhanceConfig.kt)（`ImageSizeGuard` 智能自适应倍率与防 OOM 逐级降级）。
-- **离线导出脚本**：[`tools/export_sr_onnx/export_sr_2x.py`](../../tools/export_sr_onnx/export_sr_2x.py) 与 `prepare_builtin_models.py`，提供 `Scale4xTo2xWrapper`、`Scale4xTo3xWrapper`、`rewrite_6d_pixel_unshuffle_to_conv`（解决 QNN `ComposeGraph` 6007）及 `MAX_QNN_TENSOR_RANK = 5` 校验。
+- **离线导出脚本**：[`tools/export_sr_onnx/export_sr_2x.py`](../../tools/export_sr_onnx/export_sr_2x.py)、`prepare_builtin_models.py` 与光流补帧导出脚本 [`tools/export_sr_onnx/export_rife_vfi.py`](../../tools/export_sr_onnx/export_rife_vfi.py)（导出内置 `rife_v4_25_lite_384.onnx`，`[1,7,384,384] → [1,5,384,384]` FP16，`scale_list=(32,16,8,4,1)`），提供 `Scale4xTo2xWrapper`、`Scale4xTo3xWrapper`、`rewrite_6d_pixel_unshuffle_to_conv`（解决 QNN `ComposeGraph` 6007）及 `MAX_QNN_TENSOR_RANK = 5` 校验。
 
-### 3.3 动图时序超分与 4× 无撕裂播放引擎
-- **编码侧（时序去冗与增量写盘）**：[`TemporalFrameAnalyzer.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/TemporalFrameAnalyzer.kt)、[`AnimatedPageUpscaler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/AnimatedPageUpscaler.kt)、[`sr_tile.cpp`](../../app/src/main/cpp/sr_tile.cpp)（FP32 双条带线性融合 + 2D 单位分解局部网格/ROI 融合）、[`sr_anim.cpp`](../../app/src/main/cpp/sr_anim.cpp)（`-O3`、`>= 1920×1080` `kmin=7, kmax=12`、`alpha_compression` 恒开启（2026-12-04 修复 `enhance.6` 不透明源关压缩导致原始 ALPH 膨胀的问题））。
-- **解码渲染侧（P0/P1 + `O(1)` 流式 GIF 修复）**：[`sr_anim.cpp`](../../app/src/main/cpp/sr_anim.cpp) `AnimPlayerCtx`（共享 `RawAnimStreamState`，GIF 改由 `probeGifStreamMetadata` + `DGifGetRecordType` / `DGifGetLine` 逐帧流式读取，不限总帧数与累计输出像素、`MODE_rgbA` 预乘双缓冲、精确连续脏行带 `[dirtyY0, dirtyY1)` `glTexSubImage2D`）、[`NativeAnimBridge.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/NativeAnimBridge.kt)、[`Image.kt`](../../app/src/main/java/com/hippo/lib/image/Image.kt)（动态 `isRecycled` / `onRelease` / `withSoftwareBitmap`、`MAX_ANIMATED_SOURCE_BYTES = 64 MiB`、兜底 `Drawable` `prepareFrameForRender()` 与 `33 ms` 延迟）、[`GLES20Canvas.java`](../../app/src/main/java/com/hippo/lib/glview/glrenderer/GLES20Canvas.java) + [`ImageTexture.java`](../../app/src/main/java/com/hippo/lib/glview/image/ImageTexture.java)（`GL_MAX_TEXTURE_SIZE` 探测、`TILE_FULL = 2` 单纹理与 `AnimateRunnable` PTS 调度）。
+### 3.3 动图时序超分、双尺度光流智能补帧与硬件 MP4 / OES 零拷贝播放引擎
+- **编码与补帧侧（白底合成 + 时序去冗 + Practical-RIFE 双尺度补帧 + 硬件 HEVC/AVC MP4 流式封装）**：[`sr_anim.cpp`](../../app/src/main/cpp/sr_anim.cpp)（`MappedAnimSource` `mmap` 源流解码 + 透明像素 `#FFFFFF` 白底合成 + `nativePrepareRifeInput` / `nativeUnpackRifeOutput` / `nativeWarpBlendHighResBitmaps`）、[`TemporalFrameAnalyzer.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/TemporalFrameAnalyzer.kt)、[`RifeVfiEngine.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/RifeVfiEngine.kt)（`VfiGatePolicy` 四重防伪影门控 + `Practical-RIFE v4.25-lite` QNN HTP/GPU/CPU 光流引擎）、[`AnimatedPageUpscaler.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/AnimatedPageUpscaler.kt)（双尺度流引导补帧与首尾循环闭合桥接）、[`sr_tile.cpp`](../../app/src/main/cpp/sr_tile.cpp)、[`Mp4AnimEncoder.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/Mp4AnimEncoder.kt)（在线与离线统一输出 `.mp4`：硬件 `video/hevc` 优先 → 自动降级 `video/avc`、Headless `EGL14` OpenGL ES 3.0 双槽高分纹理 + `GL_RGBA16F` 光流 GPU 反向 Warp + BT.709 YUV420 兜底、`1 ms` 精度 VFR PTS、末尾 36B ISO-BMFF `free` `EHMP4M1\0` 逻辑尺寸与循环元数据盒；在线磁盘缓存通过 `|vfi=1` 键后缀隔离补帧开关状态）。
+- **解码渲染侧（超分 `.mp4` OES 零拷贝 + 1× 原图双缓冲预览）**：[`Mp4AnimPlayer.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/Mp4AnimPlayer.kt)（`ParcelFileDescriptor` 零堆驻留、`MediaExtractor` + 硬件 `MediaCodec` 单调递增 PTS 无缝循环、离屏 `stop()` 即时释放硬件解码器并保留末帧）、[`GLES20Canvas.java`](../../app/src/main/java/com/hippo/lib/glview/glrenderer/GLES20Canvas.java) + [`ImageTexture.java`](../../app/src/main/java/com/hippo/lib/glview/image/ImageTexture.java)（`OesVideoTile` `GL_TEXTURE_EXTERNAL_OES` 首帧就绪无黑闪热替换、`computeOesSubRectMatrix` 缩放平移与 `3×` 奇尺寸 1px 裁剪；1× 原生 GIF/WebP 继续由 `sr_anim.cpp` `AnimPlayerCtx` + `TILE_FULL` 局部脏行带播放）。
 
 ### 3.4 离线批量超分、断点续跑与超分区
 - **队列与前台服务**：[`OfflineEnhanceRecord.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/offline/OfflineEnhanceRecord.kt)、[`OfflineEnhanceManager.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/offline/OfflineEnhanceManager.kt)（`filesDir/offline_enhance/index.json`、`PAUSED` 状态与旧 `CANCELLED`/`RUNNING` 迁移、`ehviewer_enhanced/` 目录生命管理）、[`OfflineEnhanceService.kt`](../../app/src/main/java/com/hippo/ehviewer/enhance/offline/OfflineEnhanceService.kt)（`executeCheckpointedPageLoop` 逐页检查点与 `writeUniFileBytesAtomic`）。
@@ -94,7 +95,7 @@
 # 1) 设置 Java 21
 $env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.13.103-hotspot"
 
-# 2) 运行全部增强/阅读器/版本模块 JVM 单测（当前共 12 个套件 / 58 个用例）
+# 2) 运行全部增强/阅读器/版本模块 JVM 单测（当前共 14 个套件 / 77 个用例）
 # 注：不使用无过滤的全量 testAppReleaseDebugUnitTest，因上游遗留 Robolectric 4.2.1 目标 SDK 限制会导致 8 个旧测试初始化报错
 .\gradlew.bat :app:testAppReleaseDebugUnitTest --tests "com.hippo.ehviewer.enhance.*" --tests "com.hippo.lib.glgallery.*" --tests "com.hippo.util.AppHelperVersionTest"
 
@@ -142,6 +143,6 @@ $env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.13.103-hotspot"
 ## 6. 待跟进事项与后续迭代建议
 
 1. **当前发布状态**：
-   - `enhance.1`–`enhance.9` 已全部完成开发、单元测试、16KB 页对齐与高通骁龙 `SM8650` / `SM8750` 真机验收并发布（含 `v2.0.2.10-enhance.9` M3 原生 FP16 模型矩阵、FP16/FP32 双栈动态 I/O、VTCM 感知分块与 CPU/NPU 双缓冲流水线）。
+   - `enhance.1`–`enhance.11` 已全部完成开发、单元测试、16KB 页对齐与高通骁龙 `SM8650` / `SM8750` 真机验收并发布（含 `v2.0.2.10-enhance.11` 硬件 HEVC/AVC `.mp4` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝播放与 `Practical-RIFE v4.25-lite` 双尺度 NPU 光流智能补帧）。
 2. **后续演进方向参考**：
    - **内置模型按需/分包下载机制**：内置模型 FP16 化后 Release 安装包已由 `157.88 MiB` 降至 `119.37 MiB`；远期若继续扩容高体积模型，可考虑主包仅留轻量默认模型、其余模型包按家族云端按需下载。

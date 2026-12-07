@@ -49,8 +49,10 @@ import com.hippo.scene.StageActivity
 import com.hippo.unifile.UniFile
 import com.hippo.unifile.UniRandomAccessFile
 import com.hippo.util.NaturalComparator
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -221,6 +223,9 @@ class OfflineEnhanceService : Service() {
             pageBytesAt = { idx ->
                 sortedFiles[idx].openInputStream().use { it.readBytes() }
             },
+            pageSourceFileAt = { idx ->
+                resolveLocalFileOrNull(sortedFiles[idx])?.let { OfflineTurboPipeline.PrefetchedSourceFile(it, deleteOnDone = false) }
+            },
         )
     }
 
@@ -235,6 +240,7 @@ class OfflineEnhanceService : Service() {
     ) {
         var uraf: UniRandomAccessFile? = null
         var archive: A7ZipArchive? = null
+        val srcTempDir = File(cacheDir, "offline_archive_src_${record.gid}").apply { mkdirs() }
         try {
             val archiveFile = UniFile.fromUri(this, Uri.parse(archiveUriStr))
             if (archiveFile == null || !archiveFile.exists()) {
@@ -265,6 +271,26 @@ class OfflineEnhanceService : Service() {
                     sortedEntries[idx].extract(baos)
                     baos.toByteArray()
                 },
+                pageSourceFileAt = { idx ->
+                    val tmpFile = File.createTempFile(String.format(Locale.US, "entry_%06d_", idx), ".src", srcTempDir)
+                    var extractedOk = false
+                    try {
+                        BufferedOutputStream(FileOutputStream(tmpFile), 64 * 1024).use { bos ->
+                            sortedEntries[idx].extract(bos)
+                            bos.flush()
+                        }
+                        extractedOk = tmpFile.length() > 0L
+                        if (extractedOk) {
+                            OfflineTurboPipeline.PrefetchedSourceFile(tmpFile, deleteOnDone = true)
+                        } else {
+                            null
+                        }
+                    } finally {
+                        if (!extractedOk && tmpFile.exists()) {
+                            tmpFile.delete()
+                        }
+                    }
+                },
             )
         } catch (t: Throwable) {
             EnhanceLog.e("Offline archive SR failed for gid=${record.gid}", t)
@@ -282,6 +308,10 @@ class OfflineEnhanceService : Service() {
                 uraf?.close()
             } catch (_: Throwable) {
             }
+            try {
+                srcTempDir.deleteRecursively()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -295,6 +325,7 @@ class OfflineEnhanceService : Service() {
         total: Int,
         pageNameAt: (Int) -> String,
         pageBytesAt: (Int) -> ByteArray,
+        pageSourceFileAt: ((Int) -> OfflineTurboPipeline.PrefetchedSourceFile?)? = null,
     ) {
         OfflineTurboPipeline.runWithEnhanceManager(
             manager = manager,
@@ -305,6 +336,7 @@ class OfflineEnhanceService : Service() {
             total = total,
             pageNameAt = pageNameAt,
             pageBytesAt = pageBytesAt,
+            pageSourceFileAt = pageSourceFileAt,
             onProgress = { completed, totalCount ->
                 updateNotification(title, completed, totalCount)
             },
@@ -326,6 +358,7 @@ class OfflineEnhanceService : Service() {
                 animModelId = record.animatedModelId,
                 scaleMode = record.scaleMode,
                 isCancelled = isPaused,
+                frameInterpolation = record.frameInterpolation,
             )
             if (outcome is AnimatedUpscaleOutcome.Cancelled || isPaused()) {
                 return PageProcessOutcome.Paused
@@ -337,6 +370,7 @@ class OfflineEnhanceService : Service() {
                     modelId = outcome.modelId,
                     scale = outcome.scale,
                     thumbJpegBytes = thumbBytes,
+                    extension = "mp4",
                 )
             }
             val thumbBytes = if (needThumb) encodeThumbFromBytes(rawBytes) else null
@@ -481,6 +515,7 @@ class OfflineEnhanceService : Service() {
             val modelId: String,
             val scale: Int,
             val thumbJpegBytes: ByteArray? = null,
+            val extension: String = "webp",
         ) : PageProcessOutcome
 
         data class FallbackOriginal(
@@ -532,7 +567,8 @@ class OfflineEnhanceService : Service() {
             val headerMatches = snapshot != null &&
                 EnhanceConfig.normalizeScaleMode(snapshot.scaleMode) == normScale &&
                 snapshot.staticModelId == record.staticModelId &&
-                snapshot.animatedModelId == record.animatedModelId
+                snapshot.animatedModelId == record.animatedModelId &&
+                snapshot.frameInterpolation == record.frameInterpolation
 
             val pageMetas = arrayOfNulls<PageEnhanceMeta>(total)
             if (headerMatches && snapshot != null) {
@@ -575,6 +611,29 @@ class OfflineEnhanceService : Service() {
                     inPreferredConfig = Bitmap.Config.RGB_565
                 }
                 val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
+                try {
+                    encodeThumbFromBitmap(bmp)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun encodeThumbFromFile(srcFile: File): ByteArray? {
+            return try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(srcFile.absolutePath, bounds)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= 200 && bounds.outHeight / (sample * 2) >= 200) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val bmp = BitmapFactory.decodeFile(srcFile.absolutePath, opts) ?: return null
                 try {
                     encodeThumbFromBitmap(bmp)
                 } finally {
@@ -688,7 +747,7 @@ class OfflineEnhanceService : Service() {
                     val thumbBytes: ByteArray?
                     when (outcome) {
                         is PageProcessOutcome.Enhanced -> {
-                            outName = String.format(Locale.US, "%08d.webp", idx + 1)
+                            outName = String.format(Locale.US, "%08d.%s", idx + 1, outcome.extension)
                             outBytes = outcome.bytes
                             meta = PageEnhanceMeta(outName, outcome.modelId, outcome.scale, true)
                             thumbBytes = outcome.thumbJpegBytes
@@ -816,6 +875,85 @@ class OfflineEnhanceService : Service() {
                 OfflineEnhanceRecord.META_FILENAME,
                 metaJson.toByteArray(StandardCharsets.UTF_8),
             )
+        }
+
+        internal fun resolveLocalFileOrNull(uniFile: UniFile?): File? {
+            val uri = uniFile?.uri ?: return null
+            if (!UniFile.isFileUri(uri)) return null
+            val path = uri.path?.takeIf { it.isNotBlank() } ?: uri.schemeSpecificPart ?: return null
+            return File(path)
+        }
+
+        internal fun writeUniFileFromTempAtomic(
+            dir: UniFile,
+            fileName: String,
+            srcFile: File,
+            deleteSource: Boolean = true,
+        ): UniFile {
+            try {
+                val parentFile = resolveLocalFileOrNull(dir)
+                if (parentFile != null && (parentFile.isDirectory || parentFile.mkdirs())) {
+                    val targetFile = File(parentFile, fileName)
+                    if (deleteSource) {
+                        if (targetFile.exists()) {
+                            targetFile.delete()
+                        }
+                        if (srcFile.renameTo(targetFile)) {
+                            return UniFile.fromFile(targetFile)
+                                ?: throw IllegalStateException("Cannot wrap $fileName")
+                        }
+                    }
+                    val tmpFile = File(parentFile, "$fileName.tmp")
+                    try {
+                        FileInputStream(srcFile).use { input ->
+                            FileOutputStream(tmpFile).use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    out.write(buf, 0, n)
+                                }
+                                out.flush()
+                            }
+                        }
+                        if (targetFile.exists()) {
+                            targetFile.delete()
+                        }
+                        if (tmpFile.renameTo(targetFile)) {
+                            return UniFile.fromFile(targetFile)
+                                ?: throw IllegalStateException("Cannot wrap $fileName")
+                        }
+                    } finally {
+                        if (tmpFile.exists()) {
+                            tmpFile.delete()
+                        }
+                    }
+                }
+                val existing = dir.findFile(fileName)
+                if (existing != null) {
+                    existing.delete()
+                }
+                val file = dir.createFile(fileName) ?: throw IllegalStateException("Cannot create $fileName")
+                FileInputStream(srcFile).use { input ->
+                    file.openOutputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
+                    }
+                }
+                return file
+            } finally {
+                if (deleteSource && srcFile.exists()) {
+                    try {
+                        srcFile.delete()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
         }
 
         internal fun writeUniFileBytesAtomic(dir: UniFile, fileName: String, bytes: ByteArray): UniFile {

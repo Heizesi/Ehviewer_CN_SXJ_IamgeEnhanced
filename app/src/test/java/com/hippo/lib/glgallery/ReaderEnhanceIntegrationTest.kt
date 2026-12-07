@@ -27,12 +27,15 @@ import com.hippo.ehviewer.enhance.EnhanceConfig
 import com.hippo.ehviewer.enhance.EnhanceDiskCache
 import com.hippo.ehviewer.enhance.EnhanceModelRegistry
 import com.hippo.ehviewer.enhance.EnhanceModelSpec
+import com.hippo.ehviewer.enhance.FrameInterpolator
 import com.hippo.ehviewer.enhance.ImageEnhanceManager
 import com.hippo.ehviewer.enhance.ImageSizeGuard
 import com.hippo.ehviewer.enhance.NativeAnimBridge
 import com.hippo.ehviewer.enhance.PageUpscaler
 import com.hippo.ehviewer.enhance.ParsedModelHeader
+import com.hippo.ehviewer.enhance.RifeVfiEngine
 import com.hippo.ehviewer.enhance.UpscaleOutcome
+import com.hippo.ehviewer.enhance.VfiFlowMaskField
 import com.hippo.lib.glview.anim.CanvasAnimation
 import com.hippo.lib.glview.glrenderer.GLCanvas
 import com.hippo.lib.glview.image.ImageTexture
@@ -334,7 +337,23 @@ class ReaderEnhanceIntegrationTest {
             override fun close() {}
         }
 
-        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
+        val vfiFlowCalls = AtomicInteger(0)
+        val fakeVfi = object : FrameInterpolator {
+            override fun estimateFlowAndMask(
+                prevSrc: Bitmap,
+                curSrc: Bitmap,
+                timestep: Float,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+            ): VfiFlowMaskField {
+                vfiFlowCalls.incrementAndGet()
+                return RifeVfiEngine.createConstantFlowField(16, -0.02f, 0f, 0.02f, 0f, 0.5f)
+            }
+            override fun close() {}
+        }
+
+        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache, fakeVfi)
         manager.updateConfig(
             EnhanceConfig(
                 enabled = true,
@@ -400,7 +419,7 @@ class ReaderEnhanceIntegrationTest {
                     diskCache.contain(galleryKey, 1, "animevideo_v3_x2") &&
                         diskCache.contain(galleryKey, 2, "animevideo_v3_x2") &&
                         diskCache.contain(galleryKey, 4, "animevideo_v3_x2") &&
-                        diskCache.contain(galleryKey, 5, "animevideo_v3_x2") &&
+                        diskCache.contain(galleryKey, 5, "animevideo_v3_x2", EnhanceConfig.FIXED_SCALE, true) &&
                         manager.scheduler.pendingCount() == 0
                     )
             ) {
@@ -411,7 +430,10 @@ class ReaderEnhanceIntegrationTest {
             assertTrue(diskCache.contain(galleryKey, 2, "animevideo_v3_x2"))
             assertFalse("Non-disk page 3 must be skipped", diskCache.contain(galleryKey, 3, "animevideo_v3_x2"))
             assertTrue(diskCache.contain(galleryKey, 4, "animevideo_v3_x2"))
-            assertTrue("Animated GIF page 5 must be pre-enhanced to disk cache", diskCache.contain(galleryKey, 5, "animevideo_v3_x2"))
+            assertTrue(
+                "Animated GIF page 5 must be pre-enhanced to disk cache under default VFI key",
+                diskCache.contain(galleryKey, 5, "animevideo_v3_x2", EnhanceConfig.FIXED_SCALE, true),
+            )
             // 3 static pages (1 call each) + 1 2-frame animated page (2 frame calls) = 5 NPU calls
             assertEquals(5, upscaleCount.get())
             assertEquals(0, provider.decodeRequests)
@@ -521,7 +543,23 @@ class ReaderEnhanceIntegrationTest {
             override fun close() {}
         }
 
-        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
+        val vfiFlowCalls = AtomicInteger(0)
+        val fakeVfi = object : FrameInterpolator {
+            override fun estimateFlowAndMask(
+                prevSrc: Bitmap,
+                curSrc: Bitmap,
+                timestep: Float,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+            ): VfiFlowMaskField {
+                vfiFlowCalls.incrementAndGet()
+                return RifeVfiEngine.createConstantFlowField(16, -0.02f, 0f, 0.02f, 0f, 0.5f)
+            }
+            override fun close() {}
+        }
+
+        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache, fakeVfi)
         manager.updateConfig(
             EnhanceConfig(
                 enabled = true,
@@ -732,7 +770,23 @@ class ReaderEnhanceIntegrationTest {
             override fun releaseSession() {}
             override fun close() {}
         }
-        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
+        val vfiFlowCalls = AtomicInteger(0)
+        val fakeVfi = object : FrameInterpolator {
+            override fun estimateFlowAndMask(
+                prevSrc: Bitmap,
+                curSrc: Bitmap,
+                timestep: Float,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+            ): VfiFlowMaskField {
+                vfiFlowCalls.incrementAndGet()
+                return RifeVfiEngine.createConstantFlowField(16, -0.02f, 0f, 0.02f, 0f, 0.5f)
+            }
+            override fun close() {}
+        }
+
+        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache, fakeVfi)
         manager.updateConfig(
             EnhanceConfig(
                 enabled = true,
@@ -780,11 +834,14 @@ class ReaderEnhanceIntegrationTest {
             val deadline = System.currentTimeMillis() + 5000L
             while (
                 System.currentTimeMillis() < deadline &&
-                !(diskCache.contain(galleryKey, 1, "animevideo_v3_x2") && manager.scheduler.pendingCount() == 0)
+                !(diskCache.contain(galleryKey, 1, "animevideo_v3_x2", EnhanceConfig.FIXED_SCALE, true) && manager.scheduler.pendingCount() == 0)
             ) {
                 Thread.sleep(20)
             }
-            assertTrue("Animated >10 MiB container must pass lookahead", diskCache.contain(galleryKey, 1, "animevideo_v3_x2"))
+            assertTrue(
+                "Animated >10 MiB container must pass lookahead under default VFI key",
+                diskCache.contain(galleryKey, 1, "animevideo_v3_x2", EnhanceConfig.FIXED_SCALE, true),
+            )
             assertFalse("Static >10 MiB image must still be skipped", diskCache.contain(galleryKey, 2, "animevideo_v3_x2"))
             assertEquals(2, upscaleCount.get())
         } finally {
@@ -838,7 +895,23 @@ class ReaderEnhanceIntegrationTest {
             override fun close() {}
         }
 
-        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache)
+        val vfiFlowCalls = AtomicInteger(0)
+        val fakeVfi = object : FrameInterpolator {
+            override fun estimateFlowAndMask(
+                prevSrc: Bitmap,
+                curSrc: Bitmap,
+                timestep: Float,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+            ): VfiFlowMaskField {
+                vfiFlowCalls.incrementAndGet()
+                return RifeVfiEngine.createConstantFlowField(16, -0.02f, 0f, 0.02f, 0f, 0.5f)
+            }
+            override fun close() {}
+        }
+
+        val manager = ImageEnhanceManager(context, fakeUpscaler, registry, diskCache, fakeVfi)
         // Also verify passing a child model spec ID ("static_x4") normalizes to its family ("static_fam")
         // without causing GalleryProvider.isEnhanceJobStale() to discard enhanced outputs!
         manager.updateConfig(
@@ -892,6 +965,7 @@ class ReaderEnhanceIntegrationTest {
             override fun onRefreshBoundPages() {
                 refreshCount.incrementAndGet()
                 provider.refreshBoundPageForEnhanceChange(0)
+                provider.refreshBoundPageForEnhanceChange(1)
             }
             override fun onPageFailed(index: Int, error: String?) {}
             override fun onDataChanged(index: Int) {}
@@ -958,12 +1032,84 @@ class ReaderEnhanceIntegrationTest {
             assertEquals(240, lastEnhanced!!.width)
             assertEquals(180, lastEnhanced!!.height)
             assertEquals(3, lastEnhanced!!.enhancedScale)
+            assertTrue(lastEnhanced!!.isEnhancedFrameInterpolation)
             assertEquals("anim_fam", provider.getPageEnhanceInfo(1)?.modelId)
+            assertEquals(true, provider.getPageEnhanceInfo(1)?.frameInterpolation)
+            assertTrue(diskCache.contain("test-dual-badge", 1, "anim_fam", 3, frameInterpolation = true))
             synchronized(invokedModels) {
                 assertTrue(invokedModels.any { it.first == "static_x4" && it.second == 4 })
                 assertTrue(invokedModels.any { it.first == "static_x4" && it.second == 3 })
                 assertTrue(invokedModels.any { it.first == "anim_x4" && it.second == 3 })
             }
+
+            // 3b) Toggle VFI OFF -> refreshes animated page 1 to non-VFI without re-upscaling static page 0;
+            //     then toggle VFI ON -> hits |vfi=1 disk cache with zero extra SR or VFI calls!
+            val staticCallsBeforeVfiToggle = synchronized(invokedModels) {
+                invokedModels.count { it.first.startsWith("static") }
+            }
+            lastEnhanced?.release()
+            lastEnhanced = null
+            manager.updateConfig(
+                EnhanceConfig(
+                    enabled = true,
+                    modelId = "static_fam",
+                    animatedModelId = "anim_fam",
+                    scaleMode = EnhanceConfig.SCALE_MODE_3X,
+                    preloadCount = 0,
+                    frameInterpolation = false,
+                ),
+            )
+            provider.onEnhanceConfigChanged()
+            val dlVfiOff = System.currentTimeMillis() + 5000L
+            while ((lastEnhanced == null || !lastEnhanced!!.animated || lastEnhanced!!.isEnhancedFrameInterpolation) &&
+                System.currentTimeMillis() < dlVfiOff
+            ) {
+                drainPendingIdle(pendingIdle)
+                Thread.sleep(10)
+            }
+            assertNotNull(lastEnhanced)
+            assertFalse(lastEnhanced!!.isEnhancedFrameInterpolation)
+            assertEquals(false, provider.getPageEnhanceInfo(1)?.frameInterpolation)
+            assertTrue(diskCache.contain("test-dual-badge", 1, "anim_fam", 3, frameInterpolation = false))
+            assertEquals(
+                "Toggling VFI must never re-upscale static pages",
+                staticCallsBeforeVfiToggle,
+                synchronized(invokedModels) { invokedModels.count { it.first.startsWith("static") } },
+            )
+
+            val animCallsBeforeCacheHit = synchronized(invokedModels) {
+                invokedModels.count { it.first.startsWith("anim") }
+            }
+            val vfiCallsBeforeCacheHit = vfiFlowCalls.get()
+            lastEnhanced?.release()
+            lastEnhanced = null
+            manager.updateConfig(
+                EnhanceConfig(
+                    enabled = true,
+                    modelId = "static_fam",
+                    animatedModelId = "anim_fam",
+                    scaleMode = EnhanceConfig.SCALE_MODE_3X,
+                    preloadCount = 0,
+                    frameInterpolation = true,
+                ),
+            )
+            provider.onEnhanceConfigChanged()
+            val dlVfiOn = System.currentTimeMillis() + 5000L
+            while ((lastEnhanced == null || !lastEnhanced!!.animated || !lastEnhanced!!.isEnhancedFrameInterpolation) &&
+                System.currentTimeMillis() < dlVfiOn
+            ) {
+                drainPendingIdle(pendingIdle)
+                Thread.sleep(10)
+            }
+            assertNotNull(lastEnhanced)
+            assertTrue(lastEnhanced!!.isEnhancedFrameInterpolation)
+            assertEquals(true, provider.getPageEnhanceInfo(1)?.frameInterpolation)
+            assertEquals(
+                "Re-enabling VFI must hit |vfi=1 disk cache with zero extra SR inference",
+                animCallsBeforeCacheHit,
+                synchronized(invokedModels) { invokedModels.count { it.first.startsWith("anim") } },
+            )
+            assertEquals(vfiCallsBeforeCacheHit, vfiFlowCalls.get())
 
             // 4) Pre-enhanced offline gallery page 2 via notifyPreEnhancedPageSucceed skips NPU completely
             val callsBeforePre = synchronized(invokedModels) { invokedModels.size }

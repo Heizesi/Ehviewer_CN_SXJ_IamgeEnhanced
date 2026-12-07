@@ -25,6 +25,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -43,14 +44,22 @@ class ImageEnhanceManager internal constructor(
     upscalerOverride: PageUpscaler?,
     modelRegistryOverride: EnhanceModelRegistry?,
     diskCacheOverride: EnhanceDiskCache?,
+    vfiEngineOverride: FrameInterpolator? = null,
 ) {
     internal constructor(
         context: Context,
         upscalerOverride: PageUpscaler?,
         modelRegistryOverride: EnhanceModelRegistry?,
-    ) : this(context, upscalerOverride, modelRegistryOverride, null)
+        diskCacheOverride: EnhanceDiskCache?,
+    ) : this(context, upscalerOverride, modelRegistryOverride, diskCacheOverride, null)
 
-    private constructor(context: Context) : this(context, null, null, null)
+    internal constructor(
+        context: Context,
+        upscalerOverride: PageUpscaler?,
+        modelRegistryOverride: EnhanceModelRegistry?,
+    ) : this(context, upscalerOverride, modelRegistryOverride, null, null)
+
+    private constructor(context: Context) : this(context, null, null, null, null)
 
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -60,6 +69,7 @@ class ImageEnhanceManager internal constructor(
     val scheduler: EnhanceScheduler = EnhanceScheduler()
     val diskCache: EnhanceDiskCache = diskCacheOverride ?: EnhanceDiskCache(appContext)
     private val upscaler: PageUpscaler = upscalerOverride ?: OrtQnnUpscaler(appContext, modelRegistry, diagnostics)
+    private val vfiEngine: FrameInterpolator = vfiEngineOverride ?: RifeVfiEngine(appContext, modelRegistry)
     private val diskIoSeq = AtomicInteger(0)
     private val diskIoExecutor: ExecutorService = Executors.newFixedThreadPool(
         2,
@@ -90,6 +100,7 @@ class ImageEnhanceManager internal constructor(
             scheduler.postMaintenance {
                 EnhanceLog.i("Idle timeout reached (60s with 0 active readers); releasing ORT session")
                 upscaler.releaseSession()
+                vfiEngine.releaseSession()
             }
         }
     }
@@ -106,6 +117,11 @@ class ImageEnhanceManager internal constructor(
         if (!clean.enabled && prev.enabled) {
             scheduler.postMaintenance {
                 upscaler.releaseSession()
+                vfiEngine.releaseSession()
+            }
+        } else if (!clean.frameInterpolation && prev.frameInterpolation) {
+            scheduler.postMaintenance {
+                vfiEngine.releaseSession()
             }
         }
     }
@@ -184,6 +200,7 @@ class ImageEnhanceManager internal constructor(
         val count = modelRegistry.clearAllEpCache()
         scheduler.postMaintenance {
             upscaler.releaseSession()
+            vfiEngine.releaseSession()
         }
         diagnostics.updateEpCacheBytes(modelRegistry.epCacheSizeBytes())
         return count
@@ -362,6 +379,7 @@ class ImageEnhanceManager internal constructor(
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)? = null,
         targetScale: Int = 0,
+        frameInterpolationOverride: Boolean? = null,
     ): AnimatedUpscaleOutcome {
         val cfg = config
         if (!cfg.enabled) {
@@ -371,6 +389,7 @@ class ImageEnhanceManager internal constructor(
         val fallbackPlan = resolveExecutionPlan(targetModelOrFamily, targetScale.takeIf { it in 2..4 } ?: 2, animated = true)
             ?: return AnimatedUpscaleOutcome.Failed("No enhance model available")
         val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: cfg.perfMode
+        val useVfi = frameInterpolationOverride ?: cfg.frameInterpolation
 
         val outcome = AnimatedPageUpscaler.upscale(
             sourceBytes = sourceBytes,
@@ -413,10 +432,104 @@ class ImageEnhanceManager internal constructor(
             executionPlanResolver = { resolvedScale ->
                 resolveExecutionPlan(targetModelOrFamily, resolvedScale, animated = true)
             },
+            frameInterpolation = useVfi,
+            frameInterpolator = if (useVfi) vfiEngine else null,
         )
         if (outcome is AnimatedUpscaleOutcome.Failed) {
             diagnostics.recordPageFailure(outcome.message)
             EnhanceLog.w("Animated upscale failed: ${outcome.message}")
+        }
+        return outcome
+    }
+
+    /**
+     * Creates a unique temporary `.mp4` path inside the app's cache directory for zero-Java-byte[]
+     * streaming animated super-resolution.
+     */
+    fun createTempAnimatedOutputFile(prefix: String = "eh_anim_sr_"): File {
+        val dir = File(appContext.cacheDir, "anim_sr_tmp").apply { mkdirs() }
+        return File.createTempFile(prefix, ".mp4.tmp", dir)
+    }
+
+    /**
+     * Streams animated super-resolution directly to [outputFile] without allocating a full-container
+     * `ByteArray` on the Java heap.
+     */
+    @JvmOverloads
+    fun upscaleAnimatedToFileSync(
+        outputFile: File,
+        sourceBytes: ByteArray? = null,
+        sourceFile: File? = null,
+        modelIdOverride: String? = null,
+        perfModeOverride: String? = null,
+        checkSourceDownsample: Boolean,
+        screenWidth: Int,
+        screenHeight: Int,
+        maxCacheBytes: Long,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = 0,
+        frameInterpolationOverride: Boolean? = null,
+    ): AnimatedUpscaleOutcome {
+        val cfg = config
+        if (!cfg.enabled) {
+            return AnimatedUpscaleOutcome.Cancelled
+        }
+        val targetModelOrFamily = modelIdOverride?.takeIf { it.isNotBlank() } ?: cfg.animatedModelId
+        val fallbackPlan = resolveExecutionPlan(targetModelOrFamily, targetScale.takeIf { it in 2..4 } ?: 2, animated = true)
+            ?: return AnimatedUpscaleOutcome.Failed("No enhance model available")
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: cfg.perfMode
+        val useVfi = frameInterpolationOverride ?: cfg.frameInterpolation
+
+        val outcome = AnimatedPageUpscaler.upscaleToFile(
+            outputFile = outputFile,
+            sourceBytes = sourceBytes,
+            sourceFile = sourceFile,
+            defaultModelId = fallbackPlan.primarySpec.familyId,
+            checkSourceDownsample = checkSourceDownsample,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            evaluateGuard = { width, height, frameCount, downsampled ->
+                evaluatePageGuard(
+                    width = width,
+                    height = height,
+                    animated = true,
+                    wasDownsampled = downsampled,
+                    maxCacheBytes = maxCacheBytes,
+                    frameCount = frameCount,
+                    requestedScaleOverride = targetScale,
+                )
+            },
+            upscaleFrameSync = { frameBmp, frameCancelled ->
+                val resolved = if (targetScale in 2..4) {
+                    targetScale
+                } else {
+                    ImageSizeGuard.desiredScaleFor(cfg.scaleMode, frameBmp.width, frameBmp.height)
+                }
+                val p = resolveExecutionPlan(targetModelOrFamily, resolved, animated = true) ?: fallbackPlan
+                upscaler.upscaleWithPlan(
+                    srcBitmap = frameBmp,
+                    execPlan = p,
+                    perfMode = perf,
+                    isCancelled = frameCancelled,
+                    onFirstCompileNotice = onFirstCompileNotice,
+                )
+            },
+            isCancelled = isCancelled,
+            tileUpscaler = upscaler,
+            modelSpec = fallbackPlan.primarySpec,
+            perfMode = perf,
+            onFirstCompileNotice = onFirstCompileNotice,
+            targetScale = targetScale,
+            executionPlanResolver = { resolvedScale ->
+                resolveExecutionPlan(targetModelOrFamily, resolvedScale, animated = true)
+            },
+            frameInterpolation = useVfi,
+            frameInterpolator = if (useVfi) vfiEngine else null,
+        )
+        if (outcome is AnimatedUpscaleOutcome.Failed) {
+            diagnostics.recordPageFailure(outcome.message)
+            EnhanceLog.w("Animated file upscale failed: ${outcome.message}")
         }
         return outcome
     }
@@ -541,11 +654,13 @@ class ImageEnhanceManager internal constructor(
         scaleMode: String,
         perfModeOverride: String? = null,
         isCancelled: () -> Boolean = { false },
+        frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
     ): AnimatedUpscaleOutcome {
         val offlineCfg = config.copy(
             enabled = true,
             animatedModelId = animModelId,
             scaleMode = EnhanceConfig.normalizeScaleMode(scaleMode),
+            frameInterpolation = frameInterpolation,
         ).normalized()
         val targetModel = offlineCfg.animatedModelId
         val fallbackPlan = resolveExecutionPlan(targetModel, 2, animated = true)
@@ -589,10 +704,87 @@ class ImageEnhanceManager internal constructor(
             executionPlanResolver = { resolvedScale ->
                 resolveExecutionPlan(targetModel, resolvedScale, animated = true)
             },
+            frameInterpolation = frameInterpolation,
+            frameInterpolator = if (frameInterpolation) vfiEngine else null,
         )
         if (outcome is AnimatedUpscaleOutcome.Failed) {
             diagnostics.recordPageFailure(outcome.message)
             EnhanceLog.w("Offline animated upscale failed: ${outcome.message}")
+        }
+        return outcome
+    }
+
+    /**
+     * Offline animated upscale streaming directly into [outputFile] (and optionally `mmap`-reading
+     * [sourceFile]), avoiding 100+ MB Java heap `ByteArray` allocations across multi-page batches.
+     */
+    @JvmOverloads
+    fun upscaleAnimatedForOfflineToFileSync(
+        outputFile: File,
+        sourceBytes: ByteArray? = null,
+        sourceFile: File? = null,
+        animModelId: String,
+        scaleMode: String,
+        perfModeOverride: String? = null,
+        isCancelled: () -> Boolean = { false },
+        frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
+    ): AnimatedUpscaleOutcome {
+        val offlineCfg = config.copy(
+            enabled = true,
+            animatedModelId = animModelId,
+            scaleMode = EnhanceConfig.normalizeScaleMode(scaleMode),
+            frameInterpolation = frameInterpolation,
+        ).normalized()
+        val targetModel = offlineCfg.animatedModelId
+        val fallbackPlan = resolveExecutionPlan(targetModel, 2, animated = true)
+            ?: return AnimatedUpscaleOutcome.Failed("No enhance model available")
+        val perf = perfModeOverride?.takeIf { it.isNotBlank() } ?: offlineCfg.perfMode
+
+        val outcome = AnimatedPageUpscaler.upscaleToFile(
+            outputFile = outputFile,
+            sourceBytes = sourceBytes,
+            sourceFile = sourceFile,
+            defaultModelId = fallbackPlan.primarySpec.familyId,
+            checkSourceDownsample = false,
+            screenWidth = 0,
+            screenHeight = 0,
+            evaluateGuard = { width, height, frameCount, downsampled ->
+                ImageSizeGuard.evaluate(
+                    config = offlineCfg,
+                    width = width,
+                    height = height,
+                    animated = true,
+                    wasDownsampled = downsampled,
+                    maxCacheBytes = 0L,
+                    frameCount = frameCount,
+                )
+            },
+            upscaleFrameSync = { frameBmp, frameCancelled ->
+                val desired = ImageSizeGuard.desiredScaleFor(offlineCfg.scaleMode, frameBmp.width, frameBmp.height)
+                val p = resolveExecutionPlan(targetModel, desired, animated = true) ?: fallbackPlan
+                upscaler.upscaleWithPlan(
+                    srcBitmap = frameBmp,
+                    execPlan = p,
+                    perfMode = perf,
+                    isCancelled = frameCancelled,
+                    onFirstCompileNotice = null,
+                )
+            },
+            isCancelled = isCancelled,
+            tileUpscaler = upscaler,
+            modelSpec = fallbackPlan.primarySpec,
+            perfMode = perf,
+            onFirstCompileNotice = null,
+            targetScale = 0,
+            executionPlanResolver = { resolvedScale ->
+                resolveExecutionPlan(targetModel, resolvedScale, animated = true)
+            },
+            frameInterpolation = frameInterpolation,
+            frameInterpolator = if (frameInterpolation) vfiEngine else null,
+        )
+        if (outcome is AnimatedUpscaleOutcome.Failed) {
+            diagnostics.recordPageFailure(outcome.message)
+            EnhanceLog.w("Offline animated file upscale failed: ${outcome.message}")
         }
         return outcome
     }
@@ -659,6 +851,7 @@ class ImageEnhanceManager internal constructor(
             EnhanceLog.i("onTrimMemory(level=$level); releasing idle ORT session")
             scheduler.postMaintenance {
                 upscaler.releaseSession()
+                vfiEngine.releaseSession()
             }
         }
     }
@@ -668,6 +861,7 @@ class ImageEnhanceManager internal constructor(
         diskIoExecutor.shutdownNow()
         scheduler.shutdown()
         upscaler.close()
+        vfiEngine.close()
     }
 
     companion object {

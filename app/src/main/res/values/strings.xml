@@ -1104,6 +1104,8 @@
     <string name="settings_read_image_enhance_enable_summary">Upscale reader pages (2×–4× adaptive) via NPU (display original first, enhance smoothly in place)</string>
     <string name="settings_read_image_enhance_model">Static image model</string>
     <string name="settings_read_image_enhance_anim_model">Animation / GIF model</string>
+    <string name="settings_read_image_enhance_frame_interp">Smart animation interpolation (Up to 60fps)</string>
+    <string name="settings_read_image_enhance_frame_interp_summary">Smooth low-FPS animations via NPU optical flow while preserving pauses and scene cuts</string>
     <string name="settings_read_image_enhance_scale_mode">Smart upscale factor</string>
     <string name="settings_read_image_enhance_scale_auto">Auto (2×–4× Adaptive)</string>
     <string name="settings_read_image_enhance_scale_2x">Fixed 2×</string>
@@ -1123,6 +1125,7 @@
     <string name="reader_enhance_badge_scale_model">SR %1$d× · %2$s</string>
     <string name="gallery_menu_image_enhance_scale">Upscale factor:</string>
     <string name="gallery_menu_image_enhance_anim_model">Animation model:</string>
+    <string name="gallery_menu_image_enhance_frame_interp">Smart frame interpolation (Up to 60fps)</string>
     <string name="gallery_menu_image_enhance_show_badge">Show SR badge</string>
     <string name="gallery_menu_image_enhance_show_badge_model">Show model in badge</string>
 
@@ -1134,6 +1137,7 @@
     <string name="offline_enhance_scale_label">Scale mode</string>
     <string name="offline_enhance_static_model_label">Static image model</string>
     <string name="offline_enhance_anim_model_label">Animation model</string>
+    <string name="offline_enhance_frame_interp_label">Smart animation interpolation (Up to 60fps)</string>
     <string name="offline_enhance_start">Start</string>
     <string name="offline_enhance_progress_title">Enhancing Offline…</string>
     <string name="offline_enhance_progress_done_title">Offline Enhancement Completed</string>

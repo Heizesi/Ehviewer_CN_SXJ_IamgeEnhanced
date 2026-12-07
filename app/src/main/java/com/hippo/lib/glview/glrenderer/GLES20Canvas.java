@@ -692,6 +692,15 @@ public class GLES20Canvas implements GLCanvas {
         drawTextureRect(texture, textureTransform, mTempTargetRect);
     }
 
+    @Override
+    public void drawTexture(BasicTexture texture, float[] textureTransform, RectF target) {
+        if (target.width() <= 0 || target.height() <= 0) {
+            return;
+        }
+        mTempTargetRect.set(target);
+        drawTextureRect(texture, textureTransform, mTempTargetRect);
+    }
+
     private void drawTextureRect(BasicTexture texture, RectF source, RectF target) {
         setTextureMatrix(source);
         drawTextureRect(texture, mTempTextureMatrix, target);

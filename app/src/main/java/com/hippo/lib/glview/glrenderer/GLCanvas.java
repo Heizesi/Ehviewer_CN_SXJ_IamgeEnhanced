@@ -115,6 +115,18 @@ public interface GLCanvas {
     // Draw a texture with a specified texture transform.
     void drawTexture(BasicTexture texture, float[] mTextureTransform, int x, int y, int w, int h);
 
+    // Draw a texture with a specified texture transform onto a floating-point target rectangle.
+    default void drawTexture(BasicTexture texture, float[] mTextureTransform, RectF target) {
+        drawTexture(
+                texture,
+                mTextureTransform,
+                Math.round(target.left),
+                Math.round(target.top),
+                Math.round(target.width()),
+                Math.round(target.height())
+        );
+    }
+
     // Draw two textures to the specified rectangle. The actual texture used is
     // from * (1 - ratio) + to * ratio
     // The two textures must have the same size.

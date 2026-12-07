@@ -19,9 +19,15 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import androidx.core.graphics.drawable.toDrawable
 import com.hippo.ehviewer.EhApplication
+import com.hippo.ehviewer.enhance.AnimatedImageDetector
+import com.hippo.ehviewer.enhance.EnhanceConfig
 import com.hippo.ehviewer.enhance.ImageSizeGuard
+import com.hippo.ehviewer.enhance.Mp4AnimPlayer
+import com.hippo.ehviewer.enhance.Mp4VideoCodec
 import com.hippo.ehviewer.enhance.NativeAnimBridge
+import com.hippo.ehviewer.enhance.VideoAnimPlayerSession
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -38,41 +44,70 @@ class Image private constructor(
     private val onRelease: () -> Unit? = {},
     initialWasDownsampled: Boolean = false,
     animPlayer: NativeAnimBridge.AnimPlayerSession? = null,
+    videoPlayer: VideoAnimPlayerSession? = null,
 ) {
     @Volatile
     private var mObtainedDrawable: Drawable? = null
     @Volatile
     private var mNativeAnimPlayer: NativeAnimBridge.AnimPlayerSession? = animPlayer
+    @Volatile
+    private var mVideoAnimPlayer: VideoAnimPlayerSession? = videoPlayer
     private var mBitmap: Bitmap? = null
     private var mCanvas: Canvas? = null
     private var mReferences = 0
     private var mWasDownsampled = initialWasDownsampled
 
     init {
-        if (mNativeAnimPlayer == null && source != null && !hardware) {
+        if (mVideoAnimPlayer == null && mNativeAnimPlayer == null && source != null && !hardware) {
             try {
-                val avail = source.available()
-                if (avail in 12..ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES && looksLikeAnimatedHeader(source)) {
-                    val bytes = readStreamUpToLimit(source, avail)
-                    if (bytes != null && com.hippo.ehviewer.enhance.AnimatedImageDetector.isAnimatedGifOrWebp(bytes)) {
-                        val size = com.hippo.ehviewer.enhance.AnimatedImageDetector.readAnimatedCanvasSize(bytes)
-                        val wouldDownsample = size != null && ImageSizeGuard.wouldImageDecodeDownsample(
-                            width = size[0],
-                            height = size[1],
-                            sourceBytes = avail,
+                val probe = AnimatedImageDetector.inspectAnimatedStream(source)
+                if (probe != null && probe.isMp4Video) {
+                    if (probe.isJvmPayload) {
+                        val inner = Mp4VideoCodec.extractJvmInnerAnimPayload(source)
+                        if (inner != null) {
+                            mObtainedDrawable = NativeAnimBridge.decodeJvmAnimDrawable(inner)
+                        }
+                    } else {
+                        mVideoAnimPlayer = Mp4AnimPlayer.open(source)
+                    }
+                } else if (probe != null && probe.animatedGifOrWebp) {
+                    if (probe.isJvmPayload && probe.byteLength in 24L..ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES.toLong()) {
+                        val bytes = readStreamUpToLimit(source, probe.byteLength.toInt())
+                        if (bytes != null) {
+                            mObtainedDrawable = NativeAnimBridge.decodeJvmAnimDrawable(bytes)
+                        }
+                    } else if (!probe.isJvmPayload &&
+                        probe.width > 0 &&
+                        probe.height > 0 &&
+                        probe.width.toLong() * probe.height.toLong() <= EnhanceConfig.DEFAULT_MAX_OUTPUT_PIXELS
+                    ) {
+                        val clampedBytes = probe.byteLength.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                        val wouldDownsample = ImageSizeGuard.wouldImageDecodeDownsample(
+                            width = probe.width,
+                            height = probe.height,
+                            sourceBytes = clampedBytes,
                             screenWidth = screenWidth,
                             screenHeight = screenHeight,
                             animated = true,
                         )
-                        if (!wouldDownsample) {
-                            mNativeAnimPlayer = NativeAnimBridge.openAnimPlayer(bytes)
+                        val opened = NativeAnimBridge.openAnimPlayer(source)
+                        if (opened != null) {
+                            mNativeAnimPlayer = opened
+                            if (wouldDownsample) {
+                                mWasDownsampled = true
+                            }
+                        } else if (!wouldDownsample && probe.byteLength <= ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES.toLong()) {
+                            val bytes = readStreamUpToLimit(source, probe.byteLength.toInt())
+                            if (bytes != null) {
+                                mNativeAnimPlayer = NativeAnimBridge.openAnimPlayer(bytes)
+                            }
                         }
                     }
                 }
             } catch (_: Throwable) {
                 // Fall back to standard ImageDecoder / BitmapFactory stream decoding below.
             } finally {
-                if (mNativeAnimPlayer == null) {
+                if (mVideoAnimPlayer == null && mNativeAnimPlayer == null && mObtainedDrawable == null) {
                     try {
                         source.channel.position(0)
                     } catch (_: Throwable) {
@@ -81,7 +116,7 @@ class Image private constructor(
             }
         }
 
-        if (mNativeAnimPlayer == null) {
+        if (mVideoAnimPlayer == null && mNativeAnimPlayer == null && mObtainedDrawable == null) {
             source?.let {
                 val avail = source.available()
                 val staticSampleSize = computeSimpleSampleSize(avail, isAnimated = false)
@@ -171,21 +206,28 @@ class Image private constructor(
         }
     }
 
-    val animated: Boolean = mNativeAnimPlayer != null ||
+    val animated: Boolean = mVideoAnimPlayer != null ||
+        mNativeAnimPlayer != null ||
         (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mObtainedDrawable is AnimatedImageDrawable) ||
         mObtainedDrawable is AnimationDrawable
     val hasNativeAnimPlayer: Boolean
         get() = mNativeAnimPlayer != null
+    val hasVideoAnimPlayer: Boolean
+        get() = mVideoAnimPlayer != null
+    val videoAnimPlayer: VideoAnimPlayerSession?
+        get() = mVideoAnimPlayer
     val wasDownsampled: Boolean
         get() = mWasDownsampled
-    val width: Int = mNativeAnimPlayer?.width
+    val width: Int = mVideoAnimPlayer?.width
+        ?: mNativeAnimPlayer?.width
         ?: (mObtainedDrawable as? BitmapDrawable)?.bitmap?.width
         ?: mObtainedDrawable!!.intrinsicWidth
-    val height: Int = mNativeAnimPlayer?.height
+    val height: Int = mVideoAnimPlayer?.height
+        ?: mNativeAnimPlayer?.height
         ?: (mObtainedDrawable as? BitmapDrawable)?.bitmap?.height
         ?: mObtainedDrawable!!.intrinsicHeight
     val isRecycled: Boolean
-        get() = mNativeAnimPlayer == null && mObtainedDrawable == null
+        get() = mVideoAnimPlayer == null && mNativeAnimPlayer == null && mObtainedDrawable == null
 
     private var started = false
 
@@ -211,10 +253,18 @@ class Image private constructor(
 
     @Synchronized
     fun recycle() {
+        val videoPlayer = mVideoAnimPlayer
         val player = mNativeAnimPlayer
         val drawable = mObtainedDrawable
-        if (player == null && drawable == null) {
+        if (videoPlayer == null && player == null && drawable == null) {
             return
+        }
+        if (videoPlayer != null) {
+            mVideoAnimPlayer = null
+            try {
+                videoPlayer.close()
+            } catch (_: Throwable) {
+            }
         }
         if (player != null) {
             mNativeAnimPlayer = null
@@ -258,13 +308,17 @@ class Image private constructor(
         return mNativeAnimPlayer?.prepareNextFrame() ?: delay
     }
 
+    fun prepareNextAnimFrame(lagMs: Int): Int {
+        return mNativeAnimPlayer?.prepareNextFrame(lagMs) ?: delay
+    }
+
     fun publishAnimFrame(): Boolean {
         return mNativeAnimPlayer?.publishFrame() ?: true
     }
 
     @Synchronized
     fun prepareFrameForRender() {
-        if (mNativeAnimPlayer != null) {
+        if (mVideoAnimPlayer != null || mNativeAnimPlayer != null) {
             return
         }
         if (animated && mObtainedDrawable != null) {
@@ -362,6 +416,7 @@ class Image private constructor(
     @get:SuppressWarnings("deprecation")
     val isOpaque: Boolean
         get() {
+            mVideoAnimPlayer?.let { return it.isOpaque }
             mNativeAnimPlayer?.let { return it.isOpaque }
             return mObtainedDrawable?.opacity == PixelFormat.OPAQUE
         }
@@ -488,18 +543,118 @@ class Image private constructor(
             return if (offset == expectedSize) buf else buf.copyOf(offset)
         }
 
+        @JvmStatic
+        internal fun createFromVideoPlayerForTest(
+            player: VideoAnimPlayerSession,
+            onRelease: () -> Unit = {},
+        ): Image {
+            return Image(
+                source = null,
+                drawable = null,
+                hardware = false,
+                onRelease = {
+                    onRelease()
+                    Unit
+                },
+                videoPlayer = player,
+            )
+        }
+
         /**
-         * Decodes an already 2x-upscaled multi-frame animated WebP/test payload without applying
-         * screen-size downsampling so 2x frames upload directly into GL textures.
+         * Decodes an already super-resolved multi-frame `.mp4` video or animated WebP/GIF directly
+         * from a [FileInputStream] via zero-copy `ParcelFileDescriptor` / `mmap`.
+         */
+        @JvmStatic
+        fun decodeAnimatedPreScaled(stream: FileInputStream): Image? {
+            val probe = AnimatedImageDetector.inspectAnimatedStream(stream) ?: return null
+            if (probe.isMp4Video) {
+                if (probe.isJvmPayload) {
+                    val inner = Mp4VideoCodec.extractJvmInnerAnimPayload(stream) ?: return null
+                    val animDrawable = NativeAnimBridge.decodeJvmAnimDrawable(inner) ?: return null
+                    return Image(null, animDrawable, hardware = false)
+                }
+                Mp4AnimPlayer.open(stream)?.let { videoPlayer ->
+                    return Image(source = null, drawable = null, hardware = false, videoPlayer = videoPlayer)
+                }
+                return null
+            }
+            if (!probe.animatedGifOrWebp) {
+                return null
+            }
+            if (probe.isJvmPayload) {
+                if (probe.byteLength > ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES.toLong()) {
+                    return null
+                }
+                val bytes = readStreamUpToLimit(stream, probe.byteLength.toInt()) ?: return null
+                val animDrawable = NativeAnimBridge.decodeJvmAnimDrawable(bytes) ?: return null
+                return Image(null, animDrawable, hardware = false)
+            }
+            NativeAnimBridge.openAnimPlayer(stream)?.let { player ->
+                return Image(source = null, drawable = null, hardware = false, animPlayer = player)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return try {
+                    val mapped = stream.channel.map(FileChannel.MapMode.READ_ONLY, 0L, probe.byteLength)
+                    val src = ImageDecoder.createSource(mapped)
+                    val drawable = ImageDecoder.decodeDrawable(src) { decoder, _, _ ->
+                        decoder.allocator = ALLOCATOR_SOFTWARE
+                    }
+                    if (drawable !is AnimatedImageDrawable) {
+                        (drawable as? BitmapDrawable)?.bitmap?.recycle()
+                        return null
+                    }
+                    Image(source = null, drawable = drawable, hardware = false)
+                } catch (e: Throwable) {
+                    Analytics.recordException(e)
+                    null
+                }
+            }
+            return null
+        }
+
+        /**
+         * Decodes an already super-resolved multi-frame `.mp4` video or animated WebP/GIF directly
+         * from [file] via zero-copy FD / `mmap`.
+         */
+        @JvmStatic
+        fun decodeAnimatedPreScaled(file: File): Image? {
+            if (!file.isFile || file.length() < 12L) {
+                return null
+            }
+            val probe = AnimatedImageDetector.inspectAnimatedFile(file)
+            if (probe != null && probe.isMp4Video && !probe.isJvmPayload) {
+                Mp4AnimPlayer.open(file)?.let { videoPlayer ->
+                    return Image(source = null, drawable = null, hardware = false, videoPlayer = videoPlayer)
+                }
+            }
+            NativeAnimBridge.openAnimPlayerFile(file)?.let { player ->
+                return Image(source = null, drawable = null, hardware = false, animPlayer = player)
+            }
+            return try {
+                FileInputStream(file).use { fis -> decodeAnimatedPreScaled(fis) }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        /**
+         * Decodes an already super-resolved multi-frame `.mp4` video or animated WebP/test payload
+         * without applying screen-size downsampling.
          */
         @JvmStatic
         fun decodeAnimatedPreScaled(bytes: ByteArray): Image? {
             if (bytes.isEmpty()) {
                 return null
             }
-            if (com.hippo.ehviewer.enhance.AnimatedImageDetector.isJvmAnimPayload(bytes)) {
+            if (AnimatedImageDetector.isJvmAnimPayload(bytes)) {
                 val animDrawable = NativeAnimBridge.decodeJvmAnimDrawable(bytes) ?: return null
                 return Image(null, animDrawable, hardware = false)
+            }
+            if (AnimatedImageDetector.isMp4Video(bytes)) {
+                Mp4AnimPlayer.open(bytes)?.let { videoPlayer ->
+                    return Image(source = null, drawable = null, hardware = false, videoPlayer = videoPlayer)
+                }
+                return null
             }
             NativeAnimBridge.openAnimPlayer(bytes)?.let { player ->
                 return Image(source = null, drawable = null, hardware = false, animPlayer = player)

@@ -744,8 +744,8 @@ class TemporalAnimatedUpscalerTest {
             ok.inferredTiles * 2 < ok.baselineTiles,
         )
 
-        val expectedV3 = "v3|g_anim|p=0|m=${spec2x.familyId}|s=4"
-        assertEquals(expectedV3, EnhanceDiskCache.entryKey("g_anim", 0, spec2x.familyId, 4))
+        val expectedV4 = "v4|g_anim|p=0|m=${spec2x.familyId}|s=4"
+        assertEquals(expectedV4, EnhanceDiskCache.entryKey("g_anim", 0, spec2x.familyId, 4))
     }
 
     private fun dummyModelSpec(): EnhanceModelSpec = EnhanceModelSpec(

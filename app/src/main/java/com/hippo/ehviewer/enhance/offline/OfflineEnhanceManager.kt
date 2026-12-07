@@ -138,12 +138,14 @@ class OfflineEnhanceManager internal constructor(
     }
 
     @Synchronized
+    @JvmOverloads
     fun enqueueBatch(
         infos: List<DownloadInfo>,
         scaleMode: String,
         staticModelId: String,
         animatedModelId: String,
         context: Context? = null,
+        frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
     ): List<OfflineEnhanceRecord> {
         ensureLoaded()
         val normScale = EnhanceConfig.normalizeScaleMode(scaleMode)
@@ -158,6 +160,7 @@ class OfflineEnhanceManager internal constructor(
                 existing.scaleMode == normScale &&
                 existing.staticModelId == normStatic &&
                 existing.animatedModelId == normAnim &&
+                existing.frameInterpolation == frameInterpolation &&
                 existing.status != OfflineEnhanceStatus.COMPLETED
             val record = if (sameConfigUnfinished) {
                 val safeExisting = existing!!
@@ -178,6 +181,7 @@ class OfflineEnhanceManager internal constructor(
                     staticModelId = normStatic,
                     animatedModelId = normAnim,
                     nowMs = now + idx,
+                    frameInterpolation = frameInterpolation,
                 ).copy(outputDirUri = existing?.outputDirUri.orEmpty())
             }
             records[info.gid] = record

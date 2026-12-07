@@ -64,6 +64,8 @@ public class ReadFragment extends BasePreferenceFragmentCompat
     @Nullable
     private ListPreference mEnhanceAnimModelPref;
     @Nullable
+    private SwitchPreference mEnhanceFrameInterpPref;
+    @Nullable
     private ListPreference mEnhanceScaleModePref;
     @Nullable
     private SwitchPreference mEnhanceShowBadgePref;
@@ -109,6 +111,7 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         mEnhanceEnabledPref = findPreference(Settings.KEY_IMAGE_ENHANCE_ENABLED);
         mEnhanceModelPref = findPreference(Settings.KEY_IMAGE_ENHANCE_MODEL_ID);
         mEnhanceAnimModelPref = findPreference(Settings.KEY_IMAGE_ENHANCE_ANIM_MODEL_ID);
+        mEnhanceFrameInterpPref = findPreference(Settings.KEY_IMAGE_ENHANCE_FRAME_INTERPOLATION);
         mEnhanceScaleModePref = findPreference(Settings.KEY_IMAGE_ENHANCE_SCALE_MODE);
         mEnhanceShowBadgePref = findPreference(Settings.KEY_IMAGE_ENHANCE_SHOW_BADGE);
         mEnhanceShowBadgeModelPref = findPreference(Settings.KEY_IMAGE_ENHANCE_SHOW_BADGE_MODEL);
@@ -126,6 +129,9 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         }
         if (mEnhanceAnimModelPref != null) {
             mEnhanceAnimModelPref.setOnPreferenceChangeListener(this);
+        }
+        if (mEnhanceFrameInterpPref != null) {
+            mEnhanceFrameInterpPref.setOnPreferenceChangeListener(this);
         }
         if (mEnhanceScaleModePref != null) {
             mEnhanceScaleModePref.setOnPreferenceChangeListener(this);
@@ -168,6 +174,7 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         mEnhanceEnabledPref = null;
         mEnhanceModelPref = null;
         mEnhanceAnimModelPref = null;
+        mEnhanceFrameInterpPref = null;
         mEnhanceScaleModePref = null;
         mEnhanceShowBadgePref = null;
         mEnhanceShowBadgeModelPref = null;
@@ -182,6 +189,9 @@ public class ReadFragment extends BasePreferenceFragmentCompat
     private void syncEnhancePreferences() {
         if (mEnhanceEnabledPref != null) {
             mEnhanceEnabledPref.setChecked(Settings.getImageEnhanceEnabled());
+        }
+        if (mEnhanceFrameInterpPref != null) {
+            mEnhanceFrameInterpPref.setChecked(Settings.getImageEnhanceFrameInterpolation());
         }
         refreshModelListPreference();
         // Work around com.hippo.preference.ListPreference.onSetInitialValue ignoring defaultValue when unset.
@@ -297,6 +307,11 @@ public class ReadFragment extends BasePreferenceFragmentCompat
         }
         if (Settings.KEY_IMAGE_ENHANCE_ANIM_MODEL_ID.equals(key) && newValue instanceof String) {
             Settings.putImageEnhanceAnimModelId((String) newValue);
+            refreshStatusSummary();
+            return true;
+        }
+        if (Settings.KEY_IMAGE_ENHANCE_FRAME_INTERPOLATION.equals(key) && newValue instanceof Boolean) {
+            Settings.putImageEnhanceFrameInterpolation((Boolean) newValue);
             refreshStatusSummary();
             return true;
         }

@@ -46,6 +46,8 @@ import com.hippo.lib.yorozuya.OSUtils;
 import com.hippo.lib.yorozuya.SimpleHandler;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -76,11 +78,17 @@ public abstract class GalleryProvider {
         final String modelId;
         final int scale;
         final boolean animated;
+        final boolean frameInterpolation;
 
         DisplayedPageState(@NonNull String modelId, int scale, boolean animated) {
+            this(modelId, scale, animated, false);
+        }
+
+        DisplayedPageState(@NonNull String modelId, int scale, boolean animated, boolean frameInterpolation) {
             this.modelId = modelId;
             this.scale = scale;
             this.animated = animated;
+            this.frameInterpolation = animated && frameInterpolation;
         }
     }
 
@@ -386,22 +394,23 @@ public abstract class GalleryProvider {
             if (cfg.getEnabled()) {
                 String staticModelId = cfg.getModelId();
                 String animModelId = cfg.getAnimatedModelId();
+                boolean wantAnimVfi = cfg.getFrameInterpolation();
                 int staticScale = manager.getDiskCache().findBestCachedScale(
-                        galleryKey, index, staticModelId, cfg.getScaleMode(), 0);
+                        galleryKey, index, staticModelId, cfg.getScaleMode(), 0, false);
                 int animScale = staticScale > 0 ? 0 : manager.getDiskCache().findBestCachedScale(
-                        galleryKey, index, animModelId, cfg.getScaleMode(), 0);
+                        galleryKey, index, animModelId, cfg.getScaleMode(), 0, wantAnimVfi);
                 if (staticScale > 0) {
                     onPreloadNeighbors(index);
                     notifyPageWait(index);
                     tryLoadFromEnhanceDiskCacheAsync(
-                            index, galleryKey, staticModelId, staticScale, false, cfg.getScaleMode(), false);
+                            index, galleryKey, staticModelId, staticScale, false, cfg.getScaleMode(), false, false);
                     return;
                 }
                 if (animScale > 0) {
                     onPreloadNeighbors(index);
                     notifyPageWait(index);
                     tryLoadFromEnhanceDiskCacheAsync(
-                            index, galleryKey, animModelId, animScale, true, cfg.getScaleMode(), false);
+                            index, galleryKey, animModelId, animScale, true, cfg.getScaleMode(), wantAnimVfi, false);
                     return;
                 }
             }
@@ -435,11 +444,17 @@ public abstract class GalleryProvider {
         public final String modelId;
         public final int scale;
         public final boolean enhanced;
+        public final boolean frameInterpolation;
 
         public PageEnhanceInfo(@NonNull String modelId, int scale, boolean enhanced) {
+            this(modelId, scale, enhanced, false);
+        }
+
+        public PageEnhanceInfo(@NonNull String modelId, int scale, boolean enhanced, boolean frameInterpolation) {
             this.modelId = modelId;
             this.scale = scale;
             this.enhanced = enhanced;
+            this.frameInterpolation = enhanced && frameInterpolation;
         }
     }
 
@@ -448,14 +463,19 @@ public abstract class GalleryProvider {
         ImageWrapper cached = mImageCache.get(index);
         if (cached != null) {
             if (cached.isEnhanced() && cached.getEnhancedModelId() != null) {
-                return new PageEnhanceInfo(cached.getEnhancedModelId(), cached.getEnhancedScale(), true);
+                return new PageEnhanceInfo(
+                        cached.getEnhancedModelId(),
+                        cached.getEnhancedScale(),
+                        true,
+                        cached.isEnhancedFrameInterpolation()
+                );
             }
-            return new PageEnhanceInfo(MODEL_ORIGINAL, 1, false);
+            return new PageEnhanceInfo(MODEL_ORIGINAL, 1, false, false);
         }
         DisplayedPageState displayed = mDisplayedPages.get(index);
         if (displayed != null) {
             boolean enhanced = !MODEL_ORIGINAL.equals(displayed.modelId);
-            return new PageEnhanceInfo(displayed.modelId, displayed.scale, enhanced);
+            return new PageEnhanceInfo(displayed.modelId, displayed.scale, enhanced, displayed.frameInterpolation);
         }
         return null;
     }
@@ -475,6 +495,7 @@ public abstract class GalleryProvider {
         if (manager != null && displayed != null) {
             EnhanceConfig cfg = manager.getConfig();
             String targetModelId = manager.normalizeModelId(cfg.modelIdFor(displayed.animated));
+            boolean targetVfi = displayed.animated && cfg.getFrameInterpolation();
             String galleryKey = getGalleryCacheKey();
 
             if (!cfg.getEnabled()) {
@@ -485,8 +506,9 @@ public abstract class GalleryProvider {
                 return;
             }
             int cachedScale = galleryKey == null ? 0 : manager.getDiskCache().findBestCachedScale(
-                    galleryKey, index, targetModelId, cfg.getScaleMode(), 0);
-            if (targetModelId.equals(manager.normalizeModelId(displayed.modelId))) {
+                    galleryKey, index, targetModelId, cfg.getScaleMode(), 0, targetVfi);
+            if (targetModelId.equals(manager.normalizeModelId(displayed.modelId))
+                    && (!displayed.animated || displayed.frameInterpolation == targetVfi)) {
                 String expectedScaleMode = cfg.getScaleMode();
                 boolean needReUpscale = false;
                 if (EnhanceConfig.SCALE_MODE_2X.equals(expectedScaleMode) && displayed.scale != 2) {
@@ -502,7 +524,7 @@ public abstract class GalleryProvider {
             }
             if (cachedScale > 0 && galleryKey != null) {
                 tryLoadFromEnhanceDiskCacheAsync(
-                        index, galleryKey, targetModelId, cachedScale, displayed.animated, cfg.getScaleMode(), true);
+                        index, galleryKey, targetModelId, cachedScale, displayed.animated, cfg.getScaleMode(), targetVfi, true);
                 return;
             }
             if (displayed.animated && isPageAvailableOnDisk(index)) {
@@ -513,6 +535,7 @@ public abstract class GalleryProvider {
                         targetModelId,
                         cfg.getScaleMode(),
                         0,
+                        targetVfi,
                         galleryKey
                 );
                 return;
@@ -541,6 +564,7 @@ public abstract class GalleryProvider {
         boolean wantEnhanced = cfg.getEnabled();
         boolean isAnim = cached.getAnimated();
         String targetModelId = manager.normalizeModelId(cfg.modelIdFor(isAnim));
+        boolean targetVfi = isAnim && cfg.getFrameInterpolation();
 
         if (!wantEnhanced) {
             if (cached.isEnhanced()) {
@@ -569,16 +593,17 @@ public abstract class GalleryProvider {
             SizeGuardDecision targetDecision = manager.evaluatePageGuard(
                     origW, origH, isAnim, cached.wasDownsampled(), mImageCache.maxSize());
             boolean scaleMatches = !targetDecision.getAllowed() || targetDecision.getResolvedScale() == curScale;
+            boolean vfiMatches = !isAnim || cached.isEnhancedFrameInterpolation() == targetVfi;
             String curModelNorm = cached.getEnhancedModelId() != null
                     ? manager.normalizeModelId(cached.getEnhancedModelId())
                     : "";
-            if (!targetModelId.equals(curModelNorm) || !scaleMatches) {
+            if (!targetModelId.equals(curModelNorm) || !scaleMatches || !vfiMatches) {
                 int targetScale = targetDecision.getAllowed() ? targetDecision.getResolvedScale() : 0;
                 int cachedScale = galleryKey == null ? 0 : manager.getDiskCache().findBestCachedScale(
-                        galleryKey, index, targetModelId, cfg.getScaleMode(), targetScale);
+                        galleryKey, index, targetModelId, cfg.getScaleMode(), targetScale, targetVfi);
                 if (cachedScale > 0 && galleryKey != null) {
                     tryLoadFromEnhanceDiskCacheAsync(
-                            index, galleryKey, targetModelId, cachedScale, isAnim, cfg.getScaleMode(), true);
+                            index, galleryKey, targetModelId, cachedScale, isAnim, cfg.getScaleMode(), targetVfi, true);
                     return;
                 }
                 ImageWrapper orig = mOriginCache.get(index);
@@ -599,9 +624,9 @@ public abstract class GalleryProvider {
                     cached.getWidth(), cached.getHeight(), isAnim, cached.wasDownsampled(), mImageCache.maxSize());
             int wantedScale = decision.getAllowed() ? decision.getResolvedScale() : 0;
             if (galleryKey != null && wantedScale > 0
-                    && manager.getDiskCache().contain(galleryKey, index, targetModelId, wantedScale)) {
+                    && manager.getDiskCache().contain(galleryKey, index, targetModelId, wantedScale, targetVfi)) {
                 tryLoadFromEnhanceDiskCacheAsync(
-                        index, galleryKey, targetModelId, wantedScale, isAnim, cfg.getScaleMode(), true);
+                        index, galleryKey, targetModelId, wantedScale, isAnim, cfg.getScaleMode(), targetVfi, true);
                 return;
             }
             // Original is cached and enhance is enabled: submit task if eligible.
@@ -769,6 +794,7 @@ public abstract class GalleryProvider {
             @NonNull String targetModelId,
             boolean animated,
             @Nullable String targetScaleMode,
+            boolean targetFrameInterpolation,
             boolean stopped,
             long currentGen,
             @Nullable AtomicBoolean cancelFlag,
@@ -787,6 +813,7 @@ public abstract class GalleryProvider {
         String liveNorm = manager.normalizeModelId(live.modelIdFor(animated));
         return !live.getEnabled()
                 || !targetNorm.equals(liveNorm)
+                || (animated && live.getFrameInterpolation() != targetFrameInterpolation)
                 || (targetScaleMode != null && !targetScaleMode.equals(live.getScaleMode()));
     }
 
@@ -804,6 +831,30 @@ public abstract class GalleryProvider {
                 targetModelId,
                 animated,
                 targetScaleMode,
+                false,
+                mStopped,
+                mEnhanceGeneration.get(),
+                cancelFlag,
+                cancelToken
+        );
+    }
+
+    private boolean isEnhanceJobStale(
+            @NonNull ImageEnhanceManager manager,
+            long submitGen,
+            @NonNull String targetModelId,
+            boolean animated,
+            @Nullable String targetScaleMode,
+            boolean targetFrameInterpolation,
+            @Nullable AtomicBoolean cancelFlag,
+            @Nullable com.hippo.ehviewer.enhance.CancelToken cancelToken) {
+        return isEnhanceJobStale(
+                manager,
+                submitGen,
+                targetModelId,
+                animated,
+                targetScaleMode,
+                targetFrameInterpolation,
                 mStopped,
                 mEnhanceGeneration.get(),
                 cancelFlag,
@@ -817,29 +868,31 @@ public abstract class GalleryProvider {
             @NonNull String modelId,
             int scale,
             @Nullable String targetScaleMode,
+            boolean targetFrameInterpolation,
             boolean notifyAsEnhanced,
             @NonNull ImageEnhanceManager manager,
             long submitGen,
             @Nullable AtomicBoolean cancelFlag,
             @Nullable com.hippo.ehviewer.enhance.CancelToken cancelToken) {
         boolean isAnim = enhancedImage.getAnimated();
-        if (isEnhanceJobStale(manager, submitGen, modelId, isAnim, targetScaleMode, cancelFlag, cancelToken)) {
+        boolean effVfi = isAnim && targetFrameInterpolation;
+        if (isEnhanceJobStale(manager, submitGen, modelId, isAnim, targetScaleMode, effVfi, cancelFlag, cancelToken)) {
             enhancedImage.recycle();
             return false;
         }
 
-        ImageWrapper enhancedWrapper = new ImageWrapper(enhancedImage, modelId, scale);
+        ImageWrapper enhancedWrapper = new ImageWrapper(enhancedImage, modelId, scale, effVfi);
         if (!enhancedWrapper.obtain()) {
             enhancedImage.recycle();
             return false;
         }
 
         try {
-            if (isEnhanceJobStale(manager, submitGen, modelId, isAnim, targetScaleMode, cancelFlag, cancelToken)) {
+            if (isEnhanceJobStale(manager, submitGen, modelId, isAnim, targetScaleMode, effVfi, cancelFlag, cancelToken)) {
                 return false;
             }
             mImageCache.add(index, enhancedWrapper);
-            mDisplayedPages.put(index, new DisplayedPageState(modelId, scale, isAnim));
+            mDisplayedPages.put(index, new DisplayedPageState(modelId, scale, isAnim, effVfi));
             boolean silentReload = mSilentReloadPages.remove(index);
             if (notifyAsEnhanced || silentReload) {
                 notifyPageEnhanced(index, enhancedWrapper);
@@ -958,12 +1011,14 @@ public abstract class GalleryProvider {
             int targetScale,
             boolean animatedHint,
             @NonNull String targetScaleMode,
+            boolean targetFrameInterpolation,
             boolean notifyAsEnhanced) {
         ImageEnhanceManager manager = resolveEnhanceManager();
         if (manager == null || mStopped) {
             return;
         }
         final long submitGen = mEnhanceGeneration.get();
+        final boolean effHintVfi = animatedHint && targetFrameInterpolation;
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
         AtomicBoolean prev = mPendingDiskDecodes.put(index, cancelFlag);
         if (prev != null) {
@@ -974,7 +1029,7 @@ public abstract class GalleryProvider {
             Image cachedImg = null;
             boolean delivered = false;
             try {
-                if (isEnhanceJobStale(manager, submitGen, targetModelId, animatedHint, targetScaleMode, cancelFlag, null)) {
+                if (isEnhanceJobStale(manager, submitGen, targetModelId, animatedHint, targetScaleMode, effHintVfi, cancelFlag, null)) {
                     return;
                 }
                 mImageCache.updateMaxSize(true);
@@ -984,11 +1039,13 @@ public abstract class GalleryProvider {
                         targetModelId,
                         manager.getConfig(),
                         mImageCache.maxSize(),
-                        targetScale
+                        targetScale,
+                        effHintVfi
                 );
                 if (cachedImg != null) {
                     boolean actualAnim = cachedImg.getAnimated();
-                    if (isEnhanceJobStale(manager, submitGen, targetModelId, actualAnim, targetScaleMode, cancelFlag, null)) {
+                    boolean actualVfi = actualAnim && effHintVfi;
+                    if (isEnhanceJobStale(manager, submitGen, targetModelId, actualAnim, targetScaleMode, actualVfi, cancelFlag, null)) {
                         return;
                     }
                     delivered = deliverEnhancedImage(
@@ -997,6 +1054,7 @@ public abstract class GalleryProvider {
                             targetModelId,
                             targetScale,
                             targetScaleMode,
+                            actualVfi,
                             notifyAsEnhanced,
                             manager,
                             submitGen,
@@ -1005,7 +1063,7 @@ public abstract class GalleryProvider {
                     );
                     cachedImg = null;
                 }
-                if (!delivered && !isEnhanceJobStale(manager, submitGen, targetModelId, animatedHint, targetScaleMode, cancelFlag, null)) {
+                if (!delivered && !isEnhanceJobStale(manager, submitGen, targetModelId, animatedHint, targetScaleMode, effHintVfi, cancelFlag, null)) {
                     handleDiskCacheDecodeMiss(index, targetModelId, targetScale, notifyAsEnhanced, manager);
                 }
             } finally {
@@ -1024,6 +1082,7 @@ public abstract class GalleryProvider {
             @NonNull String targetModelId,
             @NonNull String targetScaleMode,
             int targetScale,
+            boolean targetFrameInterpolation,
             @Nullable String galleryKey) {
         manager.submitEnhanceJob(
                 mProviderId,
@@ -1031,19 +1090,20 @@ public abstract class GalleryProvider {
                 index,
                 () -> kotlin.Unit.INSTANCE,
                 cancelToken -> {
-                    if (isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, null, cancelToken)) {
+                    if (isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, targetFrameInterpolation, null, cancelToken)) {
                         return kotlin.Unit.INSTANCE;
                     }
 
                     DisplayedPageState currentState = mDisplayedPages.get(index);
                     if (currentState != null && targetModelId.equals(currentState.modelId)
+                            && currentState.frameInterpolation == targetFrameInterpolation
                             && (targetScale <= 0 || currentState.scale == targetScale)) {
                         return kotlin.Unit.INSTANCE;
                     }
 
                     mImageCache.updateMaxSize(true);
                     int diskHitScale = galleryKey == null ? 0 : manager.getDiskCache().findBestCachedScale(
-                            galleryKey, index, targetModelId, targetScaleMode, targetScale);
+                            galleryKey, index, targetModelId, targetScaleMode, targetScale, targetFrameInterpolation);
                     if (galleryKey != null && diskHitScale > 0) {
                         Image diskImg = manager.getDiskCache().decodeImage(
                                 galleryKey,
@@ -1051,7 +1111,8 @@ public abstract class GalleryProvider {
                                 targetModelId,
                                 manager.getConfig(),
                                 mImageCache.maxSize(),
-                                diskHitScale
+                                diskHitScale,
+                                targetFrameInterpolation
                         );
                         if (diskImg != null) {
                             deliverEnhancedImage(
@@ -1060,6 +1121,7 @@ public abstract class GalleryProvider {
                                     targetModelId,
                                     diskHitScale,
                                     targetScaleMode,
+                                    targetFrameInterpolation,
                                     true,
                                     manager,
                                     submitGen,
@@ -1075,7 +1137,7 @@ public abstract class GalleryProvider {
                             ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES,
                             ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES
                     );
-                    if (raw == null || isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, null, cancelToken)) {
+                    if (raw == null || isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, targetFrameInterpolation, null, cancelToken)) {
                         return kotlin.Unit.INSTANCE;
                     }
                     if (raw == EXCEEDED_MAX_SOURCE_BYTES) {
@@ -1083,52 +1145,86 @@ public abstract class GalleryProvider {
                         return kotlin.Unit.INSTANCE;
                     }
 
-                    AnimatedUpscaleOutcome outcome = manager.upscaleAnimatedSync(
-                            raw,
-                            targetModelId,
-                            null,
-                            true,
-                            Image.Companion.getScreenWidth(),
-                            Image.Companion.getScreenHeight(),
-                            mImageCache.maxSize(),
-                            () -> isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, null, cancelToken),
-                            () -> {
-                                showCompilingToastNotice();
-                                return kotlin.Unit.INSTANCE;
-                            },
-                            targetScale
-                    );
-                    if (!(outcome instanceof AnimatedUpscaleOutcome.Success)) {
-                        return kotlin.Unit.INSTANCE;
-                    }
-
-                    AnimatedUpscaleOutcome.Success success = (AnimatedUpscaleOutcome.Success) outcome;
-                    if (isEnhanceJobStale(manager, submitGen, success.getModelId(), true, targetScaleMode, null, cancelToken)) {
-                        return kotlin.Unit.INSTANCE;
-                    }
-
-                    byte[] encoded = success.getEncodedBytes();
-                    if (galleryKey != null) {
-                        if (manager.getDiskCache().putRawBytes(
-                                galleryKey, index, success.getModelId(), encoded, success.getScale())) {
-                            manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
-                        }
-                    }
-
-                    Image enhancedAnim = Image.decodeAnimatedPreScaled(encoded);
-                    if (enhancedAnim != null) {
-                        deliverEnhancedImage(
-                                index,
-                                enhancedAnim,
-                                success.getModelId(),
-                                success.getScale(),
-                                targetScaleMode,
-                                true,
-                                manager,
-                                submitGen,
+                    File tempAnimFile = manager.createTempAnimatedOutputFile("eh_online_anim_" + index + "_");
+                    try {
+                        AnimatedUpscaleOutcome outcome = manager.upscaleAnimatedToFileSync(
+                                tempAnimFile,
+                                raw,
                                 null,
-                                cancelToken
+                                targetModelId,
+                                null,
+                                true,
+                                Image.Companion.getScreenWidth(),
+                                Image.Companion.getScreenHeight(),
+                                mImageCache.maxSize(),
+                                () -> isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, targetFrameInterpolation, null, cancelToken),
+                                () -> {
+                                    showCompilingToastNotice();
+                                    return kotlin.Unit.INSTANCE;
+                                },
+                                targetScale,
+                                targetFrameInterpolation
                         );
+                        raw = null;
+                        if (!(outcome instanceof AnimatedUpscaleOutcome.Success)) {
+                            return kotlin.Unit.INSTANCE;
+                        }
+
+                        AnimatedUpscaleOutcome.Success success = (AnimatedUpscaleOutcome.Success) outcome;
+                        if (isEnhanceJobStale(manager, submitGen, success.getModelId(), true, targetScaleMode, targetFrameInterpolation, null, cancelToken)) {
+                            return kotlin.Unit.INSTANCE;
+                        }
+
+                        boolean cachedToDisk = false;
+                        if (galleryKey != null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                            cachedToDisk = manager.getDiskCache().putFile(
+                                    galleryKey, index, success.getModelId(), tempAnimFile, success.getScale(), targetFrameInterpolation);
+                            if (cachedToDisk) {
+                                manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
+                            }
+                        }
+
+                        Image enhancedAnim = null;
+                        if (cachedToDisk && galleryKey != null) {
+                            enhancedAnim = manager.getDiskCache().decodeImage(
+                                    galleryKey,
+                                    index,
+                                    success.getModelId(),
+                                    manager.getConfig(),
+                                    mImageCache.maxSize(),
+                                    success.getScale(),
+                                    targetFrameInterpolation
+                            );
+                        }
+                        if (enhancedAnim == null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                            try (FileInputStream fis = new FileInputStream(tempAnimFile)) {
+                                enhancedAnim = Image.decodeAnimatedPreScaled(fis);
+                            } catch (IOException ignored) {
+                            }
+                        }
+                        if (enhancedAnim == null && success.getEncodedBytes().length > 0) {
+                            enhancedAnim = Image.decodeAnimatedPreScaled(success.getEncodedBytes());
+                        }
+                        if (enhancedAnim != null) {
+                            deliverEnhancedImage(
+                                    index,
+                                    enhancedAnim,
+                                    success.getModelId(),
+                                    success.getScale(),
+                                    targetScaleMode,
+                                    targetFrameInterpolation,
+                                    true,
+                                    manager,
+                                    submitGen,
+                                    null,
+                                    cancelToken
+                            );
+                        }
+                    } finally {
+                        if (tempAnimFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            tempAnimFile.delete();
+                        }
                     }
                     return kotlin.Unit.INSTANCE;
                 }
@@ -1169,7 +1265,7 @@ public abstract class GalleryProvider {
 
         if (animated) {
             scheduleAnimatedEnhanceFromDisk(
-                    manager, submitGen, index, targetModelId, targetScaleMode, targetScale, galleryKey);
+                    manager, submitGen, index, targetModelId, targetScaleMode, targetScale, cfg.getFrameInterpolation(), galleryKey);
             return;
         }
 
@@ -1294,6 +1390,7 @@ public abstract class GalleryProvider {
             String staticModelId = manager.normalizeModelId(liveCfg.getModelId());
             String animModelId = manager.normalizeModelId(liveCfg.getAnimatedModelId());
             String scaleMode = liveCfg.getScaleMode();
+            boolean animVfi = liveCfg.getFrameInterpolation();
             int cur = mCurrentReadingIndex;
             int totalPages = size();
             if (totalPages <= 0 || cur < 0) {
@@ -1307,6 +1404,7 @@ public abstract class GalleryProvider {
                         || !stepCfg.getEnabled()
                         || !staticModelId.equals(manager.normalizeModelId(stepCfg.getModelId()))
                         || !animModelId.equals(manager.normalizeModelId(stepCfg.getAnimatedModelId()))
+                        || stepCfg.getFrameInterpolation() != animVfi
                         || !scaleMode.equals(stepCfg.getScaleMode())) {
                     break;
                 }
@@ -1316,11 +1414,12 @@ public abstract class GalleryProvider {
                 ImageWrapper cachedMem = mImageCache.get(i);
                 if (cachedMem != null && cachedMem.isEnhanced()
                         && manager.normalizeModelId(stepCfg.modelIdFor(cachedMem.getAnimated()))
-                                .equals(manager.normalizeModelId(cachedMem.getEnhancedModelId()))) {
+                                .equals(manager.normalizeModelId(cachedMem.getEnhancedModelId()))
+                        && (!cachedMem.getAnimated() || cachedMem.isEnhancedFrameInterpolation() == animVfi)) {
                     continue;
                 }
-                if (manager.getDiskCache().findBestCachedScale(galleryKey, i, staticModelId, scaleMode, 0) > 0
-                        || manager.getDiskCache().findBestCachedScale(galleryKey, i, animModelId, scaleMode, 0) > 0) {
+                if (manager.getDiskCache().findBestCachedScale(galleryKey, i, staticModelId, scaleMode, 0, false) > 0
+                        || manager.getDiskCache().findBestCachedScale(galleryKey, i, animModelId, scaleMode, 0, animVfi) > 0) {
                     continue;
                 }
                 if (manager.getScheduler().hasPendingOrRunning(mProviderId, submitGen, i)) {
@@ -1344,6 +1443,7 @@ public abstract class GalleryProvider {
                                     staticModelId,
                                     animModelId,
                                     scaleMode,
+                                    animVfi,
                                     pageIndex
                             );
                             return kotlin.Unit.INSTANCE;
@@ -1361,6 +1461,7 @@ public abstract class GalleryProvider {
             @NonNull String staticModelId,
             @NonNull String animModelId,
             @NonNull String scaleMode,
+            boolean animFrameInterpolation,
             int pageIndex) {
         if (mStopped || mEnhanceGeneration.get() != submitGen || cancelToken.isCancelled()) {
             return;
@@ -1388,10 +1489,10 @@ public abstract class GalleryProvider {
             return;
         }
         if (AnimatedImageDetector.isAnimatedGifOrWebp(raw)) {
-            if (isEnhanceJobStale(manager, submitGen, animModelId, true, scaleMode, null, cancelToken)) {
+            if (isEnhanceJobStale(manager, submitGen, animModelId, true, scaleMode, animFrameInterpolation, null, cancelToken)) {
                 return;
             }
-            if (manager.getDiskCache().findBestCachedScale(galleryKey, pageIndex, animModelId, scaleMode, 0) > 0) {
+            if (manager.getDiskCache().findBestCachedScale(galleryKey, pageIndex, animModelId, scaleMode, 0, animFrameInterpolation) > 0) {
                 return;
             }
             executePreloadAnimatedEnhanceJob(
@@ -1402,6 +1503,7 @@ public abstract class GalleryProvider {
                     galleryKey,
                     animModelId,
                     scaleMode,
+                    animFrameInterpolation,
                     pageIndex
             );
             return;
@@ -1534,54 +1636,94 @@ public abstract class GalleryProvider {
             @NonNull String galleryKey,
             @NonNull String targetModelId,
             @NonNull String scaleMode,
+            boolean targetFrameInterpolation,
             int pageIndex) {
         mImageCache.updateMaxSize(true);
-        AnimatedUpscaleOutcome outcome = manager.upscaleAnimatedSync(
-                raw,
-                targetModelId,
-                null,
-                true,
-                Image.Companion.getScreenWidth(),
-                Image.Companion.getScreenHeight(),
-                mImageCache.maxSize(),
-                () -> isEnhanceJobStale(manager, submitGen, targetModelId, true, scaleMode, null, cancelToken),
-                () -> {
-                    showCompilingToastNotice();
-                    return kotlin.Unit.INSTANCE;
+        File tempAnimFile = manager.createTempAnimatedOutputFile("eh_preload_anim_" + pageIndex + "_");
+        try {
+            AnimatedUpscaleOutcome outcome = manager.upscaleAnimatedToFileSync(
+                    tempAnimFile,
+                    raw,
+                    null,
+                    targetModelId,
+                    null,
+                    true,
+                    Image.Companion.getScreenWidth(),
+                    Image.Companion.getScreenHeight(),
+                    mImageCache.maxSize(),
+                    () -> isEnhanceJobStale(manager, submitGen, targetModelId, true, scaleMode, targetFrameInterpolation, null, cancelToken),
+                    () -> {
+                        showCompilingToastNotice();
+                        return kotlin.Unit.INSTANCE;
+                    },
+                    0,
+                    targetFrameInterpolation
+            );
+            if (!(outcome instanceof AnimatedUpscaleOutcome.Success)) {
+                return;
+            }
+
+            AnimatedUpscaleOutcome.Success success = (AnimatedUpscaleOutcome.Success) outcome;
+            if (isEnhanceJobStale(manager, submitGen, success.getModelId(), true, scaleMode, targetFrameInterpolation, null, cancelToken)) {
+                return;
+            }
+
+            boolean cachedToDisk = false;
+            if (tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                cachedToDisk = manager.getDiskCache().putFile(
+                        galleryKey, pageIndex, success.getModelId(), tempAnimFile, success.getScale(), targetFrameInterpolation);
+                if (cachedToDisk) {
+                    manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
                 }
-        );
-        if (!(outcome instanceof AnimatedUpscaleOutcome.Success)) {
-            return;
-        }
+            } else if (success.getEncodedBytes().length > 0) {
+                cachedToDisk = manager.getDiskCache().putRawBytes(
+                        galleryKey, pageIndex, success.getModelId(), success.getEncodedBytes(), success.getScale(), targetFrameInterpolation);
+                if (cachedToDisk) {
+                    manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
+                }
+            }
 
-        AnimatedUpscaleOutcome.Success success = (AnimatedUpscaleOutcome.Success) outcome;
-        if (isEnhanceJobStale(manager, submitGen, success.getModelId(), true, scaleMode, null, cancelToken)) {
-            return;
-        }
-
-        byte[] encoded = success.getEncodedBytes();
-        if (manager.getDiskCache().putRawBytes(
-                galleryKey, pageIndex, success.getModelId(), encoded, success.getScale())) {
-            manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
-        }
-
-        // Keep off-screen animated RAM usage at 0; only decode into Image if currently bound at 1x.
-        DisplayedPageState displayed = mDisplayedPages.get(pageIndex);
-        if (displayed != null && MODEL_ORIGINAL.equals(displayed.modelId)) {
-            Image animImg = Image.decodeAnimatedPreScaled(encoded);
-            if (animImg != null) {
-                deliverEnhancedImage(
-                        pageIndex,
-                        animImg,
-                        success.getModelId(),
-                        success.getScale(),
-                        scaleMode,
-                        true,
-                        manager,
-                        submitGen,
-                        null,
-                        cancelToken
-                );
+            // Keep off-screen animated RAM usage at 0; only decode into Image if currently bound at 1x.
+            DisplayedPageState displayed = mDisplayedPages.get(pageIndex);
+            if (displayed != null && MODEL_ORIGINAL.equals(displayed.modelId)) {
+                Image animImg = null;
+                if (cachedToDisk) {
+                    animImg = manager.getDiskCache().decodeImage(
+                            galleryKey,
+                            pageIndex,
+                            success.getModelId(),
+                            manager.getConfig(),
+                            mImageCache.maxSize(),
+                            success.getScale(),
+                            targetFrameInterpolation
+                    );
+                }
+                if (animImg == null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                    try (FileInputStream fis = new FileInputStream(tempAnimFile)) {
+                        animImg = Image.decodeAnimatedPreScaled(fis);
+                    } catch (IOException ignored) {
+                    }
+                }
+                if (animImg != null) {
+                    deliverEnhancedImage(
+                            pageIndex,
+                            animImg,
+                            success.getModelId(),
+                            success.getScale(),
+                            scaleMode,
+                            targetFrameInterpolation,
+                            true,
+                            manager,
+                            submitGen,
+                            null,
+                            cancelToken
+                    );
+                }
+            }
+        } finally {
+            if (tempAnimFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tempAnimFile.delete();
             }
         }
     }

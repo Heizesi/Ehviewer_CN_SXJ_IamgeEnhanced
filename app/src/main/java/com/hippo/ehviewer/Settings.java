@@ -818,6 +818,18 @@ public class Settings {
         syncImageEnhanceConfig();
     }
 
+    public static final String KEY_IMAGE_ENHANCE_FRAME_INTERPOLATION = "image_enhance_frame_interpolation";
+    public static final boolean DEFAULT_IMAGE_ENHANCE_FRAME_INTERPOLATION = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION;
+
+    public static boolean getImageEnhanceFrameInterpolation() {
+        return getBoolean(KEY_IMAGE_ENHANCE_FRAME_INTERPOLATION, DEFAULT_IMAGE_ENHANCE_FRAME_INTERPOLATION);
+    }
+
+    public static void putImageEnhanceFrameInterpolation(boolean value) {
+        putBoolean(KEY_IMAGE_ENHANCE_FRAME_INTERPOLATION, value);
+        syncImageEnhanceConfig();
+    }
+
     public static final String KEY_IMAGE_ENHANCE_SCALE_MODE = "image_enhance_scale_mode";
     public static final String DEFAULT_IMAGE_ENHANCE_SCALE_MODE = EnhanceConfig.SCALE_MODE_AUTO;
 
@@ -924,7 +936,8 @@ public class Settings {
                 getImageEnhanceAnimModelId(),
                 getImageEnhanceScaleMode(),
                 getImageEnhanceShowBadge(),
-                getImageEnhanceShowBadgeModel()
+                getImageEnhanceShowBadgeModel(),
+                getImageEnhanceFrameInterpolation()
         ).normalized();
     }
 

@@ -1244,6 +1244,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
         private final Spinner mImageEnhanceModel;
         private final Spinner mImageEnhanceAnimModel;
         private final Spinner mImageEnhanceScaleMode;
+        private final SwitchCompat mImageEnhanceFrameInterpolation;
         private final SwitchCompat mImageEnhanceShowBadge;
         private final SwitchCompat mImageEnhanceShowBadgeModel;
         private final List<EnhanceModelFamily> mEnhanceFamilies;
@@ -1272,6 +1273,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             mImageEnhanceModel = mView.findViewById(R.id.image_enhance_model);
             mImageEnhanceAnimModel = mView.findViewById(R.id.image_enhance_anim_model);
             mImageEnhanceScaleMode = mView.findViewById(R.id.image_enhance_scale_mode);
+            mImageEnhanceFrameInterpolation = mView.findViewById(R.id.image_enhance_frame_interpolation);
             mImageEnhanceShowBadge = mView.findViewById(R.id.image_enhance_show_badge);
             mImageEnhanceShowBadgeModel = mView.findViewById(R.id.image_enhance_show_badge_model);
             mScaleModeValues = context.getResources().getStringArray(R.array.image_enhance_scale_mode_entry_values);
@@ -1353,13 +1355,16 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
 
                     boolean enhanceEnabled = Settings.getImageEnhanceEnabled();
                     mImageEnhanceEnabled.setChecked(enhanceEnabled);
+                    mImageEnhanceFrameInterpolation.setChecked(Settings.getImageEnhanceFrameInterpolation());
                     mImageEnhanceModel.setEnabled(enhanceEnabled);
                     mImageEnhanceAnimModel.setEnabled(enhanceEnabled);
                     mImageEnhanceScaleMode.setEnabled(enhanceEnabled);
+                    mImageEnhanceFrameInterpolation.setEnabled(enhanceEnabled);
                     mImageEnhanceEnabled.setOnCheckedChangeListener((buttonView, isChecked) -> {
                         mImageEnhanceModel.setEnabled(isChecked);
                         mImageEnhanceAnimModel.setEnabled(isChecked);
                         mImageEnhanceScaleMode.setEnabled(isChecked);
+                        mImageEnhanceFrameInterpolation.setEnabled(isChecked);
                     });
                 }
                 boolean showBadge = Settings.getImageEnhanceShowBadge();
@@ -1422,14 +1427,17 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
             String oldEnhanceModelId = Settings.getImageEnhanceModelId();
             String oldEnhanceAnimModelId = Settings.getImageEnhanceAnimModelId();
             String oldEnhanceScaleMode = Settings.getImageEnhanceScaleMode();
+            boolean oldEnhanceFrameInterp = Settings.getImageEnhanceFrameInterpolation();
             boolean newEnhanceEnabled = oldEnhanceEnabled;
             String newEnhanceModelId = oldEnhanceModelId;
             String newEnhanceAnimModelId = oldEnhanceAnimModelId;
             String newEnhanceScaleMode = oldEnhanceScaleMode;
+            boolean newEnhanceFrameInterp = oldEnhanceFrameInterp;
 
             if (QnnRuntimeEnv.isRuntimeSupportedSdk()) {
                 if (!mEnhanceFamilies.isEmpty()) {
                     newEnhanceEnabled = mImageEnhanceEnabled.isChecked();
+                    newEnhanceFrameInterp = mImageEnhanceFrameInterpolation.isChecked();
                     int modelPos = mImageEnhanceModel.getSelectedItemPosition();
                     if (modelPos >= 0 && modelPos < mEnhanceFamilies.size()) {
                         newEnhanceModelId = mEnhanceFamilies.get(modelPos).getId();
@@ -1446,6 +1454,7 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
                     Settings.putImageEnhanceModelId(newEnhanceModelId);
                     Settings.putImageEnhanceAnimModelId(newEnhanceAnimModelId);
                     Settings.putImageEnhanceScaleMode(newEnhanceScaleMode);
+                    Settings.putImageEnhanceFrameInterpolation(newEnhanceFrameInterp);
                 }
                 Settings.putImageEnhanceShowBadge(mImageEnhanceShowBadge.isChecked());
                 Settings.putImageEnhanceShowBadgeModel(mImageEnhanceShowBadgeModel.isChecked());
@@ -1526,7 +1535,8 @@ public class GalleryActivity extends EhActivity implements SeekBar.OnSeekBarChan
                             || (newEnhanceEnabled && (
                                     !TextUtils.equals(oldEnhanceModelId, newEnhanceModelId)
                                             || !TextUtils.equals(oldEnhanceAnimModelId, newEnhanceAnimModelId)
-                                            || !TextUtils.equals(oldEnhanceScaleMode, newEnhanceScaleMode)));
+                                            || !TextUtils.equals(oldEnhanceScaleMode, newEnhanceScaleMode)
+                                            || oldEnhanceFrameInterp != newEnhanceFrameInterp));
                     if (enhanceChanged) {
                         mGalleryProvider.onEnhanceConfigChanged();
                     }

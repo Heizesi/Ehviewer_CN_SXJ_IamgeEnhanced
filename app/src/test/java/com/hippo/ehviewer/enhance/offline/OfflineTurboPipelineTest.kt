@@ -20,11 +20,15 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
 import com.hippo.ehviewer.dao.DownloadInfo
+import com.hippo.ehviewer.enhance.AnimatedImageDetector
+import com.hippo.ehviewer.enhance.AnimatedUpscaleOutcome
 import com.hippo.ehviewer.enhance.EnhanceBackend
 import com.hippo.ehviewer.enhance.EnhanceConfig
 import com.hippo.ehviewer.enhance.FrameExecutionPlan
+import com.hippo.ehviewer.enhance.NativeAnimBridge
 import com.hippo.ehviewer.enhance.TileGeometry
 import com.hippo.ehviewer.enhance.UpscaleOutcome
+import com.hippo.lib.image.Image
 import com.hippo.unifile.UniFile
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -324,6 +328,142 @@ class OfflineTurboPipelineTest {
         }
         assertEquals(0, pool.pooledCount())
         assertEquals(0L, pool.pooledBytes())
+    }
+
+    @Test
+    fun multiPageAnimatedArchiveBatchStreamsViaFileHooksCleansTempFilesAndWritesValidMeta() {
+        val root = tempFolder.newFolder("turbo_anim_file_stream")
+        val srcStagingDir = File(root, "archive_src_staging").apply { mkdirs() }
+        val manager = OfflineEnhanceManager(
+            indexFile = File(root, "offline/index.json"),
+            outputRootProvider = { UniFile.fromFile(File(root, "ehviewer_enhanced").apply { mkdirs() }) },
+            serviceStarter = null,
+        )
+        val total = 4
+        val info = DownloadInfo(7001L).apply {
+            title = "Nyako High-FPS Animated Batch"
+            this.total = total
+        }
+        val rec = manager.enqueueBatch(
+            infos = listOf(info),
+            scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            staticModelId = "animevideo_v3",
+            animatedModelId = "animejanai_ultracompact",
+        ).single()
+        val outputDir = manager.resolveOrCreateOutputDir(rec)!!
+        val outUriStr = outputDir.uri.toString()
+        val outFileDir = File(outputDir.uri.path!!)
+        manager.updateRecord(rec.gid, status = OfflineEnhanceStatus.RUNNING, outputDirUri = outUriStr)
+
+        // Pre-build 4 source animated payloads with 42/41ms 24fps durations
+        val sourceTemplates = List(total) { pageIdx ->
+            val f = File(root, "template_$pageIdx.anim")
+            NativeAnimBridge.openEncoderToFile(f, 24, 24, 0)!!.use { enc ->
+                var ts = 0
+                val durs = intArrayOf(42, 42, 41)
+                for (k in durs.indices) {
+                    val bmp = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(Color.rgb((pageIdx * 40 + k * 50) and 0xFF, 120, 200))
+                    assertTrue(enc.addFrame(bmp, ts, 90))
+                    bmp.recycle()
+                    ts += durs[k]
+                }
+                assertTrue(enc.finishToFile(ts) > 0L)
+            }
+            f
+        }
+
+        val byteFallbackCalls = AtomicInteger(0)
+        val fileStreamCalls = AtomicInteger(0)
+
+        val stats = OfflineTurboPipeline.execute(
+            manager = manager,
+            record = manager.getRecord(rec.gid)!!,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = total,
+            pageNameAt = { idx -> String.format("%08d.webp", idx + 1) },
+            pageBytesAt = {
+                byteFallbackCalls.incrementAndGet()
+                error("Archive file-streaming path must not read full source pageBytesAt")
+            },
+            pageSourceFileAt = { idx ->
+                val staged = File(srcStagingDir, "entry_$idx.src")
+                sourceTemplates[idx].copyTo(staged, overwrite = true)
+                OfflineTurboPipeline.PrefetchedSourceFile(staged, deleteOnDone = true)
+            },
+            staticUpscaleHook = { _, _, _, _, _, _ -> error("All pages are animated") },
+            animatedFileUpscaleHook = { outTempFile, rawBytes, sourceFile, animModelId, _, isCancelled ->
+                fileStreamCalls.incrementAndGet()
+                assertTrue("rawBytes must be null when streaming from staged sourceFile", rawBytes == null)
+                assertTrue(sourceFile != null && sourceFile.isFile)
+                NativeAnimBridge.openDecoder(sourceFile!!)!!.use { dec ->
+                    val outW = dec.header.width * 2
+                    val outH = dec.header.height * 2
+                    val srcBmp = Bitmap.createBitmap(dec.header.width, dec.header.height, Bitmap.Config.ARGB_8888)
+                    var ts = 0
+                    var frames = 0
+                    val written = try {
+                        NativeAnimBridge.openVideoEncoderToFile(outTempFile, outW, outH, dec.header.loopCount)!!.use { enc ->
+                            while (!isCancelled()) {
+                                val meta = dec.nextFrame(srcBmp) ?: break
+                                val up = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                up.eraseColor(srcBmp.getPixel(0, 0))
+                                assertTrue(enc.addFrame(up, ts, 90))
+                                up.recycle()
+                                ts += meta.delayMs
+                                frames++
+                            }
+                            enc.finishToFile(ts)
+                        }
+                    } finally {
+                        srcBmp.recycle()
+                    }
+                    assertTrue(written > 0L)
+                    AnimatedUpscaleOutcome.Success(
+                        encodedBytes = ByteArray(0),
+                        modelId = animModelId,
+                        backend = EnhanceBackend.ORT_CPU,
+                        width = outW,
+                        height = outH,
+                        frameCount = frames,
+                        encodedFrames = frames,
+                        skippedDuplicates = 0,
+                        durationMs = 5L,
+                        scale = 2,
+                        outputFile = outTempFile,
+                        encodedByteCount = written,
+                    )
+                }
+            },
+        )
+
+        assertEquals(0, byteFallbackCalls.get())
+        assertEquals(total, fileStreamCalls.get())
+        assertEquals(total, stats.enhancedPages)
+        assertEquals(OfflineEnhanceStatus.COMPLETED, manager.getRecord(rec.gid)!!.status)
+        assertEquals("All owned archive .src temp files must be cleaned up", 0, srcStagingDir.listFiles()?.size ?: 0)
+        assertTrue(
+            "No .tmp files may remain in outputDir",
+            outFileDir.listFiles()?.none { it.name.endsWith(".tmp") } == true,
+        )
+
+        val metaMap = OfflineEnhanceRecord.parseEnhanceMetaJson(
+            File(outFileDir, OfflineEnhanceRecord.META_FILENAME).readText(StandardCharsets.UTF_8),
+        )
+        assertEquals(total, metaMap.size)
+        assertTrue(com.hippo.ehviewer.gallery.DirGalleryProvider.SUPPORT_LOCAL_READER_EXTENSIONS.contains(".mp4"))
+        for (i in 0 until total) {
+            val name = String.format("%08d.mp4", i + 1)
+            val f = File(outFileDir, name)
+            assertTrue(f.isFile && f.length() > 0L)
+            assertTrue(com.hippo.ehviewer.enhance.AnimatedImageDetector.inspectAnimatedFile(f)?.isMp4Video == true)
+            assertEquals(2, metaMap[name]?.scale)
+            assertTrue(metaMap[name]?.enhanced == true)
+            val decoded = Image.decodeAnimatedPreScaled(f)
+            assertTrue(decoded != null && decoded.animated && decoded.width == 48 && decoded.height == 48)
+            decoded?.recycle()
+        }
     }
 
     private fun encodePng(w: Int, h: Int, pixels: IntArray): ByteArray {

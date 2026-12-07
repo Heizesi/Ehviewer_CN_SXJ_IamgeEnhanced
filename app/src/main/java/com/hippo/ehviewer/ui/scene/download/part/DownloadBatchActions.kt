@@ -28,6 +28,7 @@ import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.res.ResourcesCompat
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.hippo.app.CheckBoxDialogBuilder
@@ -280,6 +281,18 @@ class DownloadBatchActions(private val mHost: Host) {
         val scaleSpinner = addLabeledSpinner(R.string.offline_enhance_scale_label, scaleLabels, initScaleIdx)
         val staticSpinner = addLabeledSpinner(R.string.offline_enhance_static_model_label, familyNames, initStaticIdx)
         val animSpinner = addLabeledSpinner(R.string.offline_enhance_anim_model_label, familyNames, initAnimIdx)
+        val frameInterpSwitch = SwitchCompat(context).apply {
+            setText(R.string.offline_enhance_frame_interp_label)
+            isChecked = Settings.getImageEnhanceFrameInterpolation()
+            setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+        }
+        container.addView(
+            frameInterpSwitch,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
 
         AlertDialog.Builder(context)
             .setTitle(R.string.offline_enhance_confirm_title)
@@ -291,6 +304,7 @@ class DownloadBatchActions(private val mHost: Host) {
                     ?: EnhanceConfig.DEFAULT_MODEL_ID
                 val chosenAnim = families.getOrNull(animSpinner.selectedItemPosition)?.id
                     ?: EnhanceConfig.DEFAULT_ANIM_MODEL_ID
+                val chosenFrameInterp = frameInterpSwitch.isChecked
 
                 recyclerView.outOfCustomChoiceMode()
                 val created = OfflineEnhanceManager.getInstance(context).enqueueBatch(
@@ -299,6 +313,7 @@ class DownloadBatchActions(private val mHost: Host) {
                     staticModelId = chosenStatic,
                     animatedModelId = chosenAnim,
                     context = context,
+                    frameInterpolation = chosenFrameInterp,
                 )
                 showOfflineEnhanceProgressDialog(
                     context = context,

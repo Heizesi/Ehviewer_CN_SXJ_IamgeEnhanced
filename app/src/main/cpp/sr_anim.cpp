@@ -24,6 +24,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -31,8 +32,22 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -55,6 +70,203 @@ namespace {
 enum class AnimFormat {
     GIF,
     WEBP,
+};
+
+inline int normalizeAnimDelayMs(AnimFormat fmt, int rawMs) {
+    if (fmt == AnimFormat::GIF) {
+        return (rawMs <= 10) ? 100 : rawMs;
+    }
+    return (rawMs <= 0) ? 100 : rawMs;
+}
+
+jbyteArray allocByteArraySafe(JNIEnv *env, const uint8_t *src, size_t size) {
+    if (env == nullptr || src == nullptr || size == 0 ||
+        size > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+        return nullptr;
+    }
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(size));
+    if (env->ExceptionCheck() || out == nullptr) {
+        env->ExceptionClear();
+        LOGE("allocByteArraySafe: NewByteArray(%zu) failed (Java heap OOM)", size);
+        return nullptr;
+    }
+    env->SetByteArrayRegion(
+            out,
+            0,
+            static_cast<jsize>(size),
+            reinterpret_cast<const jbyte *>(src));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return out;
+}
+
+struct MappedAnimSource {
+    std::vector<uint8_t> ownedBytes;
+    const uint8_t *viewPtr = nullptr;
+    size_t viewSize = 0;
+#if defined(_WIN32)
+    HANDLE winFile = INVALID_HANDLE_VALUE;
+    HANDLE winMapping = nullptr;
+    void *winMapBase = nullptr;
+#else
+    void *mmapBase = nullptr;
+    size_t mmapLen = 0;
+#endif
+
+    MappedAnimSource() = default;
+    MappedAnimSource(const MappedAnimSource &) = delete;
+    MappedAnimSource &operator=(const MappedAnimSource &) = delete;
+
+    const uint8_t *data() const { return viewPtr; }
+    size_t size() const { return viewSize; }
+    bool empty() const { return viewPtr == nullptr || viewSize == 0U; }
+
+    void reset() {
+#if defined(_WIN32)
+        if (winMapBase != nullptr) {
+            UnmapViewOfFile(winMapBase);
+            winMapBase = nullptr;
+        }
+        if (winMapping != nullptr) {
+            CloseHandle(winMapping);
+            winMapping = nullptr;
+        }
+        if (winFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(winFile);
+            winFile = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (mmapBase != nullptr && mmapBase != MAP_FAILED && mmapLen > 0U) {
+            munmap(mmapBase, mmapLen);
+        }
+        mmapBase = nullptr;
+        mmapLen = 0U;
+#endif
+        std::vector<uint8_t>().swap(ownedBytes);
+        viewPtr = nullptr;
+        viewSize = 0U;
+    }
+
+    ~MappedAnimSource() {
+        reset();
+    }
+
+    bool initFromByteArray(JNIEnv *env, jbyteArray rawBytes) {
+        reset();
+        if (env == nullptr || rawBytes == nullptr) {
+            return false;
+        }
+        const jsize rawLen = env->GetArrayLength(rawBytes);
+        if (rawLen < 12) {
+            return false;
+        }
+        try {
+            ownedBytes.resize(static_cast<size_t>(rawLen));
+        } catch (const std::bad_alloc &) {
+            LOGE("MappedAnimSource: bad_alloc resizing %d bytes", static_cast<int>(rawLen));
+            return false;
+        }
+        env->GetByteArrayRegion(
+                rawBytes, 0, rawLen, reinterpret_cast<jbyte *>(ownedBytes.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            reset();
+            return false;
+        }
+        viewPtr = ownedBytes.data();
+        viewSize = ownedBytes.size();
+        return true;
+    }
+
+#if !defined(_WIN32)
+    bool initFromFd(int fd, int64_t offset, int64_t length) {
+        reset();
+        if (fd < 0 || offset < 0) {
+            return false;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 12) {
+            return false;
+        }
+        const int64_t fileSize = static_cast<int64_t>(st.st_size);
+        if (offset >= fileSize) {
+            return false;
+        }
+        const int64_t availLen = (length > 0 && offset + length <= fileSize)
+                ? length
+                : (fileSize - offset);
+        if (availLen < 12 || static_cast<uint64_t>(availLen) > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 2U)) {
+            return false;
+        }
+        const long pageSizeLong = sysconf(_SC_PAGESIZE);
+        const int64_t pageSize = (pageSizeLong > 0) ? static_cast<int64_t>(pageSizeLong) : 4096LL;
+        const int64_t alignedOffset = (offset / pageSize) * pageSize;
+        const size_t delta = static_cast<size_t>(offset - alignedOffset);
+        const size_t totalMapLen = delta + static_cast<size_t>(availLen);
+        void *mapped = mmap(nullptr, totalMapLen, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(alignedOffset));
+        if (mapped == MAP_FAILED || mapped == nullptr) {
+            LOGW("MappedAnimSource::initFromFd mmap failed len=%zu", totalMapLen);
+            return false;
+        }
+        mmapBase = mapped;
+        mmapLen = totalMapLen;
+        viewPtr = static_cast<const uint8_t *>(mapped) + delta;
+        viewSize = static_cast<size_t>(availLen);
+        return true;
+    }
+#endif
+
+    bool initFromFilePath(const char *path) {
+        reset();
+        if (path == nullptr || path[0] == '\0') {
+            return false;
+        }
+#if defined(_WIN32)
+        HANDLE hf = CreateFileA(
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        LARGE_INTEGER fsize{};
+        if (!GetFileSizeEx(hf, &fsize) || fsize.QuadPart < 12LL) {
+            CloseHandle(hf);
+            return false;
+        }
+        HANDLE hmap = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (hmap == nullptr) {
+            CloseHandle(hf);
+            return false;
+        }
+        void *base = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+        if (base == nullptr) {
+            CloseHandle(hmap);
+            CloseHandle(hf);
+            return false;
+        }
+        winFile = hf;
+        winMapping = hmap;
+        winMapBase = base;
+        viewPtr = static_cast<const uint8_t *>(base);
+        viewSize = static_cast<size_t>(fsize.QuadPart);
+        return true;
+#else
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        const bool ok = initFromFd(fd, 0, -1);
+        close(fd);
+        return ok;
+#endif
+    }
 };
 
 struct GifMemoryReader {
@@ -258,7 +470,7 @@ struct RawAnimStreamState {
     int completedLoops = 0;
     int frameIndex = 0;
     bool isOpaque = false;
-    std::vector<uint8_t> rawBytes;
+    MappedAnimSource source{};
     std::vector<uint8_t> canvasRgba;
     std::vector<uint8_t> prevBackupRgba;
 
@@ -288,17 +500,86 @@ struct RawAnimStreamState {
     }
 };
 
+void compositeRgbaFrameOverWhite(
+        const uint8_t *srcRgba,
+        uint8_t *dstRgba,
+        int width,
+        int height,
+        bool srcPremultiplied) {
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (srcPremultiplied) {
+        // WebPAnimDecoder outputs premultiplied MODE_rgbA: out = min(255, src_p + (255 - a)).
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const uint8_t *s = srcRgba + i * 4U;
+            uint8_t *d = dstRgba + i * 4U;
+            const uint32_t a = s[3];
+            if (a == 255U) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255U;
+            } else if (a == 0U) {
+                d[0] = 255U;
+                d[1] = 255U;
+                d[2] = 255U;
+                d[3] = 255U;
+            } else {
+                const uint32_t addWhite = 255U - a;
+                d[0] = static_cast<uint8_t>(std::min<uint32_t>(255U, static_cast<uint32_t>(s[0]) + addWhite));
+                d[1] = static_cast<uint8_t>(std::min<uint32_t>(255U, static_cast<uint32_t>(s[1]) + addWhite));
+                d[2] = static_cast<uint8_t>(std::min<uint32_t>(255U, static_cast<uint32_t>(s[2]) + addWhite));
+                d[3] = 255U;
+            }
+        }
+    } else {
+        // GIF canvas stores unpremultiplied RGBA: out = (src * a + 255 * (255 - a) + 127) / 255.
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const uint8_t *s = srcRgba + i * 4U;
+            uint8_t *d = dstRgba + i * 4U;
+            const uint32_t a = s[3];
+            if (a == 255U) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255U;
+            } else if (a == 0U) {
+                d[0] = 255U;
+                d[1] = 255U;
+                d[2] = 255U;
+                d[3] = 255U;
+            } else {
+                const uint32_t whiteTerm = 255U * (255U - a) + 127U;
+                d[0] = static_cast<uint8_t>((static_cast<uint32_t>(s[0]) * a + whiteTerm) / 255U);
+                d[1] = static_cast<uint8_t>((static_cast<uint32_t>(s[1]) * a + whiteTerm) / 255U);
+                d[2] = static_cast<uint8_t>((static_cast<uint32_t>(s[2]) * a + whiteTerm) / 255U);
+                d[3] = 255U;
+            }
+        }
+    }
+}
+
 struct AnimDecoderCtx {
     RawAnimStreamState stream{};
     int emittedDistinctFrames = 0;
     bool hasLastEmitted = false;
     bool lastHasAlpha = false;
+    std::vector<uint8_t> whiteMattedRgba;
     std::vector<uint8_t> lastEmittedRgba;
+};
+
+struct DirectFrameMeta {
+    int x0 = 0;
+    int y0 = 0;
+    int w = 0;
+    int h = 0;
+    int durationMs = 100;
+    bool isFullCanvas = false;
 };
 
 struct AnimPlayerCtx {
     RawAnimStreamState stream{};
     WebPDemuxer *directDemux = nullptr;
+    std::vector<DirectFrameMeta> directFrames; // 1-based [1..frameCount]
     int directNextFrame = 1;
     int prevDirtyY0 = 0;
     int prevDirtyY1 = 0;
@@ -319,6 +600,7 @@ struct AnimPlayerCtx {
 
     std::vector<uint8_t> tileScratch;
     uint64_t statDecoded = 0;
+    uint64_t statSkipped = 0;
     uint64_t statPublished = 0;
     uint64_t statUploads = 0;
     uint64_t statDirtyRows = 0;
@@ -351,6 +633,8 @@ struct PendingMuxFrame {
     WebPMemoryWriter writer{};
     int x0 = 0;
     int y0 = 0;
+    int w = 0;
+    int h = 0;
     int timestampMs = 0;
 
     void clear() {
@@ -370,7 +654,11 @@ struct AnimEncoderCtx {
     int width = 0;
     int height = 0;
     int loopCount = 0;
+    int maxActiveSlots = kMaxStagingSlots;
     WebPMux *mux = nullptr;
+    FILE *outFile = nullptr;
+    uint64_t streamBytesWritten = 0;
+    bool streamAnyAlpha = false;
 
     // Producer-side state (single NPU thread).
     int queuedFrames = 0;
@@ -419,6 +707,10 @@ struct AnimEncoderCtx {
         }
         readyFrames.clear();
         pendingEncoded.clear();
+        if (outFile != nullptr) {
+            std::fclose(outFile);
+            outFile = nullptr;
+        }
         if (mux != nullptr) {
             WebPMuxDelete(mux);
             mux = nullptr;
@@ -427,15 +719,15 @@ struct AnimEncoderCtx {
 };
 
 bool reopenGifStream(RawAnimStreamState *stream) {
-    if (stream == nullptr || stream->rawBytes.empty()) {
+    if (stream == nullptr || stream->source.empty()) {
         return false;
     }
     if (stream->gifFile != nullptr) {
         DGifCloseFile(stream->gifFile);
         stream->gifFile = nullptr;
     }
-    stream->gifReader.data = stream->rawBytes.data();
-    stream->gifReader.size = stream->rawBytes.size();
+    stream->gifReader.data = stream->source.data();
+    stream->gifReader.size = stream->source.size();
     stream->gifReader.pos = 0U;
     int gifErr = 0;
     stream->gifFile = DGifOpen(&stream->gifReader, &gifReadFromMemory, &gifErr);
@@ -539,23 +831,12 @@ bool decodeNextGifFrameStreaming(
     return false;
 }
 
-bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *outStream) {
-    if (rawBytes == nullptr || outStream == nullptr) {
-        return false;
-    }
-    const jsize rawLen = env->GetArrayLength(rawBytes);
-    if (rawLen < 12) {
+bool initRawAnimStreamFromLoadedSource(RawAnimStreamState *outStream) {
+    if (outStream == nullptr || outStream->source.size() < 12U) {
         return false;
     }
 
-    outStream->rawBytes.resize(static_cast<size_t>(rawLen));
-    env->GetByteArrayRegion(
-            rawBytes, 0, rawLen, reinterpret_cast<jbyte *>(outStream->rawBytes.data()));
-    if (env->ExceptionCheck()) {
-        return false;
-    }
-
-    if (isGifBytes(outStream->rawBytes.data(), outStream->rawBytes.size())) {
+    if (isGifBytes(outStream->source.data(), outStream->source.size())) {
         outStream->format = AnimFormat::GIF;
         int probedW = 0;
         int probedH = 0;
@@ -563,8 +844,8 @@ bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *out
         int probedLoop = 0;
         bool probedOpaque = false;
         if (!probeGifStreamMetadata(
-                outStream->rawBytes.data(),
-                outStream->rawBytes.size(),
+                outStream->source.data(),
+                outStream->source.size(),
                 &probedW,
                 &probedH,
                 &probedFrames,
@@ -585,11 +866,11 @@ bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *out
         outStream->frameCount = probedFrames;
         outStream->loopCount = probedLoop;
         outStream->isOpaque = probedOpaque;
-    } else if (isWebpBytes(outStream->rawBytes.data(), outStream->rawBytes.size())) {
+    } else if (isWebpBytes(outStream->source.data(), outStream->source.size())) {
         outStream->format = AnimFormat::WEBP;
         WebPData webpData{};
-        webpData.bytes = outStream->rawBytes.data();
-        webpData.size = outStream->rawBytes.size();
+        webpData.bytes = outStream->source.data();
+        webpData.size = outStream->source.size();
 
         WebPAnimDecoderOptions decOpts{};
         if (!WebPAnimDecoderOptionsInit(&decOpts)) {
@@ -635,6 +916,20 @@ bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *out
     }
     if (outStream->format == AnimFormat::GIF) {
         outStream->canvasRgba.assign(static_cast<size_t>(canvasBytes64), 0U);
+    }
+    return true;
+}
+
+bool openRawAnimStream(JNIEnv *env, jbyteArray rawBytes, RawAnimStreamState *outStream) {
+    if (rawBytes == nullptr || outStream == nullptr) {
+        return false;
+    }
+    if (!outStream->source.initFromByteArray(env, rawBytes)) {
+        return false;
+    }
+    if (!initRawAnimStreamFromLoadedSource(outStream)) {
+        outStream->source.reset();
+        return false;
     }
     return true;
 }
@@ -704,10 +999,7 @@ bool decodeRawAnimNextFrame(
             return false;
         }
 
-        delayMs = gcb.DelayTime * 10;
-        if (delayMs <= 10) {
-            delayMs = 100;
-        }
+        delayMs = normalizeAnimDelayMs(AnimFormat::GIF, gcb.DelayTime * 10);
 
         if (gcb.DisposalMode == DISPOSE_PREVIOUS) {
             stream->prevBackupRgba = stream->canvasRgba;
@@ -772,11 +1064,8 @@ bool decodeRawAnimNextFrame(
                  stream->frameIndex);
             return false;
         }
-        delayMs = timestampMs - stream->prevTimestampMs;
+        delayMs = normalizeAnimDelayMs(AnimFormat::WEBP, timestampMs - stream->prevTimestampMs);
         stream->prevTimestampMs = timestampMs;
-        if (delayMs <= 10) {
-            delayMs = 100;
-        }
         stream->frameIndex++;
         frameRgba = decodedPtr;
     }
@@ -793,13 +1082,14 @@ void logAnimPlayerStats(const AnimPlayerCtx *ctx, const char *phase) {
     const uint64_t avgDecUs = ctx->statDecoded > 0ULL ? (ctx->statDecodeUs / ctx->statDecoded) : 0ULL;
     const uint64_t avgUpUs = ctx->statUploadUs / ctx->statUploads;
     const uint64_t fullRows = ctx->statUploads * static_cast<uint64_t>(ctx->stream.height);
-    LOGI("AnimPlayer stats (%s): %dx%d opaque=%d decoded=%llu published=%llu uploads=%llu "
+    LOGI("AnimPlayer stats (%s): %dx%d opaque=%d decoded=%llu skipped=%llu published=%llu uploads=%llu "
          "dirtyRows=%llu/%llu avgDecodeUs=%llu avgUploadUs=%llu maxUploadUs=%llu",
          phase,
          ctx->stream.width,
          ctx->stream.height,
          ctx->stream.isOpaque ? 1 : 0,
          static_cast<unsigned long long>(ctx->statDecoded),
+         static_cast<unsigned long long>(ctx->statSkipped),
          static_cast<unsigned long long>(ctx->statPublished),
          static_cast<unsigned long long>(ctx->statUploads),
          static_cast<unsigned long long>(ctx->statDirtyRows),
@@ -985,7 +1275,14 @@ bool encodeTightArgbToMemory(
         return false;
     }
     const int64_t area = static_cast<int64_t>(rw) * static_cast<int64_t>(rh);
-    const int cleanQ = std::clamp(quality, 1, 100);
+    int cleanQ = std::clamp(quality, 1, 100);
+    if (cleanQ >= 82) {
+        if (area >= 12000000LL) {
+            cleanQ = std::min(cleanQ, 82);
+        } else if (area >= 6000000LL) {
+            cleanQ = std::min(cleanQ, 85);
+        }
+    }
     cfg.quality = static_cast<float>(cleanQ);
     cfg.method = (area >= 2000000LL) ? 0 : ((area > 1000000LL) ? 1 : ((area > 250000LL) ? 2 : 3));
     cfg.sns_strength = 30;
@@ -1005,11 +1302,198 @@ bool encodeTightArgbToMemory(
     return true;
 }
 
+inline void writeLE16(uint8_t *dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+}
+
+inline void writeLE24(uint8_t *dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    dst[2] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+}
+
+inline void writeLE32(uint8_t *dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFU);
+    dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    dst[2] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+    dst[3] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+}
+
+inline uint32_t readLE32(const uint8_t *src) {
+    return static_cast<uint32_t>(src[0]) |
+           (static_cast<uint32_t>(src[1]) << 8U) |
+           (static_cast<uint32_t>(src[2]) << 16U) |
+           (static_cast<uint32_t>(src[3]) << 24U);
+}
+
+bool writeStreamWebpHeader(
+        FILE *fp,
+        int width,
+        int height,
+        int loopCount,
+        uint64_t totalFileBytes,
+        bool hasAlpha) {
+    if (fp == nullptr || width <= 0 || height <= 0) {
+        return false;
+    }
+    uint8_t hdr[44];
+    const uint32_t riffPayload = (totalFileBytes >= 8ULL)
+            ? static_cast<uint32_t>(totalFileBytes - 8ULL)
+            : 36U;
+    const uint32_t vp8xFlags = ANIMATION_FLAG | (hasAlpha ? ALPHA_FLAG : 0U);
+    std::memcpy(hdr + 0, "RIFF", 4);
+    writeLE32(hdr + 4, riffPayload);
+    std::memcpy(hdr + 8, "WEBP", 4);
+    std::memcpy(hdr + 12, "VP8X", 4);
+    writeLE32(hdr + 16, 10U);
+    writeLE32(hdr + 20, vp8xFlags);
+    writeLE24(hdr + 24, static_cast<uint32_t>(width - 1));
+    writeLE24(hdr + 27, static_cast<uint32_t>(height - 1));
+    std::memcpy(hdr + 30, "ANIM", 4);
+    writeLE32(hdr + 34, 6U);
+    writeLE32(hdr + 38, 0U);
+    writeLE16(hdr + 42, static_cast<uint16_t>(std::clamp(loopCount, 0, 65535)));
+    return std::fwrite(hdr, 1U, sizeof(hdr), fp) == sizeof(hdr);
+}
+
+bool writeStreamAnmfChunk(
+        FILE *fp,
+        const uint8_t *webpBytes,
+        size_t webpSize,
+        int x0,
+        int y0,
+        int rw,
+        int rh,
+        int durationMs,
+        uint64_t *ioTotalBytes,
+        bool *ioAnyAlpha) {
+    if (fp == nullptr || webpBytes == nullptr || webpSize < 20U ||
+        rw <= 0 || rh <= 0 || ioTotalBytes == nullptr || ioAnyAlpha == nullptr ||
+        !isWebpBytes(webpBytes, webpSize)) {
+        return false;
+    }
+
+    const uint8_t *alphChunk = nullptr;
+    size_t alphPayload = 0U;
+    const uint8_t *imgChunk = nullptr;
+    size_t imgPayload = 0U;
+    bool frameAlpha = false;
+
+    size_t pos = 12U;
+    while (pos + 8U <= webpSize) {
+        const uint8_t *ch = webpBytes + pos;
+        const uint32_t cLen = readLE32(ch + 4);
+        if (static_cast<size_t>(cLen) > webpSize - (pos + 8U)) {
+            return false;
+        }
+        if (std::memcmp(ch, "ALPH", 4) == 0) {
+            alphChunk = ch;
+            alphPayload = static_cast<size_t>(cLen);
+            frameAlpha = true;
+        } else if (std::memcmp(ch, "VP8 ", 4) == 0) {
+            imgChunk = ch;
+            imgPayload = static_cast<size_t>(cLen);
+        } else if (std::memcmp(ch, "VP8L", 4) == 0) {
+            imgChunk = ch;
+            imgPayload = static_cast<size_t>(cLen);
+            if (cLen >= 5U && (ch[8U + 4U] & 0x10U) != 0U) {
+                frameAlpha = true;
+            }
+        }
+        const size_t step = 8U + static_cast<size_t>(cLen) + (static_cast<size_t>(cLen) & 1U);
+        if (step > webpSize - pos) {
+            break;
+        }
+        pos += step;
+    }
+    if (imgChunk == nullptr) {
+        return false;
+    }
+
+    const size_t alphDisk = (alphChunk != nullptr) ? (8U + alphPayload + (alphPayload & 1U)) : 0U;
+    const size_t imgDisk = 8U + imgPayload + (imgPayload & 1U);
+    const uint64_t anmfPayload64 =
+            16ULL + static_cast<uint64_t>(alphDisk) + static_cast<uint64_t>(imgDisk);
+    const uint64_t anmfDisk64 = 8ULL + anmfPayload64;
+    if (*ioTotalBytes + anmfDisk64 > 0xFFFFFFFEULL) {
+        LOGE("writeStreamAnmfChunk: RIFF 4GiB container limit exceeded");
+        return false;
+    }
+
+    uint8_t anmfHdr[24];
+    std::memcpy(anmfHdr + 0, "ANMF", 4);
+    writeLE32(anmfHdr + 4, static_cast<uint32_t>(anmfPayload64));
+    writeLE24(anmfHdr + 8, static_cast<uint32_t>((x0 & ~1) / 2));
+    writeLE24(anmfHdr + 11, static_cast<uint32_t>((y0 & ~1) / 2));
+    writeLE24(anmfHdr + 14, static_cast<uint32_t>(rw - 1));
+    writeLE24(anmfHdr + 17, static_cast<uint32_t>(rh - 1));
+    writeLE24(anmfHdr + 20, static_cast<uint32_t>(std::clamp(durationMs, 1, 0x00FFFFFF)));
+    anmfHdr[23] = 0x02U; // WEBP_MUX_NO_BLEND | WEBP_MUX_DISPOSE_NONE
+
+    if (std::fwrite(anmfHdr, 1U, sizeof(anmfHdr), fp) != sizeof(anmfHdr)) {
+        return false;
+    }
+    const uint8_t zeroPad = 0U;
+    if (alphChunk != nullptr) {
+        const size_t rawAlphLen = 8U + alphPayload;
+        if (std::fwrite(alphChunk, 1U, rawAlphLen, fp) != rawAlphLen) {
+            return false;
+        }
+        if ((alphPayload & 1U) != 0U && std::fwrite(&zeroPad, 1U, 1U, fp) != 1U) {
+            return false;
+        }
+    }
+    const size_t rawImgLen = 8U + imgPayload;
+    if (std::fwrite(imgChunk, 1U, rawImgLen, fp) != rawImgLen) {
+        return false;
+    }
+    if ((imgPayload & 1U) != 0U && std::fwrite(&zeroPad, 1U, 1U, fp) != 1U) {
+        return false;
+    }
+
+    *ioTotalBytes += anmfDisk64;
+    if (frameAlpha) {
+        *ioAnyAlpha = true;
+    }
+    return true;
+}
+
+int findFreeStagingSlotLocked(const AnimEncoderCtx *ctx) {
+    for (int i = 0; i < ctx->maxActiveSlots; ++i) {
+        if (!ctx->slotBusy[i]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 bool pushPendingMuxFrame(AnimEncoderCtx *ctx, int nextTimestampMs) {
     if (!ctx->pendingEncoded.valid) {
         return true;
     }
-    const int dur = std::max(1, nextTimestampMs - ctx->pendingEncoded.timestampMs);
+    const int dur = std::clamp(nextTimestampMs - ctx->pendingEncoded.timestampMs, 1, 0x00FFFFFF);
+    if (ctx->outFile != nullptr) {
+        const bool ok = writeStreamAnmfChunk(
+                ctx->outFile,
+                ctx->pendingEncoded.writer.mem,
+                ctx->pendingEncoded.writer.size,
+                ctx->pendingEncoded.x0,
+                ctx->pendingEncoded.y0,
+                ctx->pendingEncoded.w,
+                ctx->pendingEncoded.h,
+                dur,
+                &ctx->streamBytesWritten,
+                &ctx->streamAnyAlpha);
+        ctx->pendingEncoded.clear();
+        if (!ok) {
+            LOGE("pushPendingMuxFrame: streaming ANMF file write failed");
+            return false;
+        }
+        ctx->pushedFrames++;
+        return true;
+    }
+
     WebPMuxFrameInfo info{};
     info.bitstream.bytes = ctx->pendingEncoded.writer.mem;
     info.bitstream.size = ctx->pendingEncoded.writer.size;
@@ -1050,6 +1534,8 @@ void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
         const int seq = slot.seq;
         const int sx0 = slot.x0;
         const int sy0 = slot.y0;
+        const int sw = slot.w;
+        const int sh = slot.h;
         const int sts = slot.timestampMs;
         const bool isFirstKey = (seq == 0);
 
@@ -1058,8 +1544,8 @@ void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
         if (ok) {
             ok = encodeTightArgbToMemory(
                     slot.argb.data(),
-                    slot.w,
-                    slot.h,
+                    sw,
+                    sh,
                     slot.quality,
                     slot.hasAlpha,
                     isFirstKey,
@@ -1084,6 +1570,8 @@ void runMuxEncodeWorkerLoop(AnimEncoderCtx *ctx) {
                 encoded.writer = writer;
                 encoded.x0 = sx0;
                 encoded.y0 = sy0;
+                encoded.w = sw;
+                encoded.h = sh;
                 encoded.timestampMs = sts;
                 ctx->readyFrames[seq] = encoded;
 
@@ -1141,39 +1629,15 @@ bool decodeWebpFragmentIntoCanvas(
     return status == VP8_STATUS_OK;
 }
 
-bool tryOpenDirectWebpPlayer(
-        JNIEnv *env,
-        jbyteArray rawBytes,
-        AnimPlayerCtx *ctx) {
-    if (rawBytes == nullptr || ctx == nullptr) {
-        return false;
-    }
-    const jsize rawLen = env->GetArrayLength(rawBytes);
-    if (rawLen < 12) {
-        return false;
-    }
-    uint8_t headerProbe[12];
-    env->GetByteArrayRegion(rawBytes, 0, 12, reinterpret_cast<jbyte *>(headerProbe));
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return false;
-    }
-    if (!isWebpBytes(headerProbe, 12)) {
+bool tryOpenDirectWebpPlayerFromLoadedSource(AnimPlayerCtx *ctx) {
+    if (ctx == nullptr || ctx->stream.source.size() < 12U ||
+        !isWebpBytes(ctx->stream.source.data(), ctx->stream.source.size())) {
         return false;
     }
 
-    ctx->stream.rawBytes.resize(static_cast<size_t>(rawLen));
-    env->GetByteArrayRegion(
-            rawBytes, 0, rawLen, reinterpret_cast<jbyte *>(ctx->stream.rawBytes.data()));
-    if (env->ExceptionCheck()) {
-        ctx->stream.rawBytes.clear();
-        return false;
-    }
-
-    WebPData webpData{ctx->stream.rawBytes.data(), ctx->stream.rawBytes.size()};
+    WebPData webpData{ctx->stream.source.data(), ctx->stream.source.size()};
     WebPDemuxer *dmux = WebPDemux(&webpData);
     if (dmux == nullptr) {
-        ctx->stream.rawBytes.clear();
         return false;
     }
 
@@ -1186,13 +1650,13 @@ bool tryOpenDirectWebpPlayer(
     if (w == 0U || h == 0U || w > 16384U || h > 16384U || frameCount < 2U ||
         canvasBytes64 == 0ULL || canvasBytes64 > 256ULL * 1024ULL * 1024ULL) {
         WebPDemuxDelete(dmux);
-        ctx->stream.rawBytes.clear();
         return false;
     }
 
     // Verify every frame uses DISPOSE_NONE and direct overwrite (NO_BLEND or opaque fragment)
     // and frame 1 covers the full canvas so we can decode straight into buffers[0..1] with
-    // zero WebPAnimDecoder intermediate canvases (-43 MB at 1920x2816!).
+    // zero WebPAnimDecoder intermediate canvases and build a compact per-frame table for PTS skip.
+    std::vector<DirectFrameMeta> frameTable(static_cast<size_t>(frameCount) + 1U);
     WebPIterator iter{};
     bool eligible = false;
     if (WebPDemuxGetFrame(dmux, 1, &iter)) {
@@ -1214,6 +1678,18 @@ bool tryOpenDirectWebpPlayer(
                 eligible = false;
                 break;
             }
+            if (iter.frame_num >= 1 && static_cast<uint32_t>(iter.frame_num) <= frameCount) {
+                DirectFrameMeta meta{};
+                meta.x0 = iter.x_offset;
+                meta.y0 = iter.y_offset;
+                meta.w = iter.width;
+                meta.h = iter.height;
+                meta.durationMs = normalizeAnimDelayMs(AnimFormat::WEBP, iter.duration);
+                meta.isFullCanvas = (iter.x_offset == 0 && iter.y_offset == 0 &&
+                                     static_cast<uint32_t>(iter.width) == w &&
+                                     static_cast<uint32_t>(iter.height) == h);
+                frameTable[static_cast<size_t>(iter.frame_num)] = meta;
+            }
             if (!WebPDemuxNextFrame(&iter)) {
                 break;
             }
@@ -1223,7 +1699,6 @@ bool tryOpenDirectWebpPlayer(
 
     if (!eligible) {
         WebPDemuxDelete(dmux);
-        ctx->stream.rawBytes.clear();
         return false;
     }
 
@@ -1234,19 +1709,14 @@ bool tryOpenDirectWebpPlayer(
     WebPIterator firstIter{};
     if (!WebPDemuxGetFrame(dmux, 1, &firstIter)) {
         WebPDemuxDelete(dmux);
-        ctx->stream.rawBytes.clear();
         return false;
     }
     const bool decodedOk = decodeWebpFragmentIntoCanvas(
             firstIter, static_cast<int>(w), static_cast<int>(h), ctx->buffers[0].data());
-    int firstDelay = firstIter.duration;
-    if (firstDelay <= 10) {
-        firstDelay = 100;
-    }
+    const int firstDelay = normalizeAnimDelayMs(AnimFormat::WEBP, firstIter.duration);
     WebPDemuxReleaseIterator(&firstIter);
     if (!decodedOk) {
         WebPDemuxDelete(dmux);
-        ctx->stream.rawBytes.clear();
         return false;
     }
 
@@ -1258,6 +1728,7 @@ bool tryOpenDirectWebpPlayer(
             std::min<uint32_t>(loopCount, static_cast<uint32_t>(std::numeric_limits<int>::max())));
     ctx->stream.isOpaque = ((flags & ALPHA_FLAG) == 0U);
     ctx->directDemux = dmux;
+    ctx->directFrames = std::move(frameTable);
     ctx->directNextFrame = 2;
     ctx->prevDirtyY0 = 0;
     ctx->prevDirtyY1 = static_cast<int>(h);
@@ -1270,151 +1741,12 @@ bool tryOpenDirectWebpPlayer(
     return true;
 }
 
-} // namespace
-
-extern "C" {
-
-JNIEXPORT jlong JNICALL
-Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderOpen(
-        JNIEnv *env,
-        jclass,
-        jbyteArray rawBytes,
-        jintArray outHeader) {
-    if (outHeader == nullptr || env->GetArrayLength(outHeader) < 4) {
-        return 0;
-    }
-    const jsize headerLen = env->GetArrayLength(outHeader);
-    auto ctx = std::make_unique<AnimDecoderCtx>();
-    if (!openRawAnimStream(env, rawBytes, &ctx->stream)) {
-        return 0;
-    }
-
-    const size_t canvasBytes =
-            static_cast<size_t>(ctx->stream.width) * static_cast<size_t>(ctx->stream.height) * 4U;
-    ctx->lastEmittedRgba.resize(canvasBytes);
-
-    jint header[5] = {
-            static_cast<jint>(ctx->stream.width),
-            static_cast<jint>(ctx->stream.height),
-            static_cast<jint>(ctx->stream.frameCount),
-            static_cast<jint>(ctx->stream.loopCount),
-            static_cast<jint>(ctx->stream.format == AnimFormat::GIF ? 1 : 2),
-    };
-    const jsize writeLen = headerLen >= 5 ? 5 : 4;
-    env->SetIntArrayRegion(outHeader, 0, writeLen, header);
-    if (env->ExceptionCheck()) {
-        return 0;
-    }
-
-    return reinterpret_cast<jlong>(ctx.release());
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderNextFrame(
-        JNIEnv *env,
-        jclass,
-        jlong handle,
-        jobject dstBitmap,
-        jintArray outFrameMeta) {
-    if (handle == 0 || dstBitmap == nullptr || outFrameMeta == nullptr) {
-        return JNI_FALSE;
-    }
-    if (env->GetArrayLength(outFrameMeta) < 3) {
-        return JNI_FALSE;
-    }
-
-    auto *ctx = reinterpret_cast<AnimDecoderCtx *>(handle);
-    const uint8_t *frameRgba = nullptr;
-    int delayMs = 100;
-    if (!decodeRawAnimNextFrame(&ctx->stream, false, &frameRgba, &delayMs) || frameRgba == nullptr) {
-        return JNI_FALSE;
-    }
-
-    const size_t frameBytes =
-            static_cast<size_t>(ctx->stream.width) * static_cast<size_t>(ctx->stream.height) * 4U;
-    const bool isLastSourceFrame = (ctx->stream.frameIndex >= ctx->stream.frameCount);
-    bool sameAsPrev = false;
-    if (ctx->hasLastEmitted && !(ctx->emittedDistinctFrames == 1 && isLastSourceFrame)) {
-        sameAsPrev = (std::memcmp(frameRgba, ctx->lastEmittedRgba.data(), frameBytes) == 0);
-    }
-
-    bool hasAlpha = ctx->lastHasAlpha;
-    if (!sameAsPrev) {
-        ctx->emittedDistinctFrames++;
-        ctx->hasLastEmitted = true;
-        std::memcpy(ctx->lastEmittedRgba.data(), frameRgba, frameBytes);
-        hasAlpha = scanAnyTransparentPixel(
-                frameRgba, ctx->stream.width, ctx->stream.height,
-                static_cast<size_t>(ctx->stream.width) * 4U);
-        ctx->lastHasAlpha = hasAlpha;
-
-        AndroidBitmapInfo dstInfo{};
-        if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-            static_cast<int>(dstInfo.width) != ctx->stream.width ||
-            static_cast<int>(dstInfo.height) != ctx->stream.height ||
-            dstInfo.stride < dstInfo.width * 4U) {
-            LOGE("animDecoderNextFrame: dstBitmap mismatch %ux%u fmt=%d",
-                 dstInfo.width, dstInfo.height, dstInfo.format);
-            return JNI_FALSE;
+bool finalizeOpenedAnimPlayer(JNIEnv *env, std::unique_ptr<AnimPlayerCtx> *ctxPtr, jintArray outHeader, jlong *outHandle) {
+    AnimPlayerCtx *ctx = ctxPtr->get();
+    if (!tryOpenDirectWebpPlayerFromLoadedSource(ctx)) {
+        if (!initRawAnimStreamFromLoadedSource(&ctx->stream)) {
+            return false;
         }
-
-        void *dstPixels = nullptr;
-        if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            dstPixels == nullptr) {
-            return JNI_FALSE;
-        }
-
-        const size_t srcStride = static_cast<size_t>(ctx->stream.width) * 4U;
-        auto *dstBase = static_cast<uint8_t *>(dstPixels);
-        if (dstInfo.stride == srcStride) {
-            std::memcpy(dstBase, frameRgba, frameBytes);
-        } else {
-            for (int y = 0; y < ctx->stream.height; ++y) {
-                std::memcpy(
-                        dstBase + static_cast<size_t>(y) * dstInfo.stride,
-                        frameRgba + static_cast<size_t>(y) * srcStride,
-                        srcStride);
-            }
-        }
-        AndroidBitmap_unlockPixels(env, dstBitmap);
-    }
-
-    jint meta[3] = {
-            static_cast<jint>(delayMs),
-            sameAsPrev ? 1 : 0,
-            hasAlpha ? 1 : 0,
-    };
-    env->SetIntArrayRegion(outFrameMeta, 0, 3, meta);
-    return JNI_TRUE;
-}
-
-JNIEXPORT void JNICALL
-Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderClose(
-        JNIEnv *,
-        jclass,
-        jlong handle) {
-    if (handle != 0) {
-        delete reinterpret_cast<AnimDecoderCtx *>(handle);
-    }
-}
-
-JNIEXPORT jlong JNICALL
-Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpen(
-        JNIEnv *env,
-        jclass,
-        jbyteArray rawBytes,
-        jintArray outHeader) {
-    if (outHeader == nullptr || env->GetArrayLength(outHeader) < 6) {
-        return 0;
-    }
-
-    auto ctx = std::make_unique<AnimPlayerCtx>();
-    if (!tryOpenDirectWebpPlayer(env, rawBytes, ctx.get())) {
-        if (!openRawAnimStream(env, rawBytes, &ctx->stream)) {
-            return 0;
-        }
-
         const int w = ctx->stream.width;
         const int h = ctx->stream.height;
         const size_t canvasBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4U;
@@ -1424,7 +1756,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpen(
         const uint8_t *firstPtr = nullptr;
         int firstDelay = 100;
         if (!decodeRawAnimNextFrame(&ctx->stream, true, &firstPtr, &firstDelay) || firstPtr == nullptr) {
-            return 0;
+            return false;
         }
         std::memcpy(ctx->buffers[0].data(), firstPtr, canvasBytes);
         ctx->firstFrameDelayMs = firstDelay;
@@ -1445,20 +1777,45 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpen(
     };
     env->SetIntArrayRegion(outHeader, 0, 6, header);
     if (env->ExceptionCheck()) {
-        return 0;
+        env->ExceptionClear();
+        return false;
     }
-    return reinterpret_cast<jlong>(ctx.release());
+    *outHandle = reinterpret_cast<jlong>(ctxPtr->release());
+    return true;
 }
 
-JNIEXPORT jint JNICALL
-Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFrame(
-        JNIEnv *,
-        jclass,
-        jlong handle) {
-    if (handle == 0) {
+bool finalizeOpenedAnimDecoder(JNIEnv *env, std::unique_ptr<AnimDecoderCtx> *ctxPtr, jintArray outHeader, jlong *outHandle) {
+    AnimDecoderCtx *ctx = ctxPtr->get();
+    if (!initRawAnimStreamFromLoadedSource(&ctx->stream)) {
+        return false;
+    }
+    const size_t canvasBytes =
+            static_cast<size_t>(ctx->stream.width) * static_cast<size_t>(ctx->stream.height) * 4U;
+    ctx->whiteMattedRgba.resize(canvasBytes);
+    ctx->lastEmittedRgba.resize(canvasBytes);
+
+    jint header[5] = {
+            static_cast<jint>(ctx->stream.width),
+            static_cast<jint>(ctx->stream.height),
+            static_cast<jint>(ctx->stream.frameCount),
+            static_cast<jint>(ctx->stream.loopCount),
+            static_cast<jint>(ctx->stream.format == AnimFormat::GIF ? 1 : 2),
+    };
+    const jsize headerLen = env->GetArrayLength(outHeader);
+    const jsize writeLen = headerLen >= 5 ? 5 : 4;
+    env->SetIntArrayRegion(outHeader, 0, writeLen, header);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    *outHandle = reinterpret_cast<jlong>(ctxPtr->release());
+    return true;
+}
+
+jint prepareNextAnimPlayerFrameInternal(AnimPlayerCtx *ctx, int lagMs) {
+    if (ctx == nullptr) {
         return -1;
     }
-    auto *ctx = reinterpret_cast<AnimPlayerCtx *>(handle);
     if (ctx->hasStaged) {
         return static_cast<jint>(ctx->stagedDelayMs);
     }
@@ -1472,6 +1829,53 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
             }
             ctx->stream.completedLoops++;
             ctx->directNextFrame = 1;
+        }
+
+        // PTS-synchronized overdue frame skipping: if decode fell behind wall-clock PTS,
+        // skip expired frames within the current loop whenever a reachable landing frame
+        // completely covers all skipped intermediate rectangles (always true for full-canvas
+        // frames and GOP keyframes -> 100% artifact-free real-time catch-up).
+        static constexpr int kMaxConsecutiveSkips = 6;
+        int skippedDurationMs = 0;
+        const int startFrame = ctx->directNextFrame;
+        if (lagMs > 0 &&
+            startFrame < ctx->stream.frameCount &&
+            ctx->directFrames.size() > static_cast<size_t>(ctx->stream.frameCount)) {
+            int bestFrame = startFrame;
+            int bestSkippedMs = 0;
+            int accMs = 0;
+            int ux0 = ctx->stream.width;
+            int uy0 = ctx->stream.height;
+            int ux1 = 0;
+            int uy1 = 0;
+            const int maxCand = std::min(ctx->stream.frameCount, startFrame + kMaxConsecutiveSkips);
+            for (int f = startFrame; f < maxCand; ++f) {
+                const DirectFrameMeta &curMeta = ctx->directFrames[static_cast<size_t>(f)];
+                if (accMs + curMeta.durationMs > lagMs) {
+                    break;
+                }
+                accMs += curMeta.durationMs;
+                ux0 = std::min(ux0, curMeta.x0);
+                uy0 = std::min(uy0, curMeta.y0);
+                ux1 = std::max(ux1, curMeta.x0 + curMeta.w);
+                uy1 = std::max(uy1, curMeta.y0 + curMeta.h);
+
+                const DirectFrameMeta &nextMeta = ctx->directFrames[static_cast<size_t>(f + 1)];
+                const bool coversSkipped = nextMeta.isFullCanvas ||
+                        (nextMeta.x0 <= ux0 &&
+                         nextMeta.y0 <= uy0 &&
+                         nextMeta.x0 + nextMeta.w >= ux1 &&
+                         nextMeta.y0 + nextMeta.h >= uy1);
+                if (coversSkipped) {
+                    bestFrame = f + 1;
+                    bestSkippedMs = accMs;
+                }
+            }
+            if (bestFrame > startFrame) {
+                ctx->statSkipped += static_cast<uint64_t>(bestFrame - startFrame);
+                ctx->directNextFrame = bestFrame;
+                skippedDurationMs = bestSkippedMs;
+            }
         }
 
         WebPIterator iter{};
@@ -1497,10 +1901,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
         }
 
         const bool ok = decodeWebpFragmentIntoCanvas(iter, w, h, ctx->buffers[backIdx].data());
-        int delayMs = iter.duration;
-        if (delayMs <= 10) {
-            delayMs = 100;
-        }
+        const int delayMs = normalizeAnimDelayMs(AnimFormat::WEBP, iter.duration);
         const int y0 = std::clamp(iter.y_offset, 0, h);
         const int y1 = std::clamp(iter.y_offset + iter.height, y0, h);
         WebPDemuxReleaseIterator(&iter);
@@ -1509,9 +1910,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
         }
 
         ctx->directNextFrame++;
-        ctx->prevDirtyY0 = isFullCanvas ? 0 : y0;
-        ctx->prevDirtyY1 = isFullCanvas ? h : y1;
-        ctx->stagedDelayMs = delayMs;
+        ctx->stagedDelayMs = skippedDurationMs + delayMs;
         ctx->stagedDirtyY0 = y0;
         ctx->stagedDirtyY1 = y1;
         ctx->hasStaged = true;
@@ -1521,13 +1920,29 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
         ctx->statDecoded++;
         ctx->statDecodeUs += elapsedUs;
-        return static_cast<jint>(delayMs);
+        return static_cast<jint>(ctx->stagedDelayMs);
     }
 
     const uint8_t *framePtr = nullptr;
     int delayMs = 100;
     if (!decodeRawAnimNextFrame(&ctx->stream, true, &framePtr, &delayMs) || framePtr == nullptr) {
         return -1;
+    }
+    int skippedDurationMs = 0;
+    int skips = 0;
+    while (lagMs >= skippedDurationMs + delayMs &&
+           skips < 4 &&
+           ctx->stream.frameIndex < ctx->stream.frameCount) {
+        skippedDurationMs += delayMs;
+        const uint8_t *nextPtr = nullptr;
+        int nextDelay = 100;
+        if (!decodeRawAnimNextFrame(&ctx->stream, false, &nextPtr, &nextDelay) || nextPtr == nullptr) {
+            break;
+        }
+        framePtr = nextPtr;
+        delayMs = nextDelay;
+        skips++;
+        ctx->statSkipped++;
     }
 
     const int w = ctx->stream.width;
@@ -1564,7 +1979,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
     }
 
     std::memcpy(ctx->buffers[backIdx].data(), framePtr, canvasBytes);
-    ctx->stagedDelayMs = delayMs;
+    ctx->stagedDelayMs = skippedDurationMs + delayMs;
     ctx->stagedDirtyY0 = y0;
     ctx->stagedDirtyY1 = y1;
     ctx->hasStaged = true;
@@ -1574,7 +1989,317 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFram
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
     ctx->statDecoded++;
     ctx->statDecodeUs += elapsedUs;
-    return static_cast<jint>(delayMs);
+    return static_cast<jint>(ctx->stagedDelayMs);
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderOpen(
+        JNIEnv *env,
+        jclass,
+        jbyteArray rawBytes,
+        jintArray outHeader) {
+    if (rawBytes == nullptr || outHeader == nullptr || env->GetArrayLength(outHeader) < 4) {
+        return 0;
+    }
+    try {
+        auto ctx = std::make_unique<AnimDecoderCtx>();
+        if (!ctx->stream.source.initFromByteArray(env, rawBytes)) {
+            return 0;
+        }
+        jlong handle = 0;
+        return finalizeOpenedAnimDecoder(env, &ctx, outHeader, &handle) ? handle : 0;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimDecoderOpen: bad_alloc");
+        return 0;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderOpenFile(
+        JNIEnv *env,
+        jclass,
+        jstring filePath,
+        jintArray outHeader) {
+    if (filePath == nullptr || outHeader == nullptr || env->GetArrayLength(outHeader) < 4) {
+        return 0;
+    }
+    const char *utf = env->GetStringUTFChars(filePath, nullptr);
+    if (utf == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 0;
+    }
+    std::string pathCopy(utf);
+    env->ReleaseStringUTFChars(filePath, utf);
+    try {
+        auto ctx = std::make_unique<AnimDecoderCtx>();
+        if (!ctx->stream.source.initFromFilePath(pathCopy.c_str())) {
+            return 0;
+        }
+        jlong handle = 0;
+        return finalizeOpenedAnimDecoder(env, &ctx, outHeader, &handle) ? handle : 0;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimDecoderOpenFile: bad_alloc");
+        return 0;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderOpenFd(
+        JNIEnv *env,
+        jclass,
+        jint fd,
+        jlong offset,
+        jlong length,
+        jintArray outHeader) {
+#if defined(_WIN32)
+    (void) env;
+    (void) fd;
+    (void) offset;
+    (void) length;
+    (void) outHeader;
+    return 0;
+#else
+    if (fd < 0 || outHeader == nullptr || env->GetArrayLength(outHeader) < 4) {
+        return 0;
+    }
+    try {
+        auto ctx = std::make_unique<AnimDecoderCtx>();
+        if (!ctx->stream.source.initFromFd(static_cast<int>(fd), static_cast<int64_t>(offset), static_cast<int64_t>(length))) {
+            return 0;
+        }
+        jlong handle = 0;
+        return finalizeOpenedAnimDecoder(env, &ctx, outHeader, &handle) ? handle : 0;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimDecoderOpenFd: bad_alloc");
+        return 0;
+    }
+#endif
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderNextFrame(
+        JNIEnv *env,
+        jclass,
+        jlong handle,
+        jobject dstBitmap,
+        jintArray outFrameMeta) {
+    if (handle == 0 || dstBitmap == nullptr || outFrameMeta == nullptr) {
+        return JNI_FALSE;
+    }
+    if (env->GetArrayLength(outFrameMeta) < 3) {
+        return JNI_FALSE;
+    }
+
+    auto *ctx = reinterpret_cast<AnimDecoderCtx *>(handle);
+    const uint8_t *frameRgba = nullptr;
+    int delayMs = 100;
+    try {
+        if (!decodeRawAnimNextFrame(&ctx->stream, false, &frameRgba, &delayMs) || frameRgba == nullptr) {
+            return JNI_FALSE;
+        }
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimDecoderNextFrame: bad_alloc");
+        return JNI_FALSE;
+    }
+
+    const size_t frameBytes =
+            static_cast<size_t>(ctx->stream.width) * static_cast<size_t>(ctx->stream.height) * 4U;
+    const uint8_t *mattedPtr = frameRgba;
+    if (!ctx->stream.isOpaque) {
+        compositeRgbaFrameOverWhite(
+                frameRgba,
+                ctx->whiteMattedRgba.data(),
+                ctx->stream.width,
+                ctx->stream.height,
+                ctx->stream.format == AnimFormat::WEBP);
+        mattedPtr = ctx->whiteMattedRgba.data();
+    }
+
+    const bool isLastSourceFrame = (ctx->stream.frameIndex >= ctx->stream.frameCount);
+    bool sameAsPrev = false;
+    if (ctx->hasLastEmitted && !(ctx->emittedDistinctFrames == 1 && isLastSourceFrame)) {
+        sameAsPrev = (std::memcmp(mattedPtr, ctx->lastEmittedRgba.data(), frameBytes) == 0);
+    }
+
+    constexpr bool hasAlpha = false;
+    if (!sameAsPrev) {
+        ctx->emittedDistinctFrames++;
+        ctx->hasLastEmitted = true;
+        ctx->lastHasAlpha = false;
+        std::memcpy(ctx->lastEmittedRgba.data(), mattedPtr, frameBytes);
+
+        AndroidBitmapInfo dstInfo{};
+        if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            static_cast<int>(dstInfo.width) != ctx->stream.width ||
+            static_cast<int>(dstInfo.height) != ctx->stream.height ||
+            dstInfo.stride < dstInfo.width * 4U) {
+            LOGE("animDecoderNextFrame: dstBitmap mismatch %ux%u fmt=%d",
+                 dstInfo.width, dstInfo.height, dstInfo.format);
+            return JNI_FALSE;
+        }
+
+        void *dstPixels = nullptr;
+        if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            dstPixels == nullptr) {
+            return JNI_FALSE;
+        }
+
+        const size_t srcStride = static_cast<size_t>(ctx->stream.width) * 4U;
+        auto *dstBase = static_cast<uint8_t *>(dstPixels);
+        if (dstInfo.stride == srcStride) {
+            std::memcpy(dstBase, mattedPtr, frameBytes);
+        } else {
+            for (int y = 0; y < ctx->stream.height; ++y) {
+                std::memcpy(
+                        dstBase + static_cast<size_t>(y) * dstInfo.stride,
+                        mattedPtr + static_cast<size_t>(y) * srcStride,
+                        srcStride);
+            }
+        }
+        AndroidBitmap_unlockPixels(env, dstBitmap);
+    }
+
+    jint meta[3] = {
+            static_cast<jint>(delayMs),
+            sameAsPrev ? 1 : 0,
+            hasAlpha ? 1 : 0,
+    };
+    env->SetIntArrayRegion(outFrameMeta, 0, 3, meta);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimDecoderClose(
+        JNIEnv *,
+        jclass,
+        jlong handle) {
+    if (handle != 0) {
+        delete reinterpret_cast<AnimDecoderCtx *>(handle);
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpen(
+        JNIEnv *env,
+        jclass,
+        jbyteArray rawBytes,
+        jintArray outHeader) {
+    if (rawBytes == nullptr || outHeader == nullptr || env->GetArrayLength(outHeader) < 6) {
+        return 0;
+    }
+    try {
+        auto ctx = std::make_unique<AnimPlayerCtx>();
+        if (!ctx->stream.source.initFromByteArray(env, rawBytes)) {
+            return 0;
+        }
+        jlong handle = 0;
+        return finalizeOpenedAnimPlayer(env, &ctx, outHeader, &handle) ? handle : 0;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimPlayerOpen: bad_alloc");
+        return 0;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpenFile(
+        JNIEnv *env,
+        jclass,
+        jstring filePath,
+        jintArray outHeader) {
+    if (filePath == nullptr || outHeader == nullptr || env->GetArrayLength(outHeader) < 6) {
+        return 0;
+    }
+    const char *utf = env->GetStringUTFChars(filePath, nullptr);
+    if (utf == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 0;
+    }
+    std::string pathCopy(utf);
+    env->ReleaseStringUTFChars(filePath, utf);
+    try {
+        auto ctx = std::make_unique<AnimPlayerCtx>();
+        if (!ctx->stream.source.initFromFilePath(pathCopy.c_str())) {
+            return 0;
+        }
+        jlong handle = 0;
+        return finalizeOpenedAnimPlayer(env, &ctx, outHeader, &handle) ? handle : 0;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimPlayerOpenFile: bad_alloc");
+        return 0;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerOpenFd(
+        JNIEnv *env,
+        jclass,
+        jint fd,
+        jlong offset,
+        jlong length,
+        jintArray outHeader) {
+#if defined(_WIN32)
+    (void) env;
+    (void) fd;
+    (void) offset;
+    (void) length;
+    (void) outHeader;
+    return 0;
+#else
+    if (fd < 0 || outHeader == nullptr || env->GetArrayLength(outHeader) < 6) {
+        return 0;
+    }
+    try {
+        auto ctx = std::make_unique<AnimPlayerCtx>();
+        if (!ctx->stream.source.initFromFd(static_cast<int>(fd), static_cast<int64_t>(offset), static_cast<int64_t>(length))) {
+            return 0;
+        }
+        jlong handle = 0;
+        return finalizeOpenedAnimPlayer(env, &ctx, outHeader, &handle) ? handle : 0;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimPlayerOpenFd: bad_alloc");
+        return 0;
+    }
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFrame(
+        JNIEnv *,
+        jclass,
+        jlong handle) {
+    if (handle == 0) {
+        return -1;
+    }
+    try {
+        return prepareNextAnimPlayerFrameInternal(reinterpret_cast<AnimPlayerCtx *>(handle), 0);
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimPlayerPrepareNextFrame: bad_alloc");
+        return -1;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerPrepareNextFrameWithLag(
+        JNIEnv *,
+        jclass,
+        jlong handle,
+        jint lagMs) {
+    if (handle == 0) {
+        return -1;
+    }
+    try {
+        return prepareNextAnimPlayerFrameInternal(
+                reinterpret_cast<AnimPlayerCtx *>(handle),
+                std::max(0, static_cast<int>(lagMs)));
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnimPlayerPrepareNextFrameWithLag: bad_alloc");
+        return -1;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1655,7 +2380,12 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimPlayerUploadGl(
             }
         } else {
             const size_t tileBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
-            ctx->tileScratch.assign(tileBytes, 0U);
+            try {
+                ctx->tileScratch.assign(tileBytes, 0U);
+            } catch (const std::bad_alloc &) {
+                LOGE("nativeAnimPlayerUploadGl: bad_alloc %zu", tileBytes);
+                return;
+            }
             const int x0 = std::max(0, static_cast<int>(offsetX));
             const int y0 = std::max(0, static_cast<int>(offsetY));
             const int x1 = std::min(imgW, static_cast<int>(offsetX) + static_cast<int>(width));
@@ -1741,15 +2471,74 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpen(
         return 0;
     }
 
-    auto ctx = std::make_unique<AnimEncoderCtx>();
-    ctx->width = static_cast<int>(width);
-    ctx->height = static_cast<int>(height);
-    ctx->loopCount = animParams.loop_count;
-    ctx->mux = mux;
-    for (int i = 0; i < AnimEncoderCtx::kNumEncodeWorkers; ++i) {
-        ctx->workerThreads[i] = std::thread(runMuxEncodeWorkerLoop, ctx.get());
+    try {
+        auto ctx = std::make_unique<AnimEncoderCtx>();
+        ctx->width = static_cast<int>(width);
+        ctx->height = static_cast<int>(height);
+        ctx->loopCount = animParams.loop_count;
+        ctx->maxActiveSlots = (static_cast<int64_t>(width) * static_cast<int64_t>(height) >= 8000000LL)
+                ? 1
+                : AnimEncoderCtx::kMaxStagingSlots;
+        ctx->mux = mux;
+        for (int i = 0; i < ctx->maxActiveSlots; ++i) {
+            ctx->workerThreads[i] = std::thread(runMuxEncodeWorkerLoop, ctx.get());
+        }
+        return reinterpret_cast<jlong>(ctx.release());
+    } catch (...) {
+        WebPMuxDelete(mux);
+        return 0;
     }
-    return reinterpret_cast<jlong>(ctx.release());
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderOpenFile(
+        JNIEnv *env,
+        jclass,
+        jstring outPath,
+        jint width,
+        jint height,
+        jint loopCount) {
+    if (outPath == nullptr || width <= 0 || height <= 0 || width > 16383 || height > 16383) {
+        return 0;
+    }
+    const char *utf = env->GetStringUTFChars(outPath, nullptr);
+    if (utf == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 0;
+    }
+    std::string pathStr(utf);
+    env->ReleaseStringUTFChars(outPath, utf);
+
+    FILE *fp = std::fopen(pathStr.c_str(), "wb");
+    if (fp == nullptr) {
+        LOGE("nativeAnimEncoderOpenFile: fopen failed for %s", pathStr.c_str());
+        return 0;
+    }
+    const int cleanLoops = std::clamp(static_cast<int>(loopCount), 0, 65535);
+    if (!writeStreamWebpHeader(fp, static_cast<int>(width), static_cast<int>(height), cleanLoops, 44ULL, false)) {
+        std::fclose(fp);
+        return 0;
+    }
+
+    try {
+        auto ctx = std::make_unique<AnimEncoderCtx>();
+        ctx->width = static_cast<int>(width);
+        ctx->height = static_cast<int>(height);
+        ctx->loopCount = cleanLoops;
+        ctx->maxActiveSlots = (static_cast<int64_t>(width) * static_cast<int64_t>(height) >= 8000000LL)
+                ? 1
+                : AnimEncoderCtx::kMaxStagingSlots;
+        ctx->outFile = fp;
+        ctx->streamBytesWritten = 44ULL;
+        ctx->streamAnyAlpha = false;
+        for (int i = 0; i < ctx->maxActiveSlots; ++i) {
+            ctx->workerThreads[i] = std::thread(runMuxEncodeWorkerLoop, ctx.get());
+        }
+        return reinterpret_cast<jlong>(ctx.release());
+    } catch (...) {
+        std::fclose(fp);
+        return 0;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1787,7 +2576,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
             std::unique_lock<std::mutex> lock(ctx->mtx);
             ctx->cvProducer.wait(lock, [&] {
                 return ctx->workerFailed ||
-                       ((!ctx->slotBusy[0] || !ctx->slotBusy[1]) &&
+                       (findFreeStagingSlotLocked(ctx) >= 0 &&
                         ctx->readyFrames.size() < AnimEncoderCtx::kMaxReadyCompressed);
             });
             const auto wt1 = std::chrono::steady_clock::now();
@@ -1796,7 +2585,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
             if (ctx->workerFailed) {
                 return JNI_FALSE;
             }
-            slotIdx = !ctx->slotBusy[0] ? 0 : 1;
+            slotIdx = findFreeStagingSlotLocked(ctx);
             ctx->slotBusy[slotIdx] = true;
         }
         MuxStagingSlot &slot = ctx->slots[slotIdx];
@@ -1808,7 +2597,14 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         slot.timestampMs = static_cast<int>(timestampMs);
         slot.quality = static_cast<int>(quality);
         slot.hasAlpha = ctx->firstPatchHasAlpha;
-        slot.argb = ctx->firstFramePatch16;
+        try {
+            slot.argb = ctx->firstFramePatch16;
+        } catch (const std::bad_alloc &) {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->slotBusy[slotIdx] = false;
+            ctx->cvProducer.notify_all();
+            return JNI_FALSE;
+        }
         {
             std::lock_guard<std::mutex> lock(ctx->mtx);
             ctx->statRectPixels += static_cast<uint64_t>(pw) * static_cast<uint64_t>(ph);
@@ -1861,7 +2657,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         std::unique_lock<std::mutex> lock(ctx->mtx);
         ctx->cvProducer.wait(lock, [&] {
             return ctx->workerFailed ||
-                   ((!ctx->slotBusy[0] || !ctx->slotBusy[1]) &&
+                   (findFreeStagingSlotLocked(ctx) >= 0 &&
                     ctx->readyFrames.size() < AnimEncoderCtx::kMaxReadyCompressed);
         });
         const auto wt1 = std::chrono::steady_clock::now();
@@ -1870,7 +2666,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
         if (ctx->workerFailed) {
             return JNI_FALSE;
         }
-        slotIdx = !ctx->slotBusy[0] ? 0 : 1;
+        slotIdx = findFreeStagingSlotLocked(ctx);
         ctx->slotBusy[slotIdx] = true;
     }
 
@@ -1900,7 +2696,23 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
     slot.h = rh;
     slot.timestampMs = static_cast<int>(timestampMs);
     slot.quality = static_cast<int>(quality);
-    slot.argb.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+    try {
+        slot.argb.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+        if (isFirstFrame) {
+            const int pw = std::min(16, ctx->width);
+            const int ph = std::min(16, ctx->height);
+            ctx->firstFramePatch16.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph));
+        }
+    } catch (const std::bad_alloc &) {
+        AndroidBitmap_unlockPixels(env, frameBitmap);
+        {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->slotBusy[slotIdx] = false;
+        }
+        ctx->cvProducer.notify_all();
+        LOGE("animEncoderAddFrameRegion: bad_alloc staging %dx%d", rw, rh);
+        return JNI_FALSE;
+    }
     slot.hasAlpha = swizzleAndroidRgbaRectToTightArgb(
             static_cast<const uint8_t *>(srcPixels),
             srcInfo.stride,
@@ -1913,7 +2725,6 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderAddFrameRegion
     if (isFirstFrame) {
         const int pw = std::min(16, ctx->width);
         const int ph = std::min(16, ctx->height);
-        ctx->firstFramePatch16.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph));
         ctx->firstPatchHasAlpha = swizzleAndroidRgbaRectToTightArgb(
                 static_cast<const uint8_t *>(srcPixels),
                 srcInfo.stride,
@@ -1989,17 +2800,26 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderFinish(
     ctx->statEncodeWaitUs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(wt1 - wt0).count());
 
-    if (ctx->workerFailed) {
-        LOGE("animEncoderFinish: async encode worker failed");
+    if (ctx->workerFailed || ctx->mux == nullptr) {
+        LOGE("animEncoderFinish: async encode worker failed or file-mode encoder");
         return nullptr;
     }
     if (!pushPendingMuxFrame(ctx, static_cast<int>(endTimestampMs))) {
         return nullptr;
     }
 
+    // Free ARGB staging vectors BEFORE assembling WebPMux (-64..128 MB native peak).
+    for (int i = 0; i < AnimEncoderCtx::kMaxStagingSlots; ++i) {
+        std::vector<uint32_t>().swap(ctx->slots[i].argb);
+    }
+
     WebPData webpData{};
     WebPDataInit(&webpData);
     const WebPMuxError err = WebPMuxAssemble(ctx->mux, &webpData);
+    // Free compressed frame list in WebPMux BEFORE allocating Java byte[] (-100+ MB native peak).
+    WebPMuxDelete(ctx->mux);
+    ctx->mux = nullptr;
+
     if (err != WEBP_MUX_OK ||
         webpData.bytes == nullptr ||
         webpData.size == 0 ||
@@ -2010,16 +2830,54 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderFinish(
         return nullptr;
     }
 
-    jbyteArray outArr = env->NewByteArray(static_cast<jsize>(webpData.size));
-    if (outArr != nullptr) {
-        env->SetByteArrayRegion(
-                outArr,
-                0,
-                static_cast<jsize>(webpData.size),
-                reinterpret_cast<const jbyte *>(webpData.bytes));
-    }
+    jbyteArray outArr = allocByteArraySafe(env, webpData.bytes, webpData.size);
     WebPDataClear(&webpData);
     return outArr;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnimEncoderFinishToFile(
+        JNIEnv *,
+        jclass,
+        jlong handle,
+        jint endTimestampMs) {
+    if (handle == 0) {
+        return -1L;
+    }
+    auto *ctx = reinterpret_cast<AnimEncoderCtx *>(handle);
+    const auto wt0 = std::chrono::steady_clock::now();
+    ctx->shutdownWorker();
+    const auto wt1 = std::chrono::steady_clock::now();
+    ctx->statEncodeWaitUs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(wt1 - wt0).count());
+
+    for (int i = 0; i < AnimEncoderCtx::kMaxStagingSlots; ++i) {
+        std::vector<uint32_t>().swap(ctx->slots[i].argb);
+    }
+
+    if (ctx->workerFailed || ctx->outFile == nullptr) {
+        LOGE("animEncoderFinishToFile: worker failed or non-file encoder");
+        return -1L;
+    }
+    if (!pushPendingMuxFrame(ctx, static_cast<int>(endTimestampMs)) || ctx->pushedFrames < 2) {
+        LOGE("animEncoderFinishToFile: flush failed or pushedFrames=%d < 2", ctx->pushedFrames);
+        return -1L;
+    }
+    if (std::fseek(ctx->outFile, 0L, SEEK_SET) != 0 ||
+        !writeStreamWebpHeader(
+                ctx->outFile,
+                ctx->width,
+                ctx->height,
+                ctx->loopCount,
+                ctx->streamBytesWritten,
+                ctx->streamAnyAlpha) ||
+        std::fflush(ctx->outFile) != 0) {
+        LOGE("animEncoderFinishToFile: header patch/flush failed");
+        return -1L;
+    }
+    std::fclose(ctx->outFile);
+    ctx->outFile = nullptr;
+    return static_cast<jlong>(ctx->streamBytesWritten);
 }
 
 JNIEXPORT void JNICALL
@@ -3200,7 +4058,13 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeApplyBlockMotionWarp(
         uint32_t srcAnchorStride = aSrcInfo.stride;
         if (sameAnchor) {
             srcAnchorStride = static_cast<uint32_t>(w) * 4U;
-            anchorCopy.resize(static_cast<size_t>(srcAnchorStride) * static_cast<size_t>(h));
+            try {
+                anchorCopy.resize(static_cast<size_t>(srcAnchorStride) * static_cast<size_t>(h));
+            } catch (const std::bad_alloc &) {
+                AndroidBitmap_unlockPixels(env, baseAnchorBitmap);
+                LOGE("nativeApplyBlockMotionWarp: bad_alloc anchorCopy");
+                return JNI_FALSE;
+            }
             for (int y = 0; y < h; ++y) {
                 std::memcpy(
                         anchorCopy.data() + static_cast<size_t>(y) * srcAnchorStride,
@@ -3267,7 +4131,13 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeApplyBlockMotionWarp(
     uint32_t srcRefStride = rSrcInfo.stride;
     if (sameRef) {
         srcRefStride = static_cast<uint32_t>(outW) * 4U;
-        refCopy.resize(static_cast<size_t>(srcRefStride) * static_cast<size_t>(outH));
+        try {
+            refCopy.resize(static_cast<size_t>(srcRefStride) * static_cast<size_t>(outH));
+        } catch (const std::bad_alloc &) {
+            AndroidBitmap_unlockPixels(env, baseRefOutBitmap);
+            LOGE("nativeApplyBlockMotionWarp: bad_alloc refCopy");
+            return JNI_FALSE;
+        }
         for (int y = 0; y < outH; ++y) {
             std::memcpy(
                     refCopy.data() + static_cast<size_t>(y) * srcRefStride,
@@ -3417,7 +4287,14 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
         return nullptr;
     }
 
-    std::vector<uint32_t> argb(static_cast<size_t>(w) * static_cast<size_t>(h));
+    std::vector<uint32_t> argb;
+    try {
+        argb.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    } catch (const std::bad_alloc &) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        LOGE("nativeEncodeStaticWebp: bad_alloc %dx%d", w, h);
+        return nullptr;
+    }
     const bool hasAlpha = swizzleAndroidRgbaRectToTightArgb(
             static_cast<const uint8_t *>(pixels),
             info.stride,
@@ -3459,21 +4336,602 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
     cfg.alpha_compression = hasAlpha ? 1 : 0;
     cfg.alpha_quality = 92;
 
-    if (!WebPValidateConfig(&cfg) || !WebPEncode(&cfg, &pic) || writer.size == 0) {
+    const bool encodedOk = WebPValidateConfig(&cfg) && WebPEncode(&cfg, &pic) && writer.size > 0;
+    std::vector<uint32_t>().swap(argb);
+    if (!encodedOk) {
         WebPMemoryWriterClear(&writer);
         return nullptr;
     }
 
-    jbyteArray out = env->NewByteArray(static_cast<jsize>(writer.size));
-    if (out != nullptr) {
-        env->SetByteArrayRegion(
-                out,
-                0,
-                static_cast<jsize>(writer.size),
-                reinterpret_cast<const jbyte *>(writer.mem));
-    }
+    jbyteArray out = allocByteArraySafe(env, writer.mem, writer.size);
     WebPMemoryWriterClear(&writer);
     return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeRgbaBitmapToYuv420(
+        JNIEnv *env,
+        jclass,
+        jobject bitmap,
+        jint encWidth,
+        jint encHeight,
+        jobject yBuf,
+        jint yRowStride,
+        jint yPixelStride,
+        jobject uBuf,
+        jint uRowStride,
+        jint uPixelStride,
+        jobject vBuf,
+        jint vRowStride,
+        jint vPixelStride) {
+    if (bitmap == nullptr || yBuf == nullptr || uBuf == nullptr || vBuf == nullptr ||
+        encWidth <= 0 || encHeight <= 0 || (encWidth & 1) != 0 || (encHeight & 1) != 0) {
+        return JNI_FALSE;
+    }
+
+    auto *yPlane = static_cast<uint8_t *>(env->GetDirectBufferAddress(yBuf));
+    auto *uPlane = static_cast<uint8_t *>(env->GetDirectBufferAddress(uBuf));
+    auto *vPlane = static_cast<uint8_t *>(env->GetDirectBufferAddress(vBuf));
+    const jlong yCap = env->GetDirectBufferCapacity(yBuf);
+    const jlong uCap = env->GetDirectBufferCapacity(uBuf);
+    const jlong vCap = env->GetDirectBufferCapacity(vBuf);
+    if (yPlane == nullptr || uPlane == nullptr || vPlane == nullptr ||
+        yCap <= 0 || uCap <= 0 || vCap <= 0 ||
+        yRowStride <= 0 || uRowStride <= 0 || vRowStride <= 0 ||
+        yPixelStride <= 0 || uPixelStride <= 0 || vPixelStride <= 0) {
+        return JNI_FALSE;
+    }
+
+    const int chromaW = encWidth / 2;
+    const int chromaH = encHeight / 2;
+    const jlong minYCap = static_cast<jlong>(encHeight - 1) * yRowStride +
+                          static_cast<jlong>(encWidth - 1) * yPixelStride + 1LL;
+    const jlong minUCap = static_cast<jlong>(chromaH - 1) * uRowStride +
+                          static_cast<jlong>(chromaW - 1) * uPixelStride + 1LL;
+    const jlong minVCap = static_cast<jlong>(chromaH - 1) * vRowStride +
+                          static_cast<jlong>(chromaW - 1) * vPixelStride + 1LL;
+    if (yCap < minYCap || uCap < minUCap || vCap < minVCap) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width == 0 || info.height == 0) {
+        return JNI_FALSE;
+    }
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        pixels == nullptr) {
+        return JNI_FALSE;
+    }
+
+    const auto *srcBase = static_cast<const uint8_t *>(pixels);
+    const int srcW = static_cast<int>(info.width);
+    const int srcH = static_cast<int>(info.height);
+    const size_t srcStride = info.stride;
+
+    auto sampleWhiteMattedRgb = [&](int x, int y, int &outR, int &outG, int &outB) {
+        const int sx = (x < srcW) ? x : (srcW - 1);
+        const int sy = (y < srcH) ? y : (srcH - 1);
+        const uint8_t *p = srcBase + static_cast<size_t>(sy) * srcStride + static_cast<size_t>(sx) * 4U;
+        const int a = static_cast<int>(p[3]);
+        if (a >= 255) {
+            outR = p[0];
+            outG = p[1];
+            outB = p[2];
+        } else {
+            // Android Bitmap RGBA_8888 pixels are premultiplied.
+            const int addWhite = 255 - a;
+            outR = std::min(255, static_cast<int>(p[0]) + addWhite);
+            outG = std::min(255, static_cast<int>(p[1]) + addWhite);
+            outB = std::min(255, static_cast<int>(p[2]) + addWhite);
+        }
+    };
+
+    // ITU-R BT.709 limited-range (Y in [16..235], Cb/Cr in [16..240]) 2x2 chroma box filter.
+    for (int cy = 0; cy < chromaH; ++cy) {
+        const int y0 = cy * 2;
+        const int y1 = y0 + 1;
+        uint8_t *yRow0 = yPlane + static_cast<size_t>(y0) * static_cast<size_t>(yRowStride);
+        uint8_t *yRow1 = yPlane + static_cast<size_t>(y1) * static_cast<size_t>(yRowStride);
+        uint8_t *uRow = uPlane + static_cast<size_t>(cy) * static_cast<size_t>(uRowStride);
+        uint8_t *vRow = vPlane + static_cast<size_t>(cy) * static_cast<size_t>(vRowStride);
+
+        for (int cx = 0; cx < chromaW; ++cx) {
+            const int x0 = cx * 2;
+            const int x1 = x0 + 1;
+            int r00, g00, b00;
+            int r10, g10, b10;
+            int r01, g01, b01;
+            int r11, g11, b11;
+            sampleWhiteMattedRgb(x0, y0, r00, g00, b00);
+            sampleWhiteMattedRgb(x1, y0, r10, g10, b10);
+            sampleWhiteMattedRgb(x0, y1, r01, g01, b01);
+            sampleWhiteMattedRgb(x1, y1, r11, g11, b11);
+
+            const int luma00 = std::clamp(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16, 16, 235);
+            const int luma10 = std::clamp(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16, 16, 235);
+            const int luma01 = std::clamp(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16, 16, 235);
+            const int luma11 = std::clamp(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16, 16, 235);
+
+            yRow0[static_cast<size_t>(x0) * static_cast<size_t>(yPixelStride)] = static_cast<uint8_t>(luma00);
+            yRow0[static_cast<size_t>(x1) * static_cast<size_t>(yPixelStride)] = static_cast<uint8_t>(luma10);
+            yRow1[static_cast<size_t>(x0) * static_cast<size_t>(yPixelStride)] = static_cast<uint8_t>(luma01);
+            yRow1[static_cast<size_t>(x1) * static_cast<size_t>(yPixelStride)] = static_cast<uint8_t>(luma11);
+
+            const int rAvg = (r00 + r10 + r01 + r11 + 2) >> 2;
+            const int gAvg = (g00 + g10 + g01 + g11 + 2) >> 2;
+            const int bAvg = (b00 + b10 + b01 + b11 + 2) >> 2;
+            const int cb = std::clamp(((-26 * rAvg - 87 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240);
+            const int cr = std::clamp(((112 * rAvg - 102 * gAvg - 10 * bAvg + 128) >> 8) + 128, 16, 240);
+            uRow[static_cast<size_t>(cx) * static_cast<size_t>(uPixelStride)] = static_cast<uint8_t>(cb);
+            vRow[static_cast<size_t>(cx) * static_cast<size_t>(vPixelStride)] = static_cast<uint8_t>(cr);
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
+}
+
+namespace {
+
+inline uint16_t float32ToFp16Bits(float value) {
+#if defined(__aarch64__) || defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 h = static_cast<__fp16>(value);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(uint16_t));
+    return bits;
+#else
+    uint32_t fbits = 0;
+    std::memcpy(&fbits, &value, sizeof(uint32_t));
+    const uint32_t sign = (fbits >> 16U) & 0x8000U;
+    int32_t exp = static_cast<int32_t>((fbits >> 23U) & 0xFFU) - 127 + 15;
+    uint32_t mant = fbits & 0x007FFFFFU;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant = (mant | 0x00800000U) >> static_cast<uint32_t>(1 - exp);
+        return static_cast<uint16_t>(sign | ((mant + 0x00001000U) >> 13U));
+    } else if (exp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7C00U);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10U) | ((mant + 0x00001000U) >> 13U));
+#endif
+}
+
+inline float fp16BitsToFloat32(uint16_t bits) {
+#if defined(__aarch64__) || defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 h;
+    std::memcpy(&h, &bits, sizeof(uint16_t));
+    return static_cast<float>(h);
+#else
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000U) << 16U;
+    const uint32_t exp = (bits >> 10U) & 0x1FU;
+    const uint32_t mant = bits & 0x03FFU;
+    uint32_t fbits = 0;
+    if (exp == 0U) {
+        if (mant == 0U) {
+            fbits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14 + 127;
+            while ((m & 0x0400U) == 0U) {
+                m <<= 1U;
+                --e;
+            }
+            m &= 0x03FFU;
+            fbits = sign | (static_cast<uint32_t>(e) << 23U) | (m << 13U);
+        }
+    } else if (exp == 31U) {
+        fbits = sign | 0x7F800000U | (mant << 13U);
+    } else {
+        fbits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &fbits, sizeof(float));
+    return out;
+#endif
+}
+
+inline void sampleBilinearRgb01(
+        const uint8_t *base,
+        int width,
+        int height,
+        size_t stride,
+        float fx,
+        float fy,
+        float &outR,
+        float &outG,
+        float &outB) {
+    const float cx = std::clamp(fx, 0.0f, static_cast<float>(width - 1));
+    const float cy = std::clamp(fy, 0.0f, static_cast<float>(height - 1));
+    const int x0 = static_cast<int>(cx);
+    const int y0 = static_cast<int>(cy);
+    const int x1 = std::min(x0 + 1, width - 1);
+    const int y1 = std::min(y0 + 1, height - 1);
+    const float wx = cx - static_cast<float>(x0);
+    const float wy = cy - static_cast<float>(y0);
+    const float w00 = (1.0f - wx) * (1.0f - wy);
+    const float w10 = wx * (1.0f - wy);
+    const float w01 = (1.0f - wx) * wy;
+    const float w11 = wx * wy;
+
+    const uint8_t *row0 = base + static_cast<size_t>(y0) * stride;
+    const uint8_t *row1 = base + static_cast<size_t>(y1) * stride;
+    const uint8_t *p00 = row0 + static_cast<size_t>(x0) * 4U;
+    const uint8_t *p10 = row0 + static_cast<size_t>(x1) * 4U;
+    const uint8_t *p01 = row1 + static_cast<size_t>(x0) * 4U;
+    const uint8_t *p11 = row1 + static_cast<size_t>(x1) * 4U;
+
+    constexpr float kInv255 = 1.0f / 255.0f;
+    outR = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) * kInv255;
+    outG = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) * kInv255;
+    outB = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) * kInv255;
+}
+
+} // namespace
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativePrepareRifeInput(
+        JNIEnv *env,
+        jclass,
+        jobject img0Bitmap,
+        jobject img1Bitmap,
+        jint netSize,
+        jfloat timestep,
+        jobject dstDirectBuf,
+        jboolean dstIsFp16) {
+    if (img0Bitmap == nullptr || img1Bitmap == nullptr || dstDirectBuf == nullptr || netSize < 32) {
+        return JNI_FALSE;
+    }
+    void *dstRaw = env->GetDirectBufferAddress(dstDirectBuf);
+    const jlong dstCap = env->GetDirectBufferCapacity(dstDirectBuf);
+    const size_t planePixels = static_cast<size_t>(netSize) * static_cast<size_t>(netSize);
+    const size_t elemBytes = (dstIsFp16 == JNI_TRUE) ? sizeof(uint16_t) : sizeof(float);
+    if (dstRaw == nullptr || dstCap < static_cast<jlong>(7U * planePixels * elemBytes)) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo info0{};
+    AndroidBitmapInfo info1{};
+    if (AndroidBitmap_getInfo(env, img0Bitmap, &info0) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, img1Bitmap, &info1) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info0.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info1.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info0.width == 0 || info0.height == 0 ||
+        info1.width == 0 || info1.height == 0) {
+        return JNI_FALSE;
+    }
+
+    const bool sameObj = env->IsSameObject(img0Bitmap, img1Bitmap) == JNI_TRUE;
+    void *px0 = nullptr;
+    void *px1 = nullptr;
+    if (AndroidBitmap_lockPixels(env, img0Bitmap, &px0) != ANDROID_BITMAP_RESULT_SUCCESS || px0 == nullptr) {
+        return JNI_FALSE;
+    }
+    if (sameObj) {
+        px1 = px0;
+    } else if (AndroidBitmap_lockPixels(env, img1Bitmap, &px1) != ANDROID_BITMAP_RESULT_SUCCESS || px1 == nullptr) {
+        AndroidBitmap_unlockPixels(env, img0Bitmap);
+        return JNI_FALSE;
+    }
+
+    const auto *b0 = static_cast<const uint8_t *>(px0);
+    const auto *b1 = static_cast<const uint8_t *>(px1);
+    const int w0 = static_cast<int>(info0.width);
+    const int h0 = static_cast<int>(info0.height);
+    const int w1 = static_cast<int>(info1.width);
+    const int h1 = static_cast<int>(info1.height);
+    const float scaleX0 = static_cast<float>(w0) / static_cast<float>(netSize);
+    const float scaleY0 = static_cast<float>(h0) / static_cast<float>(netSize);
+    const float scaleX1 = static_cast<float>(w1) / static_cast<float>(netSize);
+    const float scaleY1 = static_cast<float>(h1) / static_cast<float>(netSize);
+    const float clampedTs = std::clamp(static_cast<float>(timestep), 0.0f, 1.0f);
+
+    if (dstIsFp16 == JNI_TRUE) {
+        auto *dst = static_cast<uint16_t *>(dstRaw);
+        uint16_t *c0 = dst + 0U * planePixels;
+        uint16_t *c1 = dst + 1U * planePixels;
+        uint16_t *c2 = dst + 2U * planePixels;
+        uint16_t *c3 = dst + 3U * planePixels;
+        uint16_t *c4 = dst + 4U * planePixels;
+        uint16_t *c5 = dst + 5U * planePixels;
+        uint16_t *c6 = dst + 6U * planePixels;
+        const uint16_t tsBits = float32ToFp16Bits(clampedTs);
+
+        for (int y = 0; y < netSize; ++y) {
+            const float fy0 = (static_cast<float>(y) + 0.5f) * scaleY0 - 0.5f;
+            const float fy1 = (static_cast<float>(y) + 0.5f) * scaleY1 - 0.5f;
+            const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(netSize);
+            for (int x = 0; x < netSize; ++x) {
+                const float fx0 = (static_cast<float>(x) + 0.5f) * scaleX0 - 0.5f;
+                const float fx1 = (static_cast<float>(x) + 0.5f) * scaleX1 - 0.5f;
+                float r0, g0, bl0, r1, g1, bl1;
+                sampleBilinearRgb01(b0, w0, h0, info0.stride, fx0, fy0, r0, g0, bl0);
+                sampleBilinearRgb01(b1, w1, h1, info1.stride, fx1, fy1, r1, g1, bl1);
+                const size_t idx = rowOff + static_cast<size_t>(x);
+                c0[idx] = float32ToFp16Bits(r0);
+                c1[idx] = float32ToFp16Bits(g0);
+                c2[idx] = float32ToFp16Bits(bl0);
+                c3[idx] = float32ToFp16Bits(r1);
+                c4[idx] = float32ToFp16Bits(g1);
+                c5[idx] = float32ToFp16Bits(bl1);
+                c6[idx] = tsBits;
+            }
+        }
+    } else {
+        auto *dst = static_cast<float *>(dstRaw);
+        float *c0 = dst + 0U * planePixels;
+        float *c1 = dst + 1U * planePixels;
+        float *c2 = dst + 2U * planePixels;
+        float *c3 = dst + 3U * planePixels;
+        float *c4 = dst + 4U * planePixels;
+        float *c5 = dst + 5U * planePixels;
+        float *c6 = dst + 6U * planePixels;
+
+        for (int y = 0; y < netSize; ++y) {
+            const float fy0 = (static_cast<float>(y) + 0.5f) * scaleY0 - 0.5f;
+            const float fy1 = (static_cast<float>(y) + 0.5f) * scaleY1 - 0.5f;
+            const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(netSize);
+            for (int x = 0; x < netSize; ++x) {
+                const float fx0 = (static_cast<float>(x) + 0.5f) * scaleX0 - 0.5f;
+                const float fx1 = (static_cast<float>(x) + 0.5f) * scaleX1 - 0.5f;
+                float r0, g0, bl0, r1, g1, bl1;
+                sampleBilinearRgb01(b0, w0, h0, info0.stride, fx0, fy0, r0, g0, bl0);
+                sampleBilinearRgb01(b1, w1, h1, info1.stride, fx1, fy1, r1, g1, bl1);
+                const size_t idx = rowOff + static_cast<size_t>(x);
+                c0[idx] = r0;
+                c1[idx] = g0;
+                c2[idx] = bl0;
+                c3[idx] = r1;
+                c4[idx] = g1;
+                c5[idx] = bl1;
+                c6[idx] = clampedTs;
+            }
+        }
+    }
+
+    if (!sameObj) {
+        AndroidBitmap_unlockPixels(env, img1Bitmap);
+    }
+    AndroidBitmap_unlockPixels(env, img0Bitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeUnpackRifeOutput(
+        JNIEnv *env,
+        jclass,
+        jobject srcModelOutBuf,
+        jboolean srcIsFp16,
+        jint netSize,
+        jobject dstFlowRgba16fBuf,
+        jobject dstMaskR8Buf,
+        jfloatArray outFlowStats) {
+    if (srcModelOutBuf == nullptr || dstFlowRgba16fBuf == nullptr || dstMaskR8Buf == nullptr ||
+        outFlowStats == nullptr || netSize < 32 || env->GetArrayLength(outFlowStats) < 2) {
+        return JNI_FALSE;
+    }
+    const void *srcRaw = env->GetDirectBufferAddress(srcModelOutBuf);
+    auto *dstFlow = static_cast<uint16_t *>(env->GetDirectBufferAddress(dstFlowRgba16fBuf));
+    auto *dstMask = static_cast<uint8_t *>(env->GetDirectBufferAddress(dstMaskR8Buf));
+    const jlong srcCap = env->GetDirectBufferCapacity(srcModelOutBuf);
+    const jlong flowCap = env->GetDirectBufferCapacity(dstFlowRgba16fBuf);
+    const jlong maskCap = env->GetDirectBufferCapacity(dstMaskR8Buf);
+
+    const size_t planePixels = static_cast<size_t>(netSize) * static_cast<size_t>(netSize);
+    const size_t srcElemBytes = (srcIsFp16 == JNI_TRUE) ? sizeof(uint16_t) : sizeof(float);
+    if (srcRaw == nullptr || dstFlow == nullptr || dstMask == nullptr ||
+        srcCap < static_cast<jlong>(5U * planePixels * srcElemBytes) ||
+        flowCap < static_cast<jlong>(planePixels * 4U * sizeof(uint16_t)) ||
+        maskCap < static_cast<jlong>(planePixels)) {
+        return JNI_FALSE;
+    }
+
+    double sumMag = 0.0;
+    float maxMag = 0.0f;
+
+    if (srcIsFp16 == JNI_TRUE) {
+        const auto *src = static_cast<const uint16_t *>(srcRaw);
+        const uint16_t *du0P = src + 0U * planePixels;
+        const uint16_t *dv0P = src + 1U * planePixels;
+        const uint16_t *du1P = src + 2U * planePixels;
+        const uint16_t *dv1P = src + 3U * planePixels;
+        const uint16_t *maskP = src + 4U * planePixels;
+
+        for (size_t i = 0; i < planePixels; ++i) {
+            const uint16_t b0 = du0P[i];
+            const uint16_t b1 = dv0P[i];
+            const uint16_t b2 = du1P[i];
+            const uint16_t b3 = dv1P[i];
+            dstFlow[i * 4U + 0U] = b0;
+            dstFlow[i * 4U + 1U] = b1;
+            dstFlow[i * 4U + 2U] = b2;
+            dstFlow[i * 4U + 3U] = b3;
+
+            const float m = std::clamp(fp16BitsToFloat32(maskP[i]), 0.0f, 1.0f);
+            dstMask[i] = static_cast<uint8_t>(m * 255.0f + 0.5f);
+
+            const float mag0 = std::max(std::fabs(fp16BitsToFloat32(b0)), std::fabs(fp16BitsToFloat32(b1)));
+            const float mag1 = std::max(std::fabs(fp16BitsToFloat32(b2)), std::fabs(fp16BitsToFloat32(b3)));
+            const float mag = 0.5f * (mag0 + mag1);
+            if (std::isfinite(mag)) {
+                sumMag += static_cast<double>(mag);
+                if (mag > maxMag) maxMag = mag;
+            } else {
+                return JNI_FALSE;
+            }
+        }
+    } else {
+        const auto *src = static_cast<const float *>(srcRaw);
+        const float *du0P = src + 0U * planePixels;
+        const float *dv0P = src + 1U * planePixels;
+        const float *du1P = src + 2U * planePixels;
+        const float *dv1P = src + 3U * planePixels;
+        const float *maskP = src + 4U * planePixels;
+
+        for (size_t i = 0; i < planePixels; ++i) {
+            const float f0 = du0P[i];
+            const float f1 = dv0P[i];
+            const float f2 = du1P[i];
+            const float f3 = dv1P[i];
+            if (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(f2) || !std::isfinite(f3)) {
+                return JNI_FALSE;
+            }
+            dstFlow[i * 4U + 0U] = float32ToFp16Bits(f0);
+            dstFlow[i * 4U + 1U] = float32ToFp16Bits(f1);
+            dstFlow[i * 4U + 2U] = float32ToFp16Bits(f2);
+            dstFlow[i * 4U + 3U] = float32ToFp16Bits(f3);
+
+            const float m = std::clamp(maskP[i], 0.0f, 1.0f);
+            dstMask[i] = static_cast<uint8_t>(m * 255.0f + 0.5f);
+
+            const float mag = 0.5f * (std::max(std::fabs(f0), std::fabs(f1)) + std::max(std::fabs(f2), std::fabs(f3)));
+            sumMag += static_cast<double>(mag);
+            if (mag > maxMag) maxMag = mag;
+        }
+    }
+
+    jfloat stats[2] = {
+            static_cast<jfloat>(sumMag / static_cast<double>(planePixels)),
+            maxMag,
+    };
+    env->SetFloatArrayRegion(outFlowStats, 0, 2, stats);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeWarpBlendHighResBitmaps(
+        JNIEnv *env,
+        jclass,
+        jobject bmp0,
+        jobject bmp1,
+        jobject flowRgba16fBuf,
+        jobject maskR8Buf,
+        jint netSize,
+        jobject dstBitmap) {
+    if (bmp0 == nullptr || bmp1 == nullptr || dstBitmap == nullptr ||
+        flowRgba16fBuf == nullptr || maskR8Buf == nullptr || netSize < 32) {
+        return JNI_FALSE;
+    }
+    const auto *flow16 = static_cast<const uint16_t *>(env->GetDirectBufferAddress(flowRgba16fBuf));
+    const auto *mask8 = static_cast<const uint8_t *>(env->GetDirectBufferAddress(maskR8Buf));
+    const size_t planePixels = static_cast<size_t>(netSize) * static_cast<size_t>(netSize);
+    if (flow16 == nullptr || mask8 == nullptr ||
+        env->GetDirectBufferCapacity(flowRgba16fBuf) < static_cast<jlong>(planePixels * 4U * sizeof(uint16_t)) ||
+        env->GetDirectBufferCapacity(maskR8Buf) < static_cast<jlong>(planePixels)) {
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo i0{}, i1{}, idst{};
+    if (AndroidBitmap_getInfo(env, bmp0, &i0) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, bmp1, &i1) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, dstBitmap, &idst) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        i0.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        i1.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        idst.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        i0.width != idst.width || i0.height != idst.height ||
+        i1.width != idst.width || i1.height != idst.height ||
+        idst.width == 0 || idst.height == 0) {
+        return JNI_FALSE;
+    }
+
+    void *p0 = nullptr;
+    void *p1 = nullptr;
+    void *pdst = nullptr;
+    if (AndroidBitmap_lockPixels(env, bmp0, &p0) != ANDROID_BITMAP_RESULT_SUCCESS || p0 == nullptr) {
+        return JNI_FALSE;
+    }
+    const bool same01 = env->IsSameObject(bmp0, bmp1) == JNI_TRUE;
+    if (same01) {
+        p1 = p0;
+    } else if (AndroidBitmap_lockPixels(env, bmp1, &p1) != ANDROID_BITMAP_RESULT_SUCCESS || p1 == nullptr) {
+        AndroidBitmap_unlockPixels(env, bmp0);
+        return JNI_FALSE;
+    }
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &pdst) != ANDROID_BITMAP_RESULT_SUCCESS || pdst == nullptr) {
+        if (!same01) AndroidBitmap_unlockPixels(env, bmp1);
+        AndroidBitmap_unlockPixels(env, bmp0);
+        return JNI_FALSE;
+    }
+
+    const int outW = static_cast<int>(idst.width);
+    const int outH = static_cast<int>(idst.height);
+    const auto *b0 = static_cast<const uint8_t *>(p0);
+    const auto *b1 = static_cast<const uint8_t *>(p1);
+    auto *bdst = static_cast<uint8_t *>(pdst);
+
+    // Pre-decode 384x384 FP16 flow to FP32 scratch (~2.3 MiB) once so 4K bilinear upsampling does zero repeated FP16 conversions.
+    std::vector<float> flowFp32;
+    try {
+        flowFp32.resize(planePixels * 4U);
+    } catch (const std::bad_alloc &) {
+        AndroidBitmap_unlockPixels(env, dstBitmap);
+        if (!same01) AndroidBitmap_unlockPixels(env, bmp1);
+        AndroidBitmap_unlockPixels(env, bmp0);
+        return JNI_FALSE;
+    }
+    for (size_t i = 0; i < planePixels * 4U; ++i) {
+        flowFp32[i] = fp16BitsToFloat32(flow16[i]);
+    }
+
+    const float scaleFx = static_cast<float>(netSize) / static_cast<float>(outW);
+    const float scaleFy = static_cast<float>(netSize) / static_cast<float>(outH);
+    const float outWf = static_cast<float>(outW);
+    const float outHf = static_cast<float>(outH);
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    for (int y = 0; y < outH; ++y) {
+        const float nfy = std::clamp((static_cast<float>(y) + 0.5f) * scaleFy - 0.5f, 0.0f, static_cast<float>(netSize - 1));
+        const int fy0 = static_cast<int>(nfy);
+        const int fy1 = std::min(fy0 + 1, netSize - 1);
+        const float wy = nfy - static_cast<float>(fy0);
+        uint8_t *dstRow = bdst + static_cast<size_t>(y) * idst.stride;
+
+        for (int x = 0; x < outW; ++x) {
+            const float nfx = std::clamp((static_cast<float>(x) + 0.5f) * scaleFx - 0.5f, 0.0f, static_cast<float>(netSize - 1));
+            const int fx0 = static_cast<int>(nfx);
+            const int fx1 = std::min(fx0 + 1, netSize - 1);
+            const float wx = nfx - static_cast<float>(fx0);
+
+            const float w00 = (1.0f - wx) * (1.0f - wy);
+            const float w10 = wx * (1.0f - wy);
+            const float w01 = (1.0f - wx) * wy;
+            const float w11 = wx * wy;
+
+            const size_t idx00 = static_cast<size_t>(fy0 * netSize + fx0);
+            const size_t idx10 = static_cast<size_t>(fy0 * netSize + fx1);
+            const size_t idx01 = static_cast<size_t>(fy1 * netSize + fx0);
+            const size_t idx11 = static_cast<size_t>(fy1 * netSize + fx1);
+
+            const float *f00 = &flowFp32[idx00 * 4U];
+            const float *f10 = &flowFp32[idx10 * 4U];
+            const float *f01 = &flowFp32[idx01 * 4U];
+            const float *f11 = &flowFp32[idx11 * 4U];
+
+            const float du0 = f00[0] * w00 + f10[0] * w10 + f01[0] * w01 + f11[0] * w11;
+            const float dv0 = f00[1] * w00 + f10[1] * w10 + f01[1] * w01 + f11[1] * w11;
+            const float du1 = f00[2] * w00 + f10[2] * w10 + f01[2] * w01 + f11[2] * w11;
+            const float dv1 = f00[3] * w00 + f10[3] * w10 + f01[3] * w01 + f11[3] * w11;
+            const float mask = (mask8[idx00] * w00 + mask8[idx10] * w10 + mask8[idx01] * w01 + mask8[idx11] * w11) * kInv255;
+
+            float r0, g0, bl0, r1, g1, bl1;
+            sampleBilinearRgb01(b0, outW, outH, i0.stride, static_cast<float>(x) + du0 * outWf, static_cast<float>(y) + dv0 * outHf, r0, g0, bl0);
+            sampleBilinearRgb01(b1, outW, outH, i1.stride, static_cast<float>(x) + du1 * outWf, static_cast<float>(y) + dv1 * outHf, r1, g1, bl1);
+
+            const float invMask = 1.0f - mask;
+            uint8_t *outPx = dstRow + static_cast<size_t>(x) * 4U;
+            outPx[0] = static_cast<uint8_t>(std::clamp((r0 * mask + r1 * invMask) * 255.0f + 0.5f, 0.0f, 255.0f));
+            outPx[1] = static_cast<uint8_t>(std::clamp((g0 * mask + g1 * invMask) * 255.0f + 0.5f, 0.0f, 255.0f));
+            outPx[2] = static_cast<uint8_t>(std::clamp((bl0 * mask + bl1 * invMask) * 255.0f + 0.5f, 0.0f, 255.0f));
+            outPx[3] = 255U;
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    if (!same01) AndroidBitmap_unlockPixels(env, bmp1);
+    AndroidBitmap_unlockPixels(env, bmp0);
+    return JNI_TRUE;
 }
 
 } // extern "C"

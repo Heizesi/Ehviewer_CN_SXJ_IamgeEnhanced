@@ -6,6 +6,28 @@
 
 ---
 
+## [v2.0.2.10-enhance.11] - 2026-12-07
+
+> `versionCode: 122` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.11)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.10` 覆盖升级）
+
+### 核心特性与架构升级（硬件 MP4 视频管线 + 双尺度 NPU 光流智能补帧）
+- **在线与离线统一硬件 HEVC/AVC `.mp4` 视频编码 + `GL_TEXTURE_EXTERNAL_OES` 零拷贝播放**：
+  - 源侧 `sr_anim.cpp` 升级 `MappedAnimSource`（`mmap` 文件/FD 零拷贝流式读取）并在解码阶段将透明通道统一合成至纯白底（`#FFFFFF`），保留 WebP `ANMF` `>= 1 ms` 原始帧间隔精度，彻底消除 4K 多帧长动图 Java 堆大字节数组分配引发的 OOM 崩溃与帧率失真。
+  - 新增 `Mp4AnimEncoder`：在线（`EnhanceDiskCache` `v4|` 缓存键）与离线（`ehviewer_enhanced/00000001.mp4`）统一优先采用硬件 **H.265 / HEVC (`video/hevc`)**（自动降级硬件 **H.264 / AVC (`video/avc`)**）+ Headless `EGL14` `createInputSurface()` GPU 直喂（附 BT.709 YUV420 兜底），保留 `1 ms` 精度 VFR 时间戳并在文件末尾追加 36B 标准 ISO-BMFF `free` `EHMP4M1\0` 逻辑尺寸/循环元数据盒（精确兼容 `3×` 奇尺寸 1px 裁剪）。
+  - 新增 `Mp4AnimPlayer` + `ImageTexture.OesVideoTile`：基于 `ParcelFileDescriptor` + 硬件 `MediaCodec` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝渲染，首帧就绪后无黑闪原地热替换（`replaceImageTextureInPlace` 完整保留缩放与平移），离屏 `stop()` 即时释放硬件解码器并保留末帧；1× 未增强 GIF/WebP 继续走原生 `AnimPlayerCtx` 双缓冲预览。
+- **双尺度流引导 NPU 智能补帧（`Practical-RIFE v4.25-lite`，最高 60fps，默认开启 + 极简单开关）**：
+  - 新增导出脚本 `export_rife_vfi.py` 与内置静态 Shape FP16 光流模型 `rife_v4_25_lite_384.onnx`（`[1,7,384,384] -> [1,5,384,384]`，`11.35 MiB`，`scale_list=(32,16,8,4,1)`，张量秩 `<= 4`），由 `RifeVfiEngine` 经 `QNN_HTP → QNN_GPU → ORT_CPU` + `EPContext` 原子在线编译缓存在 `1×` 源图对上推理归一化双向 UV 光流与遮挡融合掩膜。
+  - `Mp4AnimEncoder.EglEncoderSurface` 升级 OpenGL ES 3.0 双槽高分纹理 + `GL_RGBA16F` 光流 + `GL_R8` 掩膜着色器反向 Warp（附 C++ `nativeWarpBlendHighResBitmaps` 兜底），直接在 GPU 端合成 `2×–4×` 中间帧送入硬件编码器，实现 **0 额外超分推理、0 额外 4K CPU Bitmap**。
+  - 内置 `VfiGatePolicy` 四重二次元/CG 防伪影门控：自适应区间（`< 28 ms` 高帧率直通；`28..54 ms` `2×`；`55..110 ms` `3×`；`111..160 ms` `2×`；`> 160 ms` 刻意停顿帧保持静止）、`8×8` 脏块占比 + 64-bit 感知哈希硬切镜门控与 `meanAbsFlow <= 0.18` 异常回退、`loopCount != 1` 首尾循环闭合桥接，以及 `|vfi=1` 磁盘缓存与离线 `enhance_meta.json` 隔离。
+  - 在阅读设置、阅读器增强快捷菜单（支持阅读中在线无感切换动图补帧且不重算静态页）及离线批量超分弹窗同步提供极简开关「动图智能补帧（最高 60fps）」（默认开启）及中英文案。
+
+### 验证结果
+- **JVM 单元测试与构建校验**：新增 `RifeVfiEngineTest` 并扩展 `AnimatedPageUpscalerTest` / `ReaderEnhanceIntegrationTest`，全套 `77 / 77` 用例通过；`lib/arm64-v8a/*.so` 全部满足 `0x4000`（16KB）ELF 页对齐。
+- **实机量化验证（骁龙 8 Elite `HONOR PTP-AN70 / SM8750`，Android 16）**：
+  - **RIFE NPU 会话性能**：首次冷编译 `3,329 ms`（生成 `14 MiB` `_ctx_qnn.bin`），热缓存加载仅 **`38–40 ms`**，单帧 `QNN_HTP` 光流推理+门控仅 **`~8.7 ms`**。
+  - **极限 `4096×4096` 压力测试（`00000001.webp`，`2048×2048 × 139f @ 24fps`）**：VFI 关 `71.14 s`（`139f @ 24.00fps`，`19.43 MiB`） vs VFI 开 **`78.54 s`（`277f @ 47.82fps`，`dt = 20.83 ± 0.37 ms`，`22.96 MiB`）**——新增 `138` 帧 4K×4K 补帧总耗时仅增加 **`+7.40 s`（`+10.4%`）**，4K Sobel 线条锐度保留率达真实超分关键帧的 **`98.3%`**（传统 50/50 混帧仅 `88.0%`），相邻帧视觉跳变降低 **`31.7%`**，4K@48fps 实时播放全程 `O(1)` 内存（Java `201.9 MB` / Native `228.0 MB`）零崩溃。
+  - **奇数帧抽帧真值测试（`768×768 -> 1536×1536` 高动态窗口，`17f @ 20fps -> 33f @ 40fps`）**：VFI 仅增 `+767 ms`（`1.72 s -> 2.48 s`，比 33 帧直接跑 2× 超分快 `28.9%`），合成帧达到 **`22.56 dB` PSNR / `0.7619` SSIM / `96.0%` 边缘锐度**（较不补帧 **`+3.88 dB` PSNR / `+0.1232` SSIM**，较 50/50 线性混帧 **`+1.56 dB` PSNR / `+0.1110` SSIM / `+10.4%` 锐度**）；`40 fps`（`25 ms < 28 ms`）源在开启补帧时自动 `vfi=0` 零开销直通。
+
 ## [v2.0.2.10-enhance.10] - 2026-12-04
 
 > `versionCode: 121` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.10)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.9` 覆盖升级）

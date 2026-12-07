@@ -154,6 +154,13 @@
             android:title="@string/settings_read_image_enhance_anim_model"
             app:allowDividerAbove="true" />
 
+        <com.hippo.preference.SwitchPreference
+            android:defaultValue="true"
+            android:key="image_enhance_frame_interpolation"
+            android:summary="@string/settings_read_image_enhance_frame_interp_summary"
+            android:title="@string/settings_read_image_enhance_frame_interp"
+            app:allowDividerAbove="true" />
+
         <com.hippo.preference.ListPreference
             android:defaultValue="auto"
             android:key="image_enhance_scale_mode"

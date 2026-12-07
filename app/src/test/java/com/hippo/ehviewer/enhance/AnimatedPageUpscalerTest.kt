@@ -21,6 +21,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -100,7 +101,14 @@ class AnimatedPageUpscalerTest {
         assertEquals(2, success.encodedFrames)
         assertEquals(1, success.skippedDuplicates)
         assertEquals("Coalesced duplicate frame must avoid NPU inference", 2, npuCalls.get())
-        assertTrue(AnimatedImageDetector.isAnimatedGifOrWebp(success.encodedBytes))
+        assertTrue(AnimatedImageDetector.isMp4Video(success.encodedBytes))
+        assertFalse(AnimatedImageDetector.isAnimatedGifOrWebp(success.encodedBytes))
+        val trailer = Mp4VideoCodec.readTrailerMeta(success.encodedBytes)
+        assertNotNull(trailer)
+        assertEquals(32, trailer!!.logicalWidth)
+        assertEquals(24, trailer.logicalHeight)
+        assertEquals(2, trailer.frameCount)
+        assertEquals(300, trailer.totalDurationMs)
 
         val diskCache = EnhanceDiskCache(File(tempFolder.root, "cache"))
         assertTrue(diskCache.putRawBytes("g1", 0, "animevideo_v3_x2", success.encodedBytes))
@@ -211,6 +219,185 @@ class AnimatedPageUpscalerTest {
         assertEquals(32, success.width)
         assertEquals(32, success.height)
         assertTrue(calls.get() > 0)
+    }
+
+    @Test
+    fun preservesHighFrameRateSub10msAnd24fpsDurationsAndStreamsDirectToFileAndDiskCache() {
+        val width = 20
+        val height = 16
+        val durations = intArrayOf(8, 10, 11, 41, 42)
+        val colors = intArrayOf(Color.RED, Color.GREEN, Color.BLUE, Color.YELLOW, Color.CYAN)
+
+        val srcFile = File(tempFolder.root, "high_fps_src.anim")
+        val srcEnc = NativeAnimBridge.openEncoderToFile(srcFile, width, height, 0)!!
+        srcEnc.use { session ->
+            var ts = 0
+            for (i in colors.indices) {
+                val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(colors[i])
+                assertTrue(session.addFrame(bmp, ts, 90))
+                bmp.recycle()
+                ts += durations[i]
+            }
+            assertTrue(session.finishToFile(ts) > 0L)
+        }
+
+        val srcProbe = AnimatedImageDetector.inspectAnimatedFile(srcFile)
+        assertNotNull(srcProbe)
+        assertTrue(srcProbe!!.animatedGifOrWebp)
+        assertEquals(width, srcProbe.width)
+        assertEquals(height, srcProbe.height)
+
+        val outFile = File(tempFolder.root, "high_fps_2x_out.mp4")
+        val outcome = AnimatedPageUpscaler.upscaleToFile(
+            outputFile = outFile,
+            sourceFile = srcFile,
+            defaultModelId = "animejanai_ultracompact",
+            checkSourceDownsample = false,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            evaluateGuard = { w, h, fc, _ ->
+                ImageSizeGuard.evaluate(
+                    EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+                    w,
+                    h,
+                    animated = true,
+                    wasDownsampled = false,
+                    frameCount = fc,
+                )
+            },
+            upscaleFrameSync = { srcBmp, _ ->
+                val out = Bitmap.createBitmap(srcBmp.width * 2, srcBmp.height * 2, Bitmap.Config.ARGB_8888)
+                out.eraseColor(srcBmp.getPixel(0, 0))
+                UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 1L, 1, "animejanai_ultracompact")
+            },
+            isCancelled = { false },
+        )
+
+        assertTrue("Expected file-backed Success, got $outcome", outcome is AnimatedUpscaleOutcome.Success)
+        val success = outcome as AnimatedUpscaleOutcome.Success
+        assertEquals("File-backed SR must not retain full ByteArray on Java heap", 0, success.encodedBytes.size)
+        assertEquals(outFile, success.outputFile)
+        assertTrue(success.encodedByteCount > 0L)
+        assertEquals(outFile.length(), success.encodedByteCount)
+        assertEquals(40, success.width)
+        assertEquals(32, success.height)
+        assertEquals(durations.size, success.encodedFrames)
+
+        val outProbe = AnimatedImageDetector.inspectAnimatedFile(outFile)
+        assertNotNull(outProbe)
+        assertTrue("Enhanced animated output must be detected as MP4 video", outProbe!!.isMp4Video)
+        assertEquals(40, outProbe.width)
+        assertEquals(32, outProbe.height)
+
+        // Verify 8ms (120fps) and 10ms (100fps) durations are preserved verbatim (not clamped to 100ms!)
+        val verifyDec = NativeAnimBridge.openDecoder(outFile)!!
+        verifyDec.use { dec ->
+            assertEquals(40, dec.header.width)
+            assertEquals(32, dec.header.height)
+            assertEquals(durations.size, dec.header.frameCount)
+            val tmpBmp = Bitmap.createBitmap(40, 32, Bitmap.Config.ARGB_8888)
+            try {
+                for (i in durations.indices) {
+                    val meta = dec.nextFrame(tmpBmp)
+                    assertNotNull(meta)
+                    assertEquals("Frame $i duration must not be rewritten to 100ms", durations[i], meta!!.delayMs)
+                }
+            } finally {
+                tmpBmp.recycle()
+            }
+        }
+
+        val diskCache = EnhanceDiskCache(File(tempFolder.root, "file_cache"))
+        assertTrue(diskCache.putFile("g_high_fps", 0, "animejanai_ultracompact", outFile, 2))
+        val cachedImage = diskCache.decodeImage(
+            "g_high_fps",
+            0,
+            "animejanai_ultracompact",
+            EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_2X),
+            64L * 1024L * 1024L,
+            2,
+        )
+        assertNotNull(cachedImage)
+        try {
+            assertTrue(cachedImage!!.animated)
+            assertEquals(40, cachedImage.width)
+            assertEquals(32, cachedImage.height)
+        } finally {
+            cachedImage?.recycle()
+        }
+    }
+
+    @Test
+    fun compositesTransparentAndSemiTransparentSourceFramesOverSolidWhiteAndPreservesOdd3xDimensionsInMp4Trailer() {
+        val width = 11
+        val height = 9
+        val gifHeaderBytes = buildSyntheticGifHeader(width, height, frameCount = 2)
+
+        // Frame 0: fully transparent (0x00000000) -> must composite to pure white (0xFFFFFFFF), NOT black!
+        // Frame 1: 50% blue (alpha=128, r=0, g=0, b=255) -> must composite over white to ~(127, 127, 255)
+        val semiBlue = Color.argb(128, 0, 0, 255)
+        NativeAnimBridge.testGifDecoderHook = {
+            AnimHeader(width, height, 2, loopCount = 2) to listOf(
+                JvmDecodedFrame(IntArray(width * height) { Color.TRANSPARENT }, 50),
+                JvmDecodedFrame(IntArray(width * height) { semiBlue }, 75),
+            )
+        }
+
+        val observedSrcColors = ArrayList<Int>()
+        val outFile = File(tempFolder.root, "white_matte_3x.mp4")
+        val outcome = AnimatedPageUpscaler.upscaleToFile(
+            outputFile = outFile,
+            sourceBytes = gifHeaderBytes,
+            defaultModelId = "animevideo_v3",
+            checkSourceDownsample = false,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            evaluateGuard = { w, h, fc, _ ->
+                ImageSizeGuard.evaluate(
+                    config = EnhanceConfig(enabled = true, scaleMode = EnhanceConfig.SCALE_MODE_3X),
+                    width = w,
+                    height = h,
+                    animated = true,
+                    wasDownsampled = false,
+                    frameCount = fc,
+                    requestedScaleOverride = 3,
+                )
+            },
+            upscaleFrameSync = { srcBmp, _ ->
+                observedSrcColors.add(srcBmp.getPixel(0, 0))
+                val out = Bitmap.createBitmap(srcBmp.width * 3, srcBmp.height * 3, Bitmap.Config.ARGB_8888)
+                out.eraseColor(srcBmp.getPixel(0, 0))
+                UpscaleOutcome.Success(out, EnhanceBackend.ORT_CPU, 1L, 1, "animevideo_v3", scale = 3)
+            },
+            isCancelled = { false },
+            targetScale = 3,
+        )
+
+        assertTrue("Expected 3x MP4 Success, got $outcome", outcome is AnimatedUpscaleOutcome.Success)
+        assertEquals(2, observedSrcColors.size)
+        // Frame 0 transparent -> pure white (#FFFFFF)
+        assertEquals(Color.WHITE, observedSrcColors[0])
+        // Frame 1 50% blue over white -> opaque light blue (a=255, r=127, g=127, b=255)
+        val c1 = observedSrcColors[1]
+        assertEquals(255, Color.alpha(c1))
+        assertTrue("Red channel should blend ~127 over white, got ${Color.red(c1)}", Color.red(c1) in 126..128)
+        assertTrue("Green channel should blend ~127 over white, got ${Color.green(c1)}", Color.green(c1) in 126..128)
+        assertEquals(255, Color.blue(c1))
+
+        // Verify 3x odd logical dimensions (33x27) & loopCount=2 round-trip through MP4 trailer
+        val probe = AnimatedImageDetector.inspectAnimatedFile(outFile)
+        assertNotNull(probe)
+        assertTrue(probe!!.isMp4Video)
+        assertEquals(33, probe.width)
+        assertEquals(27, probe.height)
+        val trailer = Mp4VideoCodec.readTrailerMeta(outFile.readBytes())
+        assertNotNull(trailer)
+        assertEquals(33, trailer!!.logicalWidth)
+        assertEquals(27, trailer.logicalHeight)
+        assertEquals(2, trailer.loopCount)
+        assertEquals(2, trailer.frameCount)
+        assertEquals(125, trailer.totalDurationMs)
     }
 
     private fun buildAnimContainer(width: Int, height: Int, frameColors: IntArray): ByteArray {

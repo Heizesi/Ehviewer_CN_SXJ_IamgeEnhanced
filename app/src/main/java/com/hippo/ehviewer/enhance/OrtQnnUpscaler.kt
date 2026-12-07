@@ -329,8 +329,8 @@ class OrtQnnUpscaler(
     }
 
     companion object {
-        private const val MAX_CACHED_SESSIONS_ONLINE = 2
-        private const val MAX_CACHED_SESSIONS_OFFLINE_BATCH = 4
+        private const val MAX_CACHED_SESSIONS_ONLINE = 3
+        private const val MAX_CACHED_SESSIONS_OFFLINE_BATCH = 5
         private const val STATIC_MID_BITMAP_RETAIN_MAX_PIXELS = 2_000_000L
     }
 

@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.10",
-  "versionCode": 121,
+  "version": "2.0.2.10-enhance.11",
+  "versionCode": 122,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.10/EhViewer-Enhanced-v2.0.2.10-enhance.10-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.10",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.11/EhViewer-Enhanced-v2.0.2.10-enhance.11-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.11",
     "content": [
-      "M4-1/M4-2 空域复杂度旁路、多脏簇 Atlas 图集与 16×16 宏块运动补偿 Warp：零边缘纯色/平滑块直出融合（网点零误判），2~4 离散小脏簇单次 NPU 拼图，2D 图层运动帧跳过最高 55% 分块",
-      "M4-3 拓扑感知 W8A16 QDQ + 原生 FP16 混合模型矩阵：AnimeVideo v3 与 AnimeJaNai 全系 6 款模型升级 Hexagon HMX 定点 W8A16 QDQ（体积减半、推理再提速 8%~18%），Real-CUGAN / RRDB 保持峰值原生 FP16",
-      "M4-4 纯离线特化引擎 OfflineTurboPipeline：预取解码 ∥ 满载 NPU + Bitmap 缓冲池 ∥ 双线程原生 libwebp 高速编码 + 双槽 CG 差分集/重复页增量复用 + 保序批量检查点，SM8750 实测 12 页 4× CG 差分包仅 0.85s（提速 ~4.4×）"
+      "在线与离线动图超分全面升级硬件 HEVC/AVC .mp4 流式视频编码与 GL_TEXTURE_EXTERNAL_OES 零拷贝播放：透明通道默认合成纯白底，保留 1ms 精度 VFR 帧率与奇尺寸逻辑裁剪，彻底解决 4K 多帧长动图内存暴涨崩溃与体积膨胀（4K 139帧产物仅 ~19-23 MiB）",
+      "新增动图双尺度 NPU 光流智能补帧（Practical-RIFE v4.25-lite，最高 60fps，默认开启 + 极简开关）：低分 QNN HTP 双向光流 + OpenGL ES 3.0 双槽高分纹理 GPU 反向 Warp（0 额外超分推理、0 额外 4K Bitmap），内置四重防伪影门控（自动跳过高帧率、刻意停顿与硬切镜，支持首尾循环桥接）",
+      "骁龙 8 Elite (SM8750) 真机量化验证：RIFE 热缓存加载仅 38-40ms、单帧光流 ~8.7ms；4096×4096 24->48fps (277帧) 线条锐度保留率 98.3%、总耗时仅 +10.4%；抽帧真值测试较不补帧 +3.88 dB PSNR / +0.1232 SSIM，较线性混帧锐度提升 +10.4%"
     ]
   }
 }

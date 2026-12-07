@@ -26,6 +26,7 @@ import com.hippo.lib.image.Image
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 
 /**
  * Dedicated LRU disk cache for 2x NPU-enhanced page images.
@@ -52,11 +53,12 @@ class EnhanceDiskCache @JvmOverloads constructor(
         index: Int,
         modelId: String,
         scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
     ): Boolean {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return false
         }
-        return diskCache.contain(entryKey(galleryKey, index, modelId, scale))
+        return diskCache.contain(entryKey(galleryKey, index, modelId, scale, frameInterpolation))
     }
 
     @JvmOverloads
@@ -66,6 +68,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
         modelId: String,
         scaleMode: String = EnhanceConfig.SCALE_MODE_AUTO,
         requestedScale: Int = 0,
+        frameInterpolation: Boolean = false,
     ): Int {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return 0
@@ -78,7 +81,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
             else -> intArrayOf(4, 3, 2)
         }
         for (s in candidates) {
-            if (contain(galleryKey, index, modelId, s)) {
+            if (contain(galleryKey, index, modelId, s, frameInterpolation)) {
                 return s
             }
         }
@@ -122,11 +125,37 @@ class EnhanceDiskCache @JvmOverloads constructor(
         modelId: String,
         bytes: ByteArray,
         scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
     ): Boolean {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0 || bytes.isEmpty()) {
             return false
         }
-        return diskCache.put(entryKey(galleryKey, index, modelId, scale), ByteArrayInputStream(bytes))
+        return diskCache.put(
+            entryKey(galleryKey, index, modelId, scale, frameInterpolation),
+            ByteArrayInputStream(bytes),
+        )
+    }
+
+    @JvmOverloads
+    fun putFile(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        file: File,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
+    ): Boolean {
+        if (!diskCache.isValid() || galleryKey.isBlank() || index < 0 || !file.isFile || file.length() <= 0L) {
+            return false
+        }
+        return try {
+            FileInputStream(file).use { fis ->
+                diskCache.put(entryKey(galleryKey, index, modelId, scale, frameInterpolation), fis)
+            }
+        } catch (t: Throwable) {
+            EnhanceLog.w("EnhanceDiskCache putFile failed (index=$index, model=$modelId, scale=${scale}x): ${t.message}")
+            false
+        }
     }
 
     @JvmOverloads
@@ -137,39 +166,90 @@ class EnhanceDiskCache @JvmOverloads constructor(
         config: EnhanceConfig,
         maxMemoryCacheBytes: Long,
         scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
     ): Image? {
         val cleanScale = scale.coerceIn(2, 4)
-        val bytes = readEntryBytes(galleryKey, index, modelId, cleanScale) ?: return null
-        if (AnimatedImageDetector.isAnimatedGifOrWebp(bytes)) {
-            val size = AnimatedImageDetector.readAnimatedCanvasSize(bytes) ?: return null
-            val outW = size[0]
-            val outH = size[1]
-            if (outW < cleanScale || outH < cleanScale) {
-                return null
-            }
-            val origW = outW / cleanScale
-            val origH = outH / cleanScale
-            val decision = ImageSizeGuard.evaluate(
-                config = config,
-                width = origW,
-                height = origH,
-                animated = true,
-                wasDownsampled = false,
-                maxCacheBytes = maxMemoryCacheBytes,
-                requestedScaleOverride = cleanScale,
-            )
-            if (!decision.allowed || decision.resolvedScale != cleanScale) {
-                return null
-            }
-            return Image.decodeAnimatedPreScaled(bytes)
+        if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
+            return null
         }
-        val bmp = decodeStaticBitmapFromBytes(bytes, index, modelId, cleanScale, config, maxMemoryCacheBytes)
-            ?: return null
-        val img = Image.create(bmp)
-        if (img == null && !bmp.isRecycled) {
-            bmp.recycle()
+        val key = entryKey(galleryKey, index, modelId, cleanScale, frameInterpolation)
+        val pipe = diskCache.getInputStreamPipe(key) ?: return null
+        try {
+            pipe.obtain()
+            pipe.open().use { stream ->
+                if (stream is FileInputStream) {
+                    val probe = AnimatedImageDetector.inspectAnimatedStream(stream)
+                    if (probe != null && probe.animatedOrVideo) {
+                        val outW = probe.width
+                        val outH = probe.height
+                        if (outW < cleanScale || outH < cleanScale) {
+                            return null
+                        }
+                        val origW = outW / cleanScale
+                        val origH = outH / cleanScale
+                        val decision = ImageSizeGuard.evaluate(
+                            config = config,
+                            width = origW,
+                            height = origH,
+                            animated = true,
+                            wasDownsampled = false,
+                            maxCacheBytes = maxMemoryCacheBytes,
+                            requestedScaleOverride = cleanScale,
+                        )
+                        if (!decision.allowed || decision.resolvedScale != cleanScale) {
+                            return null
+                        }
+                        return Image.decodeAnimatedPreScaled(stream)
+                    }
+                }
+                val bytes = stream.readBytes()
+                if (bytes.isEmpty()) {
+                    return null
+                }
+                if (AnimatedImageDetector.isAnimatedOrVideo(bytes)) {
+                    val size = AnimatedImageDetector.readAnimatedCanvasSize(bytes) ?: return null
+                    val outW = size[0]
+                    val outH = size[1]
+                    if (outW < cleanScale || outH < cleanScale) {
+                        return null
+                    }
+                    val origW = outW / cleanScale
+                    val origH = outH / cleanScale
+                    val decision = ImageSizeGuard.evaluate(
+                        config = config,
+                        width = origW,
+                        height = origH,
+                        animated = true,
+                        wasDownsampled = false,
+                        maxCacheBytes = maxMemoryCacheBytes,
+                        requestedScaleOverride = cleanScale,
+                    )
+                    if (!decision.allowed || decision.resolvedScale != cleanScale) {
+                        return null
+                    }
+                    return Image.decodeAnimatedPreScaled(bytes)
+                }
+                val bmp = decodeStaticBitmapFromBytes(bytes, index, modelId, cleanScale, config, maxMemoryCacheBytes)
+                    ?: return null
+                val img = Image.create(bmp)
+                if (img == null && !bmp.isRecycled) {
+                    bmp.recycle()
+                }
+                return img
+            }
+        } catch (t: Throwable) {
+            EnhanceLog.w("EnhanceDiskCache decodeImage failed (index=$index, model=$modelId, scale=${cleanScale}x): ${t.message}")
+            return null
+        } finally {
+            try {
+                pipe.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                pipe.release()
+            } catch (_: Throwable) {
+            }
         }
-        return img
     }
 
     @JvmOverloads
@@ -276,11 +356,16 @@ class EnhanceDiskCache @JvmOverloads constructor(
             return false
         }
         if (scale in 2..4) {
-            return diskCache.remove(entryKey(galleryKey, index, modelId, scale))
+            val r0 = diskCache.remove(entryKey(galleryKey, index, modelId, scale, false))
+            val r1 = diskCache.remove(entryKey(galleryKey, index, modelId, scale, true))
+            return r0 || r1
         }
         var removedAny = false
         for (s in EnhanceConfig.SUPPORTED_SCALES) {
-            if (diskCache.remove(entryKey(galleryKey, index, modelId, s))) {
+            if (diskCache.remove(entryKey(galleryKey, index, modelId, s, false))) {
+                removedAny = true
+            }
+            if (diskCache.remove(entryKey(galleryKey, index, modelId, s, true))) {
                 removedAny = true
             }
         }
@@ -315,8 +400,10 @@ class EnhanceDiskCache @JvmOverloads constructor(
             index: Int,
             modelId: String,
             scale: Int = EnhanceConfig.FIXED_SCALE,
+            frameInterpolation: Boolean = false,
         ): String {
-            return "v3|${galleryKey.trim()}|p=$index|m=${modelId.trim()}|s=$scale"
+            val base = "v4|${galleryKey.trim()}|p=$index|m=${modelId.trim()}|s=$scale"
+            return if (frameInterpolation) "$base|vfi=1" else base
         }
 
         @Suppress("DEPRECATION")

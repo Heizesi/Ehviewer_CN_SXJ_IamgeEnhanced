@@ -19,6 +19,7 @@ package com.hippo.ehviewer.enhance
 import android.graphics.Bitmap
 import android.os.SystemClock
 import androidx.core.graphics.createBitmap
+import java.io.File
 import java.util.Locale
 
 sealed class AnimatedUpscaleOutcome {
@@ -40,12 +41,15 @@ sealed class AnimatedUpscaleOutcome {
         val inferredTiles: Int = 0,
         val baselineTiles: Int = 0,
         val scale: Int = EnhanceConfig.FIXED_SCALE,
+        val outputFile: File? = null,
+        val encodedByteCount: Long = encodedBytes.size.toLong(),
+        val interpolatedFrames: Int = 0,
     ) : AnimatedUpscaleOutcome() {
         override fun toString(): String {
             return "Success(modelId=$modelId, scale=${scale}x, backend=$backend, ${width}x$height, " +
-                "frames=$encodedFrames/$frameCount, skipped=$skippedDuplicates, refHits=$reusedRefFrames, " +
+                "frames=$encodedFrames/$frameCount, vfi=$interpolatedFrames, skipped=$skippedDuplicates, refHits=$reusedRefFrames, " +
                 "roi=$roiFrames, partial=$partialTileFrames, full=$fullFrames, gme=$motionCompensatedFrames, " +
-                "tiles=$inferredTiles/$baselineTiles, bytes=${encodedBytes.size}, durationMs=$durationMs)"
+                "tiles=$inferredTiles/$baselineTiles, bytes=$encodedByteCount, file=${outputFile != null}, durationMs=$durationMs)"
         }
     }
 
@@ -64,6 +68,7 @@ sealed class AnimatedUpscaleOutcome {
 object AnimatedPageUpscaler {
 
     const val ANIM_WEBP_QUALITY = 90
+    private val EMPTY_BYTES = ByteArray(0)
 
     @JvmOverloads
     fun upscale(
@@ -81,24 +86,120 @@ object AnimatedPageUpscaler {
         onFirstCompileNotice: (() -> Unit)? = null,
         targetScale: Int = 0,
         executionPlanResolver: ((Int) -> ModelExecutionPlan?)? = null,
+        frameInterpolation: Boolean = false,
+        frameInterpolator: FrameInterpolator? = null,
+    ): AnimatedUpscaleOutcome {
+        return upscaleInternal(
+            sourceBytes = sourceBytes,
+            sourceFile = null,
+            outputFile = null,
+            defaultModelId = defaultModelId,
+            checkSourceDownsample = checkSourceDownsample,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            evaluateGuard = evaluateGuard,
+            upscaleFrameSync = upscaleFrameSync,
+            isCancelled = isCancelled,
+            tileUpscaler = tileUpscaler,
+            modelSpec = modelSpec,
+            perfMode = perfMode,
+            onFirstCompileNotice = onFirstCompileNotice,
+            targetScale = targetScale,
+            executionPlanResolver = executionPlanResolver,
+            frameInterpolation = frameInterpolation,
+            frameInterpolator = frameInterpolator,
+        )
+    }
+
+    @JvmOverloads
+    fun upscaleToFile(
+        outputFile: File,
+        sourceBytes: ByteArray? = null,
+        sourceFile: File? = null,
+        defaultModelId: String,
+        checkSourceDownsample: Boolean,
+        screenWidth: Int,
+        screenHeight: Int,
+        evaluateGuard: (width: Int, height: Int, frameCount: Int, downsampled: Boolean) -> SizeGuardDecision,
+        upscaleFrameSync: (Bitmap, () -> Boolean) -> UpscaleOutcome,
+        isCancelled: () -> Boolean,
+        tileUpscaler: PageUpscaler? = null,
+        modelSpec: EnhanceModelSpec? = null,
+        perfMode: String = EnhanceConfig.PERF_MODE_BURST,
+        onFirstCompileNotice: (() -> Unit)? = null,
+        targetScale: Int = 0,
+        executionPlanResolver: ((Int) -> ModelExecutionPlan?)? = null,
+        frameInterpolation: Boolean = false,
+        frameInterpolator: FrameInterpolator? = null,
+    ): AnimatedUpscaleOutcome {
+        return upscaleInternal(
+            sourceBytes = sourceBytes,
+            sourceFile = sourceFile,
+            outputFile = outputFile,
+            defaultModelId = defaultModelId,
+            checkSourceDownsample = checkSourceDownsample,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            evaluateGuard = evaluateGuard,
+            upscaleFrameSync = upscaleFrameSync,
+            isCancelled = isCancelled,
+            tileUpscaler = tileUpscaler,
+            modelSpec = modelSpec,
+            perfMode = perfMode,
+            onFirstCompileNotice = onFirstCompileNotice,
+            targetScale = targetScale,
+            executionPlanResolver = executionPlanResolver,
+            frameInterpolation = frameInterpolation,
+            frameInterpolator = frameInterpolator,
+        )
+    }
+
+    private fun upscaleInternal(
+        sourceBytes: ByteArray?,
+        sourceFile: File?,
+        outputFile: File?,
+        defaultModelId: String,
+        checkSourceDownsample: Boolean,
+        screenWidth: Int,
+        screenHeight: Int,
+        evaluateGuard: (width: Int, height: Int, frameCount: Int, downsampled: Boolean) -> SizeGuardDecision,
+        upscaleFrameSync: (Bitmap, () -> Boolean) -> UpscaleOutcome,
+        isCancelled: () -> Boolean,
+        tileUpscaler: PageUpscaler?,
+        modelSpec: EnhanceModelSpec?,
+        perfMode: String,
+        onFirstCompileNotice: (() -> Unit)?,
+        targetScale: Int,
+        executionPlanResolver: ((Int) -> ModelExecutionPlan?)?,
+        frameInterpolation: Boolean,
+        frameInterpolator: FrameInterpolator?,
     ): AnimatedUpscaleOutcome {
         if (isCancelled()) {
             return AnimatedUpscaleOutcome.Cancelled
         }
-        if (checkSourceDownsample && sourceBytes.size > ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES) {
+        val sourceLenLong: Long = when {
+            sourceFile != null -> sourceFile.length()
+            sourceBytes != null -> sourceBytes.size.toLong()
+            else -> return AnimatedUpscaleOutcome.Failed("Missing animated source")
+        }
+        if (checkSourceDownsample && sourceLenLong > ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES.toLong()) {
             return AnimatedUpscaleOutcome.Skipped(GuardSkipReason.ALREADY_DOWNSAMPLED)
         }
         val startMs = elapsedNowMs()
 
-        val decoder = NativeAnimBridge.openDecoder(sourceBytes)
-            ?: return AnimatedUpscaleOutcome.Failed("Unsupported or corrupt animated source")
+        val decoder = when {
+            sourceFile != null -> NativeAnimBridge.openDecoder(sourceFile)
+            sourceBytes != null -> NativeAnimBridge.openDecoder(sourceBytes)
+            else -> null
+        } ?: return AnimatedUpscaleOutcome.Failed("Unsupported or corrupt animated source")
 
         decoder.use { dec ->
             val header = dec.header
+            val clampedSrcBytes = sourceLenLong.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             val sourceDownsampled = checkSourceDownsample && ImageSizeGuard.wouldImageDecodeDownsample(
                 width = header.width,
                 height = header.height,
-                sourceBytes = sourceBytes.size,
+                sourceBytes = clampedSrcBytes,
                 screenWidth = screenWidth,
                 screenHeight = screenHeight,
                 animated = true,
@@ -126,8 +227,13 @@ object AnimatedPageUpscaler {
 
             val outW = header.width * resolvedScale
             val outH = header.height * resolvedScale
-            val encoder = NativeAnimBridge.openEncoder(outW, outH, header.loopCount)
-                ?: return AnimatedUpscaleOutcome.Failed("Failed to initialize animated WebP encoder")
+            val vfiActive = frameInterpolation && frameInterpolator != null && header.frameCount >= 2
+            val estFps = if (vfiActive) 48f else 24f
+            val encoder = if (outputFile != null) {
+                NativeAnimBridge.openVideoEncoderToFile(outputFile, outW, outH, header.loopCount, estFps)
+            } else {
+                NativeAnimBridge.openVideoEncoder(outW, outH, header.loopCount, estFps)
+            } ?: return AnimatedUpscaleOutcome.Failed("Failed to initialize MP4 video encoder")
 
             val srcBitmap = try {
                 createBitmap(header.width, header.height)
@@ -138,9 +244,20 @@ object AnimatedPageUpscaler {
                 )
             }
 
+            val vfiPrevSrc: Bitmap? = if (vfiActive) {
+                try {
+                    createBitmap(header.width, header.height)
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
+            } else {
+                null
+            }
+
             val refRing = try {
                 ReferenceFrameRing.create(header.width, header.height, resolvedScale)
             } catch (oom: OutOfMemoryError) {
+                if (vfiPrevSrc != null && !vfiPrevSrc.isRecycled) vfiPrevSrc.recycle()
                 if (!srcBitmap.isRecycled) srcBitmap.recycle()
                 encoder.close()
                 return AnimatedUpscaleOutcome.Failed(
@@ -170,6 +287,7 @@ object AnimatedPageUpscaler {
                 gridTilePlan.tileCount
             }
 
+            var succeededFileOutput = false
             try {
                 encoder.use { enc ->
                     refRing.use { ring ->
@@ -188,9 +306,109 @@ object AnimatedPageUpscaler {
                         var decodeMs = 0L
                         var analyzeMs = 0L
                         var inferMs = 0L
+                        var vfiMs = 0L
+                        var interpolatedFrames = 0
+                        var hasVfiPrev = false
+                        var vfiPrevSig = 0L
+                        var vfiPrevPtsMs = 0
+                        var vfiPrevRefSlotIdx = -1
                         var lastEncodedSlotIdx = -1
                         var resolvedModelId = defaultModelId
                         var resolvedBackend = EnhanceBackend.ORT_CPU
+
+                        fun emitFrameWithOptionalVfi(
+                            outHighRes: Bitmap,
+                            outSlotIdx: Int,
+                            curSrc1x: Bitmap,
+                            curSig1x: Long,
+                            curPtsMs: Int,
+                            dirtyX: Int,
+                            dirtyY: Int,
+                            dirtyW: Int,
+                            dirtyH: Int,
+                        ): Boolean {
+                            if (vfiPrevSrc != null && frameInterpolator != null && hasVfiPrev) {
+                                val vfiT0 = elapsedNowMs()
+                                val dt = curPtsMs - vfiPrevPtsMs
+                                val subdivs = VfiGatePolicy.shouldInterpolatePair(
+                                    prevSrc = vfiPrevSrc,
+                                    prevSignature = vfiPrevSig,
+                                    curSrc = curSrc1x,
+                                    curSignature = curSig1x,
+                                    intervalMs = dt,
+                                    format = header.format,
+                                )
+                                val emitted = if (subdivs > 1) {
+                                    val prevHighResFallback = if (vfiPrevRefSlotIdx >= 0 && vfiPrevRefSlotIdx != outSlotIdx) {
+                                        ring.getSlot(vfiPrevRefSlotIdx)?.takeIf { it.populated }?.refOut
+                                    } else {
+                                        null
+                                    }
+                                    enc.addFrameWithVfiTransition(
+                                        prevHighResFallback = prevHighResFallback,
+                                        curHighResBitmap = outHighRes,
+                                        prevTimestampMs = vfiPrevPtsMs,
+                                        curTimestampMs = curPtsMs,
+                                        subdivisions = subdivs,
+                                        flowEstimator = { timestep ->
+                                            frameInterpolator.estimateFlowAndMask(
+                                                prevSrc = vfiPrevSrc,
+                                                curSrc = curSrc1x,
+                                                timestep = timestep,
+                                                perfMode = perfMode,
+                                                isCancelled = isCancelled,
+                                                onFirstCompileNotice = onFirstCompileNotice,
+                                            )
+                                        },
+                                        quality = ANIM_WEBP_QUALITY,
+                                    )
+                                } else {
+                                    if (enc.addFrame(
+                                            frameBitmap = outHighRes,
+                                            timestampMs = curPtsMs,
+                                            quality = ANIM_WEBP_QUALITY,
+                                            dirtyX = dirtyX,
+                                            dirtyY = dirtyY,
+                                            dirtyW = dirtyW,
+                                            dirtyH = dirtyH,
+                                        )
+                                    ) {
+                                        1
+                                    } else {
+                                        -1
+                                    }
+                                }
+                                vfiMs += (elapsedNowMs() - vfiT0).coerceAtLeast(0L)
+                                if (emitted <= 0) {
+                                    return false
+                                }
+                                encodedFrames += emitted
+                                interpolatedFrames += (emitted - 1).coerceAtLeast(0)
+                            } else {
+                                if (!enc.addFrame(
+                                        frameBitmap = outHighRes,
+                                        timestampMs = curPtsMs,
+                                        quality = ANIM_WEBP_QUALITY,
+                                        dirtyX = dirtyX,
+                                        dirtyY = dirtyY,
+                                        dirtyW = dirtyW,
+                                        dirtyH = dirtyH,
+                                    )
+                                ) {
+                                    return false
+                                }
+                                encodedFrames++
+                            }
+
+                            if (vfiPrevSrc != null) {
+                                TemporalFrameAnalyzer.copyOrShiftBitmap(curSrc1x, vfiPrevSrc, 0, 0)
+                                vfiPrevSig = curSig1x
+                                vfiPrevPtsMs = curPtsMs
+                                vfiPrevRefSlotIdx = outSlotIdx
+                                hasVfiPrev = true
+                            }
+                            return true
+                        }
 
                         while (true) {
                             if (isCancelled()) {
@@ -243,10 +461,12 @@ object AnimatedPageUpscaler {
                                     baselineTiles += baselineTilesPerFrame
                                     val hitSlot = ring.getSlot(plan.refSlotIndex)
                                         ?: return AnimatedUpscaleOutcome.Failed("Missing reference slot ${plan.refSlotIndex}")
-                                    if (!enc.addFrame(
-                                            frameBitmap = hitSlot.refOut,
-                                            timestampMs = timestampMs,
-                                            quality = ANIM_WEBP_QUALITY,
+                                    if (!emitFrameWithOptionalVfi(
+                                            outHighRes = hitSlot.refOut,
+                                            outSlotIdx = hitSlot.index,
+                                            curSrc1x = srcBitmap,
+                                            curSig1x = curSig,
+                                            curPtsMs = timestampMs,
                                             dirtyX = 0,
                                             dirtyY = 0,
                                             dirtyW = outW,
@@ -257,10 +477,12 @@ object AnimatedPageUpscaler {
                                             "Failed encoding reference hit frame $encodedFrames at ts=$timestampMs",
                                         )
                                     }
+                                    if (isCancelled()) {
+                                        return AnimatedUpscaleOutcome.Cancelled
+                                    }
                                     ring.markLastEmitted(hitSlot.index)
                                     lastEncodedSlotIdx = hitSlot.index
                                     reusedRefFrames++
-                                    encodedFrames++
                                     timestampMs += meta.delayMs
                                 }
 
@@ -501,10 +723,12 @@ object AnimatedPageUpscaler {
                                                 dirtyRectH = outH
                                             }
 
-                                            if (!enc.addFrame(
-                                                    frameBitmap = targetSlot.refOut,
-                                                    timestampMs = timestampMs,
-                                                    quality = ANIM_WEBP_QUALITY,
+                                            if (!emitFrameWithOptionalVfi(
+                                                    outHighRes = targetSlot.refOut,
+                                                    outSlotIdx = targetSlot.index,
+                                                    curSrc1x = srcBitmap,
+                                                    curSig1x = curSig,
+                                                    curPtsMs = timestampMs,
                                                     dirtyX = dirtyRectX,
                                                     dirtyY = dirtyRectY,
                                                     dirtyW = dirtyRectW,
@@ -515,11 +739,13 @@ object AnimatedPageUpscaler {
                                                     "Failed encoding animated frame $encodedFrames at ts=$timestampMs",
                                                 )
                                             }
+                                            if (isCancelled()) {
+                                                return AnimatedUpscaleOutcome.Cancelled
+                                            }
 
                                             ring.markLastEmitted(targetSlot.index)
                                             lastEncodedSlotIdx = targetSlot.index
                                             inferredTiles += outcome.tileCount
-                                            encodedFrames++
                                             resolvedModelId = outcome.modelId
                                             resolvedBackend = outcome.backend
                                             timestampMs += meta.delayMs
@@ -549,8 +775,74 @@ object AnimatedPageUpscaler {
                         if (isCancelled()) {
                             return AnimatedUpscaleOutcome.Cancelled
                         }
-                        val assembled = enc.finish(timestampMs)
-                            ?: return AnimatedUpscaleOutcome.Failed("Failed to assemble animated WebP output")
+
+                        // Loop-closure VFI bridge (Frame N-1 -> Frame 0) for seamless looping animations.
+                        if (vfiPrevSrc != null && frameInterpolator != null && hasVfiPrev &&
+                            header.loopCount != 1 && ring.maxSlots >= 2
+                        ) {
+                            val goldenSlot0 = ring.getSlot(0)
+                            val holdDt = timestampMs - vfiPrevPtsMs
+                            if (goldenSlot0 != null && goldenSlot0.populated && holdDt > 0) {
+                                val vfiT0 = elapsedNowMs()
+                                val bridgeSubdivs = VfiGatePolicy.shouldInterpolatePair(
+                                    prevSrc = vfiPrevSrc,
+                                    prevSignature = vfiPrevSig,
+                                    curSrc = goldenSlot0.anchorSrc,
+                                    curSignature = goldenSlot0.signature,
+                                    intervalMs = holdDt,
+                                    format = header.format,
+                                )
+                                if (bridgeSubdivs > 1) {
+                                    val prevHighResFallback = if (vfiPrevRefSlotIdx >= 0 && vfiPrevRefSlotIdx != 0) {
+                                        ring.getSlot(vfiPrevRefSlotIdx)?.takeIf { it.populated }?.refOut
+                                    } else {
+                                        null
+                                    }
+                                    val bridgeAdded = enc.addLoopBridgeVfiFrames(
+                                        lastHighResFallback = prevHighResFallback,
+                                        firstHighResBitmap = goldenSlot0.refOut,
+                                        lastTimestampMs = vfiPrevPtsMs,
+                                        endTimestampMs = timestampMs,
+                                        subdivisions = bridgeSubdivs,
+                                        flowEstimator = { timestep ->
+                                            frameInterpolator.estimateFlowAndMask(
+                                                prevSrc = vfiPrevSrc,
+                                                curSrc = goldenSlot0.anchorSrc,
+                                                timestep = timestep,
+                                                perfMode = perfMode,
+                                                isCancelled = isCancelled,
+                                                onFirstCompileNotice = onFirstCompileNotice,
+                                            )
+                                        },
+                                        quality = ANIM_WEBP_QUALITY,
+                                    )
+                                    if (bridgeAdded > 0) {
+                                        encodedFrames += bridgeAdded
+                                        interpolatedFrames += bridgeAdded
+                                    }
+                                }
+                                vfiMs += (elapsedNowMs() - vfiT0).coerceAtLeast(0L)
+                            }
+                            if (isCancelled()) {
+                                return AnimatedUpscaleOutcome.Cancelled
+                            }
+                        }
+                        val assembledBytes: ByteArray
+                        val totalOutBytes: Long
+                        if (outputFile != null) {
+                            val written = enc.finishToFile(timestampMs)
+                            if (written <= 0L) {
+                                return AnimatedUpscaleOutcome.Failed("Failed streaming MP4 video output to file")
+                            }
+                            assembledBytes = EMPTY_BYTES
+                            totalOutBytes = written
+                            succeededFileOutput = true
+                        } else {
+                            val mem = enc.finish(timestampMs)
+                                ?: return AnimatedUpscaleOutcome.Failed("Failed to assemble MP4 video output")
+                            assembledBytes = mem
+                            totalOutBytes = mem.size.toLong()
+                        }
                         val encStats = enc.stats()
                         val rectAreaPct = String.format(Locale.US, "%.1f", encStats.rectAreaPercent)
 
@@ -558,15 +850,15 @@ object AnimatedPageUpscaler {
                         EnhanceLog.i(
                             "Upscaled anim ${header.width}x${header.height}->${outW}x${outH}: " +
                                 "backend=$resolvedBackend, model=$resolvedModelId, frames=${header.frameCount}, " +
-                                "encoded=$encodedFrames, skippedDup=$skippedDuplicates, refHits=$reusedRefFrames, " +
+                                "encoded=$encodedFrames(vfi=$interpolatedFrames), skippedDup=$skippedDuplicates, refHits=$reusedRefFrames, " +
                                 "roiFrames=$roiFrames, pFrames=$partialTileFrames, iFrames=$fullFrames(masked=$maskedFullFrames), " +
                                 "gmeFrames=$motionCompensatedFrames, tiles=$inferredTiles/$baselineTiles, " +
-                                "slots=${ring.maxSlots}, bytes=${assembled.size}, decodeMs=$decodeMs, " +
-                                "analyzeMs=$analyzeMs, inferMs=$inferMs, encodeWorkerMs=${encStats.encodeWorkerMs}, " +
+                                "slots=${ring.maxSlots}, bytes=$totalOutBytes, file=${outputFile != null}, decodeMs=$decodeMs, " +
+                                "analyzeMs=$analyzeMs, inferMs=$inferMs, vfiMs=$vfiMs, encodeWorkerMs=${encStats.encodeWorkerMs}, " +
                                 "encodeWaitMs=${encStats.encodeWaitMs}, rectArea=$rectAreaPct%, durationMs=$durationMs",
                         )
                         return AnimatedUpscaleOutcome.Success(
-                            encodedBytes = assembled,
+                            encodedBytes = assembledBytes,
                             modelId = effectiveSpec?.familyId ?: resolvedModelId,
                             backend = resolvedBackend,
                             width = outW,
@@ -583,10 +875,22 @@ object AnimatedPageUpscaler {
                             inferredTiles = inferredTiles,
                             baselineTiles = baselineTiles,
                             scale = resolvedScale,
+                            outputFile = outputFile,
+                            encodedByteCount = totalOutBytes,
+                            interpolatedFrames = interpolatedFrames,
                         )
                     }
                 }
             } finally {
+                if (outputFile != null && !succeededFileOutput && outputFile.exists()) {
+                    try {
+                        outputFile.delete()
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (vfiPrevSrc != null && !vfiPrevSrc.isRecycled) {
+                    vfiPrevSrc.recycle()
+                }
                 if (!srcBitmap.isRecycled) {
                     srcBitmap.recycle()
                 }

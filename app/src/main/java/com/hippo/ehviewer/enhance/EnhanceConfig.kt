@@ -42,6 +42,8 @@ data class EnhanceConfig @JvmOverloads constructor(
     val showReaderBadge: Boolean = true,
     /** Whether the reader SR pill badge also includes the model name. */
     val showReaderBadgeModel: Boolean = false,
+    /** Whether animated pages use adaptive Practical-RIFE optical-flow frame interpolation (up to 60fps). */
+    val frameInterpolation: Boolean = DEFAULT_FRAME_INTERPOLATION,
 ) {
     fun modelIdFor(animated: Boolean): String = if (animated) animatedModelId else modelId
 
@@ -81,6 +83,7 @@ data class EnhanceConfig @JvmOverloads constructor(
         const val DEFAULT_MAX_OUTPUT_SIDE = 8192
         const val DEFAULT_PRELOAD_COUNT = 5
         const val MAX_PRELOAD_COUNT = 50
+        const val DEFAULT_FRAME_INTERPOLATION = true
         const val TEMPORAL_MASKED_WRITE_BACK = true
         const val TWOPASS_MID_BLUR_SIGMA = 0.9f
         const val TWOPASS_FLAT_GAMMA = 0.5f

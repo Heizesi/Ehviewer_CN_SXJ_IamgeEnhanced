@@ -1033,8 +1033,11 @@
     <string name="reader_enhance_badge_scale_model">超分 %1$d× · %2$s</string>
     <string name="gallery_menu_image_enhance_scale">超分倍率：</string>
     <string name="gallery_menu_image_enhance_anim_model">动图模型：</string>
+    <string name="gallery_menu_image_enhance_frame_interp">动图智能补帧（最高 60fps）</string>
     <string name="gallery_menu_image_enhance_show_badge">显示超分标记</string>
     <string name="gallery_menu_image_enhance_show_badge_model">角标显示模型</string>
+    <string name="settings_read_image_enhance_frame_interp">动图智能补帧（最高 60fps）</string>
+    <string name="settings_read_image_enhance_frame_interp_summary">NPU 光流自适应平滑低帧率动图，自动跳过高帧率、停顿与切镜</string>
 
     <!-- 离线批量超分 / 超分区 -->
     <string name="enhanced_zone">超分区</string>
@@ -1044,6 +1047,7 @@
     <string name="offline_enhance_scale_label">超分倍率</string>
     <string name="offline_enhance_static_model_label">图片模型</string>
     <string name="offline_enhance_anim_model_label">动图模型</string>
+    <string name="offline_enhance_frame_interp_label">动图智能补帧（最高 60fps）</string>
     <string name="offline_enhance_start">开始处理</string>
     <string name="offline_enhance_progress_title">正在离线超分…</string>
     <string name="offline_enhance_progress_done_title">离线超分已完成</string>

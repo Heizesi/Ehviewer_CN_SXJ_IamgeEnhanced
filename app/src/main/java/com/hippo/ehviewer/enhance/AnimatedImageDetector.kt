@@ -16,6 +16,23 @@
 
 package com.hippo.ehviewer.enhance
 
+import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+
+data class AnimatedStreamProbe @JvmOverloads constructor(
+    val animatedGifOrWebp: Boolean,
+    val isJvmPayload: Boolean,
+    val width: Int,
+    val height: Int,
+    val byteLength: Long,
+    val isMp4Video: Boolean = false,
+) {
+    val animatedOrVideo: Boolean
+        get() = animatedGifOrWebp || isMp4Video
+}
+
 /**
  * Header-level animated container detector and canvas metadata helper for GIF, WebP, and APNG payloads.
  */
@@ -82,17 +99,43 @@ object AnimatedImageDetector {
     @JvmOverloads
     fun isJvmAnimPayload(bytes: ByteArray, length: Int = bytes.size): Boolean {
         val safeLen = length.coerceIn(0, bytes.size)
-        return hasJvmAnimHeader(bytes, safeLen)
+        return hasJvmAnimHeader(bytes, safeLen) || Mp4VideoCodec.isJvmMp4Payload(bytes, safeLen)
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun isMp4Video(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        return Mp4VideoCodec.isIsoMp4Header(bytes, length)
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun isAnimatedOrVideo(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        return isMp4Video(bytes, length) || isAnimatedGifOrWebp(bytes, length)
     }
 
     /**
      * Reads canvas `(width, height)` from animated GIF (`GIF87a`/`GIF89a`), animated WebP (`VP8X`),
-     * or internal JVM test animation payloads (`EHANIM1\0`), returning `null` if unknown/invalid.
+     * super-resolved `.mp4` (`EHMP4M1\0` trailer), or internal JVM test animation payloads (`EHANIM1\0`),
+     * returning `null` if unknown/invalid.
      */
     @JvmStatic
     @JvmOverloads
     fun readAnimatedCanvasSize(bytes: ByteArray, length: Int = bytes.size): IntArray? {
         val safeLen = length.coerceIn(0, bytes.size)
+        if (Mp4VideoCodec.isIsoMp4Header(bytes, safeLen)) {
+            Mp4VideoCodec.readTrailerMeta(bytes, safeLen)?.let { meta ->
+                return intArrayOf(meta.logicalWidth, meta.logicalHeight)
+            }
+            if (Mp4VideoCodec.isJvmMp4Payload(bytes, safeLen)) {
+                val ftypSize = Mp4VideoCodec.readInt32Be(bytes, 0)
+                if (safeLen >= ftypSize + 24) {
+                    val w = readInt32Be(bytes, ftypSize + 16)
+                    val h = readInt32Be(bytes, ftypSize + 20)
+                    return if (w > 0 && h > 0) intArrayOf(w, h) else null
+                }
+            }
+        }
         if (hasJvmAnimHeader(bytes, safeLen)) {
             val w = readInt32Be(bytes, 8)
             val h = readInt32Be(bytes, 12)
@@ -297,6 +340,169 @@ object AnimatedImageDetector {
                 break
             }
             pos += 12L + chunkLen
+        }
+        return false
+    }
+
+    /**
+     * Probes a [File] without reading the full container into heap memory (64-byte fast path for
+     * animated WebP, streaming block-skip for GIF).
+     */
+    @JvmStatic
+    fun inspectAnimatedFile(file: File): AnimatedStreamProbe? {
+        if (!file.isFile || file.length() < 12L) {
+            return null
+        }
+        return try {
+            FileInputStream(file).use { inspectAnimatedStream(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Probes a [FileInputStream] via its [FileChannel] and always rewinds channel position to 0.
+     */
+    @JvmStatic
+    fun inspectAnimatedStream(fis: FileInputStream): AnimatedStreamProbe? {
+        val ch = try {
+            fis.channel
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            val totalSize = ch.size()
+            if (totalSize < 12L) {
+                return AnimatedStreamProbe(false, false, 0, 0, totalSize)
+            }
+            val headLen = minOf(totalSize, 4096L).toInt()
+            val head = ByteArray(headLen)
+            ch.position(0L)
+            var readTotal = 0
+            val bb = ByteBuffer.wrap(head)
+            while (bb.hasRemaining()) {
+                val n = ch.read(bb)
+                if (n <= 0) break
+                readTotal += n
+            }
+            if (readTotal < 12) {
+                return AnimatedStreamProbe(false, false, 0, 0, totalSize)
+            }
+            if (Mp4VideoCodec.isIsoMp4Header(head, readTotal)) {
+                val isJvmMp4 = Mp4VideoCodec.isJvmMp4Payload(head, readTotal)
+                val trailer = Mp4VideoCodec.readTrailerMeta(ch, totalSize)
+                val dims = when {
+                    trailer != null -> intArrayOf(trailer.logicalWidth, trailer.logicalHeight)
+                    isJvmMp4 -> readAnimatedCanvasSize(head, readTotal)
+                    else -> Mp4VideoCodec.probeMp4CanvasSizeFromExtractor(fis)
+                }
+                val w = dims?.get(0) ?: 0
+                val h = dims?.get(1) ?: 0
+                return AnimatedStreamProbe(
+                    animatedGifOrWebp = false,
+                    isJvmPayload = isJvmMp4,
+                    width = w,
+                    height = h,
+                    byteLength = totalSize,
+                    isMp4Video = w > 0 && h > 0,
+                )
+            }
+            if (hasJvmAnimHeader(head, readTotal)) {
+                val w = readInt32Be(head, 8)
+                val h = readInt32Be(head, 12)
+                return AnimatedStreamProbe(w > 0 && h > 0, true, w, h, totalSize)
+            }
+            if (isWebpHeader(head, readTotal)) {
+                val anim = hasAnimatedWebpChunk(head, readTotal)
+                val size = if (anim) readAnimatedCanvasSize(head, readTotal) else null
+                val w = size?.get(0) ?: 0
+                val h = size?.get(1) ?: 0
+                return AnimatedStreamProbe(anim && w > 0 && h > 0, false, w, h, totalSize)
+            }
+            if (isGifHeader(head, readTotal)) {
+                val w = (head[6].toInt() and 0xFF) or ((head[7].toInt() and 0xFF) shl 8)
+                val h = (head[8].toInt() and 0xFF) or ((head[9].toInt() and 0xFF) shl 8)
+                val multi = if (readTotal.toLong() == totalSize) {
+                    hasMultipleGifFrames(head, readTotal)
+                } else {
+                    hasMultipleGifFramesInChannel(ch, totalSize, head, readTotal)
+                }
+                return AnimatedStreamProbe(multi && w > 0 && h > 0, false, w, h, totalSize)
+            }
+            AnimatedStreamProbe(false, false, 0, 0, totalSize)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                ch.position(0L)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hasMultipleGifFramesInChannel(
+        ch: FileChannel,
+        totalSize: Long,
+        head: ByteArray,
+        headLen: Int,
+    ): Boolean {
+        val scratch = ByteBuffer.allocate(16)
+        fun readByteAt(pos: Long): Int {
+            if (pos < 0L || pos >= totalSize) return -1
+            if (pos < headLen) return head[pos.toInt()].toInt() and 0xFF
+            scratch.clear().limit(1)
+            val n = ch.read(scratch, pos)
+            return if (n == 1) (scratch.get(0).toInt() and 0xFF) else -1
+        }
+        fun skipSubBlocksChannel(startPos: Long): Long {
+            var pos = startPos
+            while (pos < totalSize) {
+                val blockSize = readByteAt(pos++)
+                if (blockSize < 0) return -1L
+                if (blockSize == 0) return pos
+                if (pos + blockSize > totalSize) return -1L
+                pos += blockSize.toLong()
+            }
+            return -1L
+        }
+
+        val packed = readByteAt(10L)
+        if (packed < 0) return false
+        var pos = 13L
+        if ((packed and 0x80) != 0) {
+            val gctBytes = 3L * (1L shl ((packed and 0x07) + 1))
+            if (pos + gctBytes > totalSize) return false
+            pos += gctBytes
+        }
+        var frameCount = 0
+        while (pos < totalSize) {
+            when (readByteAt(pos++)) {
+                0x3B, -1 -> break
+                0x21 -> {
+                    if (pos >= totalSize) break
+                    pos++
+                    pos = skipSubBlocksChannel(pos)
+                    if (pos < 0L) break
+                }
+                0x2C -> {
+                    frameCount++
+                    if (frameCount >= 2) return true
+                    if (pos + 9L > totalSize) break
+                    val localPacked = readByteAt(pos + 8L)
+                    if (localPacked < 0) break
+                    pos += 9L
+                    if ((localPacked and 0x80) != 0) {
+                        val lctBytes = 3L * (1L shl ((localPacked and 0x07) + 1))
+                        if (pos + lctBytes > totalSize) break
+                        pos += lctBytes
+                    }
+                    if (pos >= totalSize) break
+                    pos++
+                    pos = skipSubBlocksChannel(pos)
+                    if (pos < 0L) break
+                }
+                else -> break
+            }
         }
         return false
     }

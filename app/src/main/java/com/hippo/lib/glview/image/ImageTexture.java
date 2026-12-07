@@ -16,17 +16,26 @@
 
 package com.hippo.lib.glview.image;
 
+import android.graphics.Color;
 import android.graphics.RectF;
+import android.graphics.SurfaceTexture;
 import android.graphics.drawable.Animatable;
+import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.view.Surface;
 
 import androidx.annotation.IntDef;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.hippo.ehviewer.enhance.Mp4AnimPlayer;
+import com.hippo.ehviewer.enhance.VideoAnimPlayerSession;
 import com.hippo.lib.glview.annotation.RenderThread;
+import com.hippo.lib.glview.glrenderer.BasicTexture;
 import com.hippo.lib.glview.glrenderer.GLCanvas;
 import com.hippo.lib.glview.glrenderer.NativeTexture;
 import com.hippo.lib.glview.glrenderer.Texture;
@@ -736,6 +745,11 @@ public class ImageTexture implements Texture, Animatable {
 
     private final ImageWrapper mImage;
     private final Tile[] mTiles;  // Can be modified in different threads.
+    @Nullable
+    private final OesVideoTile mOesTile;
+    private volatile boolean mOesReady = false;
+    @Nullable
+    private volatile Uploader mPendingUploader = null;
     private final int mWidth;
     // Should be protected by "synchronized."
     private final int mHeight;
@@ -747,10 +761,16 @@ public class ImageTexture implements Texture, Animatable {
     private final AtomicBoolean mFrameDirty = new AtomicBoolean();
     private final AtomicBoolean mNeedRelease = new AtomicBoolean();
     private final AtomicBoolean mReleased = new AtomicBoolean();
+    private static final long MIN_ANIM_FRAME_DELAY_MS = 4L;
+    private static final long MAX_ANIM_SKIP_LAG_MS = 500L;
+    private static final long STALL_REANCHOR_NS = 500_000_000L;
+
     private final AtomicBoolean mRecycled = new AtomicBoolean(false);
     private int mUploadIndex = 0;
     private boolean mImageBusy = false;
     private Runnable mAnimateRunnable = null;
+    @Nullable
+    private volatile Thread mAnimateThread = null;
 
     private WeakReference<Callback> mCallback;
 
@@ -762,6 +782,14 @@ public class ImageTexture implements Texture, Animatable {
         int width = mWidth = image.getWidth();
         int height = mHeight = image.getHeight();
         boolean opaque = mOpaque = image.isOpaque();
+        VideoAnimPlayerSession videoPlayer = image.hasVideoAnimPlayer() ? image.getVideoAnimPlayer() : null;
+        if (videoPlayer != null && width > 0 && height > 0) {
+            mOesTile = new OesVideoTile(this, videoPlayer, width, height);
+            mTiles = new Tile[0];
+            return;
+        }
+        mOesTile = null;
+
         if (image.hasNativeAnimPlayer() && sMaxGlTextureSize <= 4096) {
             try {
                 int[] maxTex = new int[1];
@@ -842,7 +870,27 @@ public class ImageTexture implements Texture, Animatable {
     }
 
     public int getTileCountForTest() {
-        return mTiles.length;
+        return mOesTile != null ? 1 : mTiles.length;
+    }
+
+    public boolean hasOesVideoTileForTest() {
+        return mOesTile != null;
+    }
+
+    void onOesFrameAvailable() {
+        Uploader uploader = mPendingUploader;
+        if (uploader != null) {
+            uploader.notifyExternalFrameAvailable();
+        }
+        invalidateSelf();
+    }
+
+    void setPendingUploader(@Nullable Uploader uploader) {
+        mPendingUploader = uploader;
+    }
+
+    boolean isWaitingAsyncExternalFrame() {
+        return mOesTile != null && !mOesReady && !mRecycled.get();
     }
 
     private static Tile obtainSmallTile() {
@@ -913,6 +961,15 @@ public class ImageTexture implements Texture, Animatable {
 
     @Override
     public void start() {
+        if (mOesTile != null) {
+            if (mReleased.get() || mRecycled.get() || mNeedRelease.get() || mImage.isImageRecycled()) {
+                return;
+            }
+            if (mRunning.compareAndSet(false, true)) {
+                mOesTile.setPlaying(true);
+            }
+            return;
+        }
         synchronized (mImage) {
             if (!mImageBusy) {
                 mImageBusy = true;
@@ -927,6 +984,7 @@ public class ImageTexture implements Texture, Animatable {
 
         synchronized (mImage) {
             mImageBusy = false;
+            mImage.notifyAll();
         }
 
         if (end) {
@@ -948,6 +1006,14 @@ public class ImageTexture implements Texture, Animatable {
     public void stop() {
         mRunning.lazySet(false);
         mRequestAnimation.lazySet(false);
+        if (mOesTile != null) {
+            mOesTile.setPlaying(false);
+            return;
+        }
+        Thread t = mAnimateThread;
+        if (t != null) {
+            t.interrupt();
+        }
     }
 
     @Override
@@ -956,7 +1022,20 @@ public class ImageTexture implements Texture, Animatable {
     }
 
     private boolean uploadNextTile(GLCanvas canvas) {
-        if (mRecycled.get() || mUploadIndex == mTiles.length) return true;
+        if (mRecycled.get()) return true;
+        if (mOesTile != null) {
+            if (mOesReady) {
+                mPendingUploader = null;
+                return true;
+            }
+            if (mOesTile.ensureBoundAndLatched(canvas) || mOesTile.hasPrimeTimedOut()) {
+                mOesReady = true;
+                mPendingUploader = null;
+                return true;
+            }
+            return false;
+        }
+        if (mUploadIndex == mTiles.length) return true;
 
         synchronized (mTiles) {
             if (mRecycled.get() || mUploadIndex == mTiles.length) return true;
@@ -1009,6 +1088,12 @@ public class ImageTexture implements Texture, Animatable {
     // Draws the texture on to the specified rectangle.
     @Override
     public void draw(GLCanvas canvas, int x, int y, int w, int h) {
+        if (mOesTile != null) {
+            mSrcRect.set(0, 0, mWidth, mHeight);
+            mDestRect.set(x, y, x + w, y + h);
+            drawOesTile(canvas, mOesTile, mSrcRect, mDestRect);
+            return;
+        }
         RectF src = mSrcRect;
         RectF dest = mDestRect;
         float scaleX = (float) w / mWidth;
@@ -1027,6 +1112,10 @@ public class ImageTexture implements Texture, Animatable {
     // Draws a sub region of this texture on to the specified rectangle.
     @Override
     public void draw(GLCanvas canvas, RectF source, RectF target) {
+        if (mOesTile != null) {
+            drawOesTile(canvas, mOesTile, source, target);
+            return;
+        }
         RectF src = mSrcRect;
         RectF dest = mDestRect;
         float x0 = source.left;
@@ -1049,10 +1138,43 @@ public class ImageTexture implements Texture, Animatable {
         }
     }
 
+    private void drawOesTile(GLCanvas canvas, OesVideoTile oesTile, RectF source, RectF target) {
+        if (mRecycled.get() || target.width() <= 0f || target.height() <= 0f || source.width() <= 0f || source.height() <= 0f) {
+            return;
+        }
+        RectF clippedSrc = mSrcRect;
+        RectF clippedDst = mDestRect;
+        clippedSrc.set(0, 0, mWidth, mHeight);
+        if (!clippedSrc.intersect(source)) {
+            return;
+        }
+        float scaleX = target.width() / source.width();
+        float scaleY = target.height() / source.height();
+        mapRect(clippedDst, clippedSrc, source.left, source.top, target.left, target.top, scaleX, scaleY);
+        if (!oesTile.ensureBoundAndLatched(canvas)) {
+            return;
+        }
+        float cutX = mImage.getCutLeft();
+        float cutY = mImage.getCutTop();
+        oesTile.computeDrawMatrix(
+                clippedSrc.left + cutX,
+                clippedSrc.top + cutY,
+                clippedSrc.right + cutX,
+                clippedSrc.bottom + cutY
+        );
+        canvas.drawTexture(oesTile, oesTile.mDrawMatrix, clippedDst);
+    }
+
     // Draws a mixed color of this texture and a specified color onto the
     // a rectangle. The used color is: from * (1 - ratio) + to * ratio.
     public void drawMixed(GLCanvas canvas, int color, float ratio,
                           int x, int y, int width, int height) {
+        if (mOesTile != null) {
+            mSrcRect.set(0, 0, mWidth, mHeight);
+            mDestRect.set(x, y, x + width, y + height);
+            drawMixedOesTile(canvas, mOesTile, color, ratio, mSrcRect, mDestRect);
+            return;
+        }
         RectF src = mSrcRect;
         RectF dest = mDestRect;
         float scaleX = (float) width / mWidth;
@@ -1070,6 +1192,10 @@ public class ImageTexture implements Texture, Animatable {
 
     public void drawMixed(GLCanvas canvas, int color, float ratio,
                           RectF source, RectF target) {
+        if (mOesTile != null) {
+            drawMixedOesTile(canvas, mOesTile, color, ratio, source, target);
+            return;
+        }
         RectF src = mSrcRect;
         RectF dest = mDestRect;
         float x0 = source.left;
@@ -1092,13 +1218,32 @@ public class ImageTexture implements Texture, Animatable {
         }
     }
 
+    private void drawMixedOesTile(GLCanvas canvas, OesVideoTile oesTile, int toColor, float ratio,
+                                 RectF source, RectF target) {
+        if (target.width() <= 0f || target.height() <= 0f) {
+            return;
+        }
+        canvas.save(GLCanvas.SAVE_FLAG_ALPHA);
+        float currentAlpha = canvas.getAlpha();
+        float cappedRatio = Math.min(1f, Math.max(0f, ratio));
+        canvas.setAlpha((1f - cappedRatio) * currentAlpha);
+        drawOesTile(canvas, oesTile, source, target);
+        if (Color.alpha(toColor) != 0) {
+            canvas.setAlpha(cappedRatio * currentAlpha);
+            canvas.fillRect(target.left, target.top, target.width(), target.height(), toColor);
+        }
+        canvas.restore();
+    }
+
     @Override
     public boolean isOpaque() {
         return mOpaque;
     }
 
     public boolean isReady() {
-        return !mRecycled.get() && mUploadIndex == mTiles.length;
+        if (mRecycled.get()) return false;
+        if (mOesTile != null) return mOesReady;
+        return mUploadIndex == mTiles.length;
     }
 
     public boolean isRecycled() {
@@ -1110,6 +1255,15 @@ public class ImageTexture implements Texture, Animatable {
             return;
         }
         mRunning.lazySet(false);
+        mRequestAnimation.lazySet(false);
+        mPendingUploader = null;
+        if (mOesTile != null) {
+            mOesTile.free();
+        }
+        Thread animThread = mAnimateThread;
+        if (animThread != null) {
+            animThread.interrupt();
+        }
 
         synchronized (mTiles) {
             for (Tile mTile : mTiles) {
@@ -1136,6 +1290,7 @@ public class ImageTexture implements Texture, Animatable {
             }
             synchronized (mImage) {
                 mImageBusy = false;
+                mImage.notifyAll();
             }
         }
     }
@@ -1191,6 +1346,7 @@ public class ImageTexture implements Texture, Animatable {
             }
             if (cancelled != null) {
                 for (Entry entry : cancelled) {
+                    entry.texture.setPendingUploader(null);
                     if (entry.callback != null) {
                         entry.callback.onTextureCancelled(entry.texture);
                     }
@@ -1212,11 +1368,23 @@ public class ImageTexture implements Texture, Animatable {
             if (t.isReady() && callback == null) {
                 return;
             }
+            t.setPendingUploader(this);
             mTextures.addLast(new Entry(t, callback));
 
             if (mIsQueued) return;
             mIsQueued = true;
             mGlRoot.addOnGLIdleListener(this);
+        }
+
+        synchronized void notifyExternalFrameAvailable() {
+            if (mTextures.isEmpty()) {
+                return;
+            }
+            if (!mIsQueued) {
+                mIsQueued = true;
+                mGlRoot.addOnGLIdleListener(this);
+            }
+            mGlRoot.requestRender();
         }
 
         public void removeTexture(@NonNull ImageTexture t) {
@@ -1240,6 +1408,7 @@ public class ImageTexture implements Texture, Animatable {
             }
             if (removed != null) {
                 for (Entry entry : removed) {
+                    entry.texture.setPendingUploader(null);
                     if (entry.callback != null) {
                         entry.callback.onTextureCancelled(entry.texture);
                     }
@@ -1256,21 +1425,34 @@ public class ImageTexture implements Texture, Animatable {
             synchronized (this) {
                 long now = SystemClock.uptimeMillis();
                 long dueTime = now + UPLOAD_TILE_LIMIT;
+                int asyncDeferrals = 0;
+                int maxAsyncDeferrals = deque.size();
                 while (now < dueTime && !deque.isEmpty()) {
                     Entry entry = deque.peekFirst();
                     ImageTexture t = entry.texture;
                     if (t.isRecycled()) {
                         deque.removeFirst();
+                        t.setPendingUploader(null);
                         if (entry.callback != null) {
                             if (cancelledList == null) cancelledList = new ArrayList<>(2);
                             cancelledList.add(entry);
                         }
                     } else if (t.uploadNextTile(canvas)) {
                         deque.removeFirst();
+                        t.setPendingUploader(null);
                         mGlRoot.requestRender();
                         if (entry.callback != null) {
                             if (readyList == null) readyList = new ArrayList<>(2);
                             readyList.add(entry);
+                        }
+                    } else if (t.isWaitingAsyncExternalFrame()) {
+                        // Do not spin-wait on the GL thread for background MediaCodec Frame 0;
+                        // rotate behind any pending static tile uploads and yield until frame callback.
+                        if (deque.size() > 1 && asyncDeferrals < maxAsyncDeferrals) {
+                            deque.addLast(deque.removeFirst());
+                            asyncDeferrals++;
+                        } else {
+                            break;
                         }
                     }
                     now = SystemClock.uptimeMillis();
@@ -1392,54 +1574,241 @@ public class ImageTexture implements Texture, Animatable {
         }
     }
 
+    private static final class OesVideoTile extends BasicTexture {
+        private static final long PRIME_TIMEOUT_MS = 600L;
+        @Nullable
+        private static final Handler sMainHandler = resolveMainHandler();
+
+        @Nullable
+        private static Handler resolveMainHandler() {
+            try {
+                Looper main = Looper.getMainLooper();
+                return main != null ? new Handler(main) : null;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        private final Object mOesLock = new Object();
+        private final ImageTexture mOwner;
+        private final VideoAnimPlayerSession mVideoPlayer;
+        final int encodedWidth;
+        final int encodedHeight;
+        final float[] mStMatrix = new float[]{
+                1f, 0f, 0f, 0f,
+                0f, -1f, 0f, 0f,
+                0f, 0f, 1f, 0f,
+                0f, 1f, 0f, 1f
+        };
+        final float[] mDrawMatrix = new float[16];
+        private final AtomicBoolean mFrameAvailable = new AtomicBoolean(false);
+        @Nullable
+        private SurfaceTexture mSurfaceTexture;
+        @Nullable
+        private Surface mSurface;
+        private volatile boolean mFirstFrameLatched = false;
+        private volatile boolean mFreed = false;
+        private volatile long mAttachStartUptimeMs = 0L;
+
+        OesVideoTile(@NonNull ImageTexture owner, @NonNull VideoAnimPlayerSession player, int logicalW, int logicalH) {
+            mOwner = owner;
+            mVideoPlayer = player;
+            mWidth = logicalW;
+            mHeight = logicalH;
+            mTextureWidth = Math.max(logicalW, player.getEncodedWidth());
+            mTextureHeight = Math.max(logicalH, player.getEncodedHeight());
+            encodedWidth = Math.max(1, player.getEncodedWidth());
+            encodedHeight = Math.max(1, player.getEncodedHeight());
+        }
+
+        boolean ensureBoundAndLatched(@NonNull GLCanvas canvas) {
+            synchronized (mOesLock) {
+                if (mFreed) {
+                    return false;
+                }
+                if (!isLoaded()) {
+                    mId = canvas.getGLId().generateTexture();
+                    canvas.setTextureParameters(this);
+                    setAssociatedCanvas(canvas);
+                    mState = STATE_LOADED;
+
+                    SurfaceTexture st = new SurfaceTexture(mId);
+                    st.setDefaultBufferSize(encodedWidth, encodedHeight);
+                    SurfaceTexture.OnFrameAvailableListener listener = surfaceTexture -> {
+                        mFrameAvailable.set(true);
+                        mOwner.onOesFrameAvailable();
+                    };
+                    if (sMainHandler != null) {
+                        st.setOnFrameAvailableListener(listener, sMainHandler);
+                    } else {
+                        st.setOnFrameAvailableListener(listener);
+                    }
+                    Surface surf = new Surface(st);
+                    mSurfaceTexture = st;
+                    mSurface = surf;
+                    mAttachStartUptimeMs = SystemClock.uptimeMillis();
+                    mVideoPlayer.attachOutputSurface(surf, () -> {
+                        mFrameAvailable.set(true);
+                        mOwner.onOesFrameAvailable();
+                    });
+                }
+
+                SurfaceTexture st = mSurfaceTexture;
+                if (st != null && mFrameAvailable.getAndSet(false)) {
+                    try {
+                        st.updateTexImage();
+                        st.getTransformMatrix(mStMatrix);
+                        mFirstFrameLatched = true;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return mFirstFrameLatched;
+            }
+        }
+
+        boolean hasPrimeTimedOut() {
+            long start = mAttachStartUptimeMs;
+            return start > 0L && (SystemClock.uptimeMillis() - start) >= PRIME_TIMEOUT_MS;
+        }
+
+        void computeDrawMatrix(float srcLeft, float srcTop, float srcRight, float srcBottom) {
+            Mp4AnimPlayer.computeOesSubRectMatrix(
+                    mStMatrix,
+                    srcLeft,
+                    srcTop,
+                    srcRight,
+                    srcBottom,
+                    encodedWidth,
+                    encodedHeight,
+                    mDrawMatrix
+            );
+        }
+
+        void setPlaying(boolean playing) {
+            if (!mFreed) {
+                mVideoPlayer.setPlaying(playing);
+            }
+        }
+
+        void free() {
+            Surface surf;
+            SurfaceTexture st;
+            synchronized (mOesLock) {
+                if (mFreed) {
+                    return;
+                }
+                mFreed = true;
+                surf = mSurface;
+                st = mSurfaceTexture;
+                mSurface = null;
+                mSurfaceTexture = null;
+            }
+            try {
+                mVideoPlayer.setPlaying(false);
+                mVideoPlayer.detachOutputSurface();
+            } catch (Throwable ignored) {
+            }
+            if (surf != null) {
+                try {
+                    surf.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (st != null) {
+                try {
+                    st.setOnFrameAvailableListener(null);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    st.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            super.recycle();
+        }
+
+        @Override
+        protected boolean onBind(GLCanvas canvas) {
+            return ensureBoundAndLatched(canvas);
+        }
+
+        @Override
+        protected int getTarget() {
+            return GLES11Ext.GL_TEXTURE_EXTERNAL_OES;
+        }
+
+        @Override
+        public boolean isOpaque() {
+            return true;
+        }
+
+        @Override
+        public void yield() {
+            // External OES SurfaceTexture must retain its texture ID while bound.
+        }
+    }
+
     private class AnimateRunnable implements Runnable {
 
         public void doRun() {
             boolean endedNaturally = false;
             try {
                 synchronized (mImage) {
-                    // Check released, image busy, Need release
-                    if (mReleased.get() || mImage.isImageRecycled() || mImageBusy || mNeedRelease.get()) {
-                        return;
+                    long waitEndMs = System.currentTimeMillis() + 20L;
+                    while (mImageBusy && !mReleased.get() && !mNeedRelease.get() && !mRecycled.get()) {
+                        long rem = waitEndMs - System.currentTimeMillis();
+                        if (rem <= 0L) {
+                            break;
+                        }
+                        try {
+                            mImage.wait(rem);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
                     }
-                    if (mNeedRelease.get() || !mImage.getAnimated()) {
+                    if (mReleased.get() || mRecycled.get() || mImage.isImageRecycled()
+                            || mImageBusy || mNeedRelease.get() || !mImage.getAnimated()) {
                         return;
                     }
                 }
 
-                if (mRequestAnimation.get()) {
+                if (mRequestAnimation.getAndSet(false)) {
                     mRunning.lazySet(true);
                 }
 
                 if (mImage.hasNativeAnimPlayer()) {
                     long initialDelayMs;
                     synchronized (mImage) {
-                        if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                        if (mReleased.get() || mRecycled.get() || mImage.isImageRecycled() || mImageBusy
                                 || mNeedRelease.get() || !mRunning.get()) {
                             return;
                         }
                         mImageBusy = true;
                         mImage.start();
-                        initialDelayMs = Math.max(16L, mImage.getDelay());
+                        initialDelayMs = Math.max(MIN_ANIM_FRAME_DELAY_MS, mImage.getDelay());
                         mImageBusy = false;
+                        mImage.notifyAll();
                     }
 
                     long nextDeadlineNs = System.nanoTime() + initialDelayMs * 1_000_000L;
                     for (; ; ) {
                         synchronized (mImage) {
-                            if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                            if (mReleased.get() || mRecycled.get() || mImage.isImageRecycled() || mImageBusy
                                     || mNeedRelease.get() || !mRunning.get()) {
                                 return;
                             }
                             mImageBusy = true;
                         }
 
+                        long behindMs = Math.max(0L, (System.nanoTime() - nextDeadlineNs) / 1_000_000L);
+                        int lagMs = (int) Math.min(behindMs, MAX_ANIM_SKIP_LAG_MS);
                         int nextDelayMs;
                         try {
-                            nextDelayMs = mImage.prepareNextAnimFrame();
+                            nextDelayMs = mImage.prepareNextAnimFrame(lagMs);
                         } finally {
                             synchronized (mImage) {
                                 mImageBusy = false;
+                                mImage.notifyAll();
                             }
                         }
 
@@ -1460,12 +1829,14 @@ public class ImageTexture implements Texture, Animatable {
                             try {
                                 Thread.sleep(Math.min(remainMs, 50L));
                             } catch (InterruptedException e) {
-                                // Ignore
+                                if (!mRunning.get() || mNeedRelease.get() || mRecycled.get() || mReleased.get()) {
+                                    return;
+                                }
                             }
                         }
 
                         synchronized (mImage) {
-                            if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                            if (mReleased.get() || mRecycled.get() || mImage.isImageRecycled() || mImageBusy
                                     || mNeedRelease.get() || !mRunning.get()) {
                                 return;
                             }
@@ -1478,6 +1849,7 @@ public class ImageTexture implements Texture, Animatable {
                         } finally {
                             synchronized (mImage) {
                                 mImageBusy = false;
+                                mImage.notifyAll();
                             }
                         }
 
@@ -1487,10 +1859,10 @@ public class ImageTexture implements Texture, Animatable {
                         }
 
                         long nowNs = System.nanoTime();
-                        long stepNs = Math.max(16L, nextDelayMs) * 1_000_000L;
+                        long stepNs = Math.max(MIN_ANIM_FRAME_DELAY_MS, (long) nextDelayMs) * 1_000_000L;
                         nextDeadlineNs += stepNs;
-                        if (nextDeadlineNs < nowNs - stepNs) {
-                            nextDeadlineNs = nowNs + stepNs;
+                        if (nextDeadlineNs < nowNs - STALL_REANCHOR_NS) {
+                            nextDeadlineNs = nowNs;
                         }
                     }
                 } else {
@@ -1499,7 +1871,7 @@ public class ImageTexture implements Texture, Animatable {
 
                     for (; ; ) {
                         synchronized (mImage) {
-                            if (mReleased.get() || mImage.isImageRecycled() || mImageBusy
+                            if (mReleased.get() || mRecycled.get() || mImage.isImageRecycled() || mImageBusy
                                     || mNeedRelease.get() || !mRunning.get()) {
                                 return;
                             }
@@ -1507,25 +1879,28 @@ public class ImageTexture implements Texture, Animatable {
                         }
 
                         mImage.start();
-                        long delay = mImage.getDelay();
+                        long delay = Math.max(MIN_ANIM_FRAME_DELAY_MS, mImage.getDelay());
                         long time = System.nanoTime();
                         if (-1L != lastDelay) {
                             delay -= (time - lastTime) / 1000000 - lastDelay;
                         }
                         lastTime = time;
-                        lastDelay = delay;
+                        lastDelay = Math.max(0L, delay);
                         mFrameDirty.lazySet(true);
                         invalidateSelf();
 
                         synchronized (mImage) {
                             mImageBusy = false;
+                            mImage.notifyAll();
                         }
 
                         if (delay > 0) {
                             try {
                                 Thread.sleep(delay);
                             } catch (InterruptedException e) {
-                                // Ignore
+                                if (!mRunning.get() || mNeedRelease.get() || mRecycled.get() || mReleased.get()) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1534,8 +1909,10 @@ public class ImageTexture implements Texture, Animatable {
                 synchronized (mImage) {
                     if (mAnimateRunnable == this) {
                         mAnimateRunnable = null;
-                        if (!endedNaturally && mRunning.get() && !mReleased.get()
-                                && !mNeedRelease.get() && !mImage.isImageRecycled()) {
+                        boolean wantRestart = (mRunning.get() || mRequestAnimation.getAndSet(false));
+                        if (!endedNaturally && wantRestart && !mReleased.get()
+                                && !mNeedRelease.get() && !mRecycled.get() && !mImage.isImageRecycled()) {
+                            mRunning.lazySet(true);
                             Runnable relaunch = new AnimateRunnable();
                             mAnimateRunnable = relaunch;
                             sThreadExecutor.execute(relaunch);
@@ -1547,7 +1924,14 @@ public class ImageTexture implements Texture, Animatable {
 
         @Override
         public void run() {
-            doRun();
+            mAnimateThread = Thread.currentThread();
+            try {
+                doRun();
+            } finally {
+                if (mAnimateThread == Thread.currentThread()) {
+                    mAnimateThread = null;
+                }
+            }
 
             while (mNeedRelease.get()) {
                 // Obtain
@@ -1573,6 +1957,7 @@ public class ImageTexture implements Texture, Animatable {
                 synchronized (mImage) {
                     // Release image
                     mImageBusy = false;
+                    mImage.notifyAll();
                 }
             }
         }

@@ -342,4 +342,206 @@ class ImageLifecycleTest {
             texture.recycle()
         }
     }
+
+    @Test
+    fun highFrameRatePlayerPreservesSub10msTimingSkipsOverdueFramesOnPtsAndWakesImmediatelyOnRecycle() {
+        // 1) Verify Nyako 24fps (139 frames @ 42/41ms = 5792ms) overdue PTS skip preserves exact 5792ms total timeline
+        val nyakoFrames = List(139) { idx ->
+            val dur = if (idx % 3 == 2) 41 else 42
+            IntArray(4) { (0xFF000000.toInt() or (idx * 1733)) } to dur
+        }
+        val expectedTotalMs = nyakoFrames.sumOf { it.second }
+        assertEquals(5792, expectedTotalMs)
+
+        val ptsPlayer = NativeAnimBridge.InMemoryAnimPlayerSession(
+            width = 2,
+            height = 2,
+            loopCount = 1,
+            isOpaque = true,
+            frames = nyakoFrames,
+        )
+        var accumulatedPtsMs = ptsPlayer.currentDelayMs
+        assertEquals(42, accumulatedPtsMs)
+        var decodeCalls = 1
+        while (true) {
+            // Simulate heavy 4K decode lag (85ms behind PTS every iteration -> skips ~2 expired frames per step)
+            val stepMs = ptsPlayer.prepareNextFrame(lagMs = 85)
+            if (stepMs < 0) break
+            assertTrue(ptsPlayer.publishFrame())
+            accumulatedPtsMs += stepMs
+            decodeCalls++
+        }
+        ptsPlayer.close()
+        assertEquals("PTS overdue frame-skip must preserve exact total clip duration", expectedTotalMs, accumulatedPtsMs)
+        assertTrue("Overdue PTS skip must reduce decoded frame count under heavy load ($decodeCalls < 80)", decodeCalls < 80)
+
+        // 2) Verify 100fps (10ms) & 120fps (8ms) high-FPS playback in ImageTexture without 100ms clamping or 16ms ceiling
+        val highFpsFrames = List(8) { idx ->
+            IntArray(4) { (0xFF102030.toInt() + idx * 17) } to (if (idx % 2 == 0) 8 else 10)
+        }
+        val fastPlayer = NativeAnimBridge.InMemoryAnimPlayerSession(
+            width = 2,
+            height = 2,
+            loopCount = 1,
+            isOpaque = true,
+            frames = highFpsFrames,
+        )
+        assertEquals("8ms (120fps) frame delay must not be clamped to 100ms", 8, fastPlayer.currentDelayMs)
+        val fastImg = Image.createFromAnimPlayerForTest(fastPlayer)
+        val fastWrapper = ImageWrapper(fastImg, "animejanai_ultracompact", 2)
+        assertTrue(fastWrapper.obtain())
+        val fastTex = ImageTexture(fastWrapper)
+        val tStart = System.nanoTime()
+        fastTex.start()
+        val waitDeadline = System.currentTimeMillis() + 650L
+        while (fastTex.isRunning && System.currentTimeMillis() < waitDeadline) {
+            Thread.sleep(5L)
+        }
+        val elapsedMs = (System.nanoTime() - tStart) / 1_000_000L
+        assertFalse("8-frame 8/10ms animation (~72ms nominal) must finish promptly (<600ms vs old 800ms+)", fastTex.isRunning)
+        assertTrue("Elapsed=$elapsedMs ms should be well below old 100ms*8=800ms clamp", elapsedMs < 600L)
+        fastTex.recycle()
+
+        // 3) Verify recycle() interrupts a long-sleeping animation thread immediately (<80ms instead of stalling)
+        val slowPlayer = NativeAnimBridge.InMemoryAnimPlayerSession(
+            width = 2,
+            height = 2,
+            loopCount = 0,
+            isOpaque = true,
+            frames = listOf(IntArray(4) { -1 } to 5000, IntArray(4) { -2 } to 5000),
+        )
+        val slowReleased = AtomicInteger(0)
+        val slowImg = Image.createFromAnimPlayerForTest(slowPlayer) { slowReleased.incrementAndGet() }
+        val slowWrapper = ImageWrapper(slowImg)
+        assertTrue(slowWrapper.obtain())
+        val slowTex = ImageTexture(slowWrapper)
+        slowTex.start()
+        Thread.sleep(25L)
+        val r0 = System.nanoTime()
+        slowTex.recycle()
+        val recycleWait = System.currentTimeMillis() + 200L
+        while (slowReleased.get() == 0 && System.currentTimeMillis() < recycleWait) {
+            Thread.sleep(2L)
+        }
+        val recycleElapsedMs = (System.nanoTime() - r0) / 1_000_000L
+        assertEquals(1, slowReleased.get())
+        assertTrue(slowPlayer.closed)
+        assertTrue("recycle() must wake and release sleeping player promptly ($recycleElapsedMs ms)", recycleElapsedMs < 150L)
+    }
+
+    @Test
+    fun oesVideoTileMatrixCropsOdd3xPaddingAndHardwareStrideAndVideoSessionLifecycleMatchesStartStopRecycle() {
+        // 1) Verify OES UV matrix math for 3x odd logical 999x1503 inside encoded 1000x1504 inside HW buffer 1024x1536
+        val hwAllocW = 1024f
+        val hwAllocH = 1536f
+        val encW = 1000
+        val encH = 1504
+        // Android SurfaceTexture transform matrix mapping bottom-up GL [0..1] to top-down GraphicBuffer crop [0..encW/hwW, 0..encH/hwH]
+        val stMatrix = floatArrayOf(
+            encW / hwAllocW, 0f, 0f, 0f,
+            0f, -(encH / hwAllocH), 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, encH / hwAllocH, 0f, 1f,
+        )
+        val outMat = FloatArray(16)
+        Mp4AnimPlayer.computeOesSubRectMatrix(
+            stMatrix = stMatrix,
+            srcLeft = 0f,
+            srcTop = 0f,
+            srcRight = 999f,
+            srcBottom = 1503f,
+            encodedWidth = encW,
+            encodedHeight = encH,
+            outMatrix = outMat,
+        )
+
+        fun evalUv(px: Float, py: Float): Pair<Float, Float> {
+            val u = outMat[0] * px + outMat[4] * py + outMat[12]
+            val v = outMat[1] * px + outMat[5] * py + outMat[13]
+            return u to v
+        }
+
+        // Top-left (0, 0) -> exact pixel (0, 0) (not upside down!)
+        val (uTL, vTL) = evalUv(0f, 0f)
+        assertEquals(0f, uTL, 1e-6f)
+        assertEquals(0f, vTL, 1e-6f)
+
+        // Bottom-right (1, 1) -> exact logical pixel (999/1024, 1503/1536), stripping both 1px odd pad and HW stride pad!
+        val (uBR, vBR) = evalUv(1f, 1f)
+        assertEquals(999f / hwAllocW, uBR, 1e-6f)
+        assertEquals(1503f / hwAllocH, vBR, 1e-6f)
+
+        // Zoomed sub-rect [200..600, 300..900] -> exact buffer texels
+        Mp4AnimPlayer.computeOesSubRectMatrix(
+            stMatrix = stMatrix,
+            srcLeft = 200f,
+            srcTop = 300f,
+            srcRight = 600f,
+            srcBottom = 900f,
+            encodedWidth = encW,
+            encodedHeight = encH,
+            outMatrix = outMat,
+        )
+        val (subTLU, subTLV) = evalUv(0f, 0f)
+        val (subBRU, subBRV) = evalUv(1f, 1f)
+        assertEquals(200f / hwAllocW, subTLU, 1e-6f)
+        assertEquals(300f / hwAllocH, subTLV, 1e-6f)
+        assertEquals(600f / hwAllocW, subBRU, 1e-6f)
+        assertEquals(900f / hwAllocH, subBRV, 1e-6f)
+
+        // 2) Verify VideoAnimPlayerSession + Image + ImageWrapper + ImageTexture OesVideoTile lifecycle
+        var playingState = false
+        var detachedCount = 0
+        var closedCount = 0
+        val fakeVideoPlayer = object : VideoAnimPlayerSession {
+            override val width: Int = 999
+            override val height: Int = 1503
+            override val encodedWidth: Int = 1000
+            override val encodedHeight: Int = 1504
+            override val frameCount: Int = 139
+            override val loopCount: Int = 0
+            override fun attachOutputSurface(surface: android.view.Surface, onFrameRendered: Runnable?) {}
+            override fun detachOutputSurface() {
+                detachedCount++
+            }
+            override fun setPlaying(playing: Boolean) {
+                playingState = playing
+            }
+            override fun close() {
+                closedCount++
+            }
+        }
+
+        val releasedCallbacks = AtomicInteger(0)
+        val vidImg = Image.createFromVideoPlayerForTest(fakeVideoPlayer) {
+            releasedCallbacks.incrementAndGet()
+        }
+        val vidWrapper = ImageWrapper(vidImg, "animejanai_ultracompact", 3)
+        assertTrue(vidWrapper.animated)
+        assertTrue(vidWrapper.hasVideoAnimPlayer())
+        assertFalse(vidWrapper.hasNativeAnimPlayer())
+        assertEquals(999, vidWrapper.width)
+        assertEquals(1503, vidWrapper.height)
+        assertTrue(vidWrapper.obtain())
+
+        val vidTexture = ImageTexture(vidWrapper)
+        assertTrue(vidTexture.hasOesVideoTileForTest())
+        assertEquals(1, vidTexture.tileCountForTest)
+        assertFalse("OES texture must wait for Frame 0 latch before reporting ready", vidTexture.isReady)
+
+        vidTexture.start()
+        assertTrue(vidTexture.isRunning)
+        assertTrue(playingState)
+
+        vidTexture.stop()
+        assertFalse(vidTexture.isRunning)
+        assertFalse(playingState)
+
+        vidTexture.recycle()
+        assertTrue(vidTexture.isRecycled)
+        assertTrue(vidWrapper.isRecycled)
+        assertEquals(1, detachedCount)
+        assertEquals(1, closedCount)
+        assertEquals(1, releasedCallbacks.get())
+    }
 }

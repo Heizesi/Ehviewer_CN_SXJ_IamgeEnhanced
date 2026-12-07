@@ -310,6 +310,13 @@
 
             </LinearLayout>
 
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/image_enhance_frame_interpolation"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/gallery_menu_image_enhance_frame_interp"
+                android:textColor="?android:attr/textColorPrimary" />
+
         </LinearLayout>
 
         <androidx.appcompat.widget.SwitchCompat

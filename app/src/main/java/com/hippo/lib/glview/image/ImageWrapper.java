@@ -23,6 +23,7 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import com.hippo.ehviewer.enhance.VideoAnimPlayerSession;
 import com.hippo.lib.image.Image;
 import com.hippo.lib.image.Image1;
 
@@ -220,6 +221,7 @@ public class ImageWrapper {
     @Nullable
     private final String mEnhancedModelId;
     private final int mEnhancedScale;
+    private final boolean mEnhancedFrameInterpolation;
     private final Rect mCut;
     private int mReferences;
 
@@ -229,7 +231,7 @@ public class ImageWrapper {
      * @param image the image should not be obtained or recycled.
      */
     public ImageWrapper(@NonNull Image image) {
-        this(image, null, 1);
+        this(image, null, 1, false);
     }
 
     /**
@@ -239,16 +241,28 @@ public class ImageWrapper {
      * @param enhancedModelId ID of the model that produced this image, or {@code null} for original.
      */
     public ImageWrapper(@NonNull Image image, @Nullable String enhancedModelId) {
-        this(image, enhancedModelId, enhancedModelId != null ? com.hippo.ehviewer.enhance.EnhanceConfig.FIXED_SCALE : 1);
+        this(image, enhancedModelId, enhancedModelId != null ? com.hippo.ehviewer.enhance.EnhanceConfig.FIXED_SCALE : 1, false);
     }
 
     /**
      * Create ImageWrapper with enhancement provenance metadata and explicit scale factor.
      */
     public ImageWrapper(@NonNull Image image, @Nullable String enhancedModelId, int enhancedScale) {
+        this(image, enhancedModelId, enhancedScale, false);
+    }
+
+    /**
+     * Create ImageWrapper with enhancement provenance metadata, explicit scale factor, and VFI state.
+     */
+    public ImageWrapper(
+            @NonNull Image image,
+            @Nullable String enhancedModelId,
+            int enhancedScale,
+            boolean enhancedFrameInterpolation) {
         mImage = image;
         mEnhancedModelId = enhancedModelId;
         mEnhancedScale = enhancedModelId != null ? Math.max(2, enhancedScale) : 1;
+        mEnhancedFrameInterpolation = enhancedModelId != null && enhancedFrameInterpolation;
         mCut = new Rect(0, 0, image.getWidth(), image.getHeight());
     }
 
@@ -259,6 +273,10 @@ public class ImageWrapper {
 
     public int getEnhancedScale() {
         return mEnhancedScale;
+    }
+
+    public boolean isEnhancedFrameInterpolation() {
+        return mEnhancedFrameInterpolation;
     }
 
     public boolean isEnhanced() {
@@ -340,8 +358,29 @@ public class ImageWrapper {
         return mImage.getHasNativeAnimPlayer();
     }
 
+    public boolean hasVideoAnimPlayer() {
+        return mImage.getHasVideoAnimPlayer();
+    }
+
+    @Nullable
+    public VideoAnimPlayerSession getVideoAnimPlayer() {
+        return mImage.getVideoAnimPlayer();
+    }
+
+    public int getCutLeft() {
+        return mCut.left;
+    }
+
+    public int getCutTop() {
+        return mCut.top;
+    }
+
     public int prepareNextAnimFrame() {
         return mImage.prepareNextAnimFrame();
+    }
+
+    public int prepareNextAnimFrame(int lagMs) {
+        return mImage.prepareNextAnimFrame(lagMs);
     }
 
     public boolean publishAnimFrame() {

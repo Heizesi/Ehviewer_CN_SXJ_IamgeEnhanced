@@ -45,6 +45,7 @@ import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.enhance.offline.OfflineEnhanceManager
 import com.hippo.ehviewer.enhance.offline.OfflineEnhanceRecord
+import com.hippo.ehviewer.gallery.DirGalleryProvider
 import com.hippo.ehviewer.gallery.GalleryProvider2
 import com.hippo.ehviewer.ui.GalleryActivity
 import com.hippo.ehviewer.ui.scene.ToolbarScene
@@ -393,7 +394,7 @@ class OfflineEnhanceScene : ToolbarScene(),
             if (!dir.isDirectory) return false
             val files = dir.listFiles { _, name ->
                 val lower = name.lowercase(Locale.US)
-                GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS.any { ext -> lower.endsWith(ext) }
+                DirGalleryProvider.SUPPORT_LOCAL_READER_EXTENSIONS.any { ext -> lower.endsWith(ext) }
             }
             !files.isNullOrEmpty()
         } catch (_: Throwable) {

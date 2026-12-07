@@ -25,6 +25,7 @@ import androidx.annotation.Nullable;
 import com.hippo.ehviewer.GetText;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.enhance.AnimatedImageDetector;
+import com.hippo.ehviewer.enhance.AnimatedStreamProbe;
 import com.hippo.ehviewer.enhance.offline.OfflineEnhanceRecord;
 import com.hippo.ehviewer.enhance.offline.PageEnhanceMeta;
 import com.hippo.lib.glgallery.GalleryPageView;
@@ -53,6 +54,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
+
+    public static final String[] SUPPORT_LOCAL_READER_EXTENSIONS = {
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".gif",
+            ".webp",
+            ".mp4"
+    };
 
     private static final String TAG = DirGalleryProvider.class.getSimpleName();
     private static final AtomicInteger sIdGenerator = new AtomicInteger();
@@ -283,21 +293,11 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
                 is = pageFile.openInputStream();
 
                 if (pageMeta != null && pageMeta.getEnhanced()) {
-                    byte[] bytes = readAllStreamBytes(is);
-                    Image enhancedImage = null;
-                    if (AnimatedImageDetector.isAnimatedGifOrWebp(bytes)) {
-                        enhancedImage = Image.Companion.decodeAnimatedPreScaled(bytes);
+                    Image enhancedImage;
+                    if (is instanceof FileInputStream) {
+                        enhancedImage = decodePreEnhancedFileStream((FileInputStream) is);
                     } else {
-                        BitmapFactory.Options opts = new BitmapFactory.Options();
-                        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                        opts.inScaled = false;
-                        Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
-                        if (bmp != null) {
-                            enhancedImage = Image.Companion.create(bmp);
-                            if (enhancedImage == null && !bmp.isRecycled()) {
-                                bmp.recycle();
-                            }
-                        }
+                        enhancedImage = decodePreEnhancedNonFileStream(is);
                     }
                     mDecodingIndex.lazySet(GalleryPageView.INVALID_INDEX);
                     if (enhancedImage != null) {
@@ -334,14 +334,45 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         Log.i(TAG, "ImageDecoder end");
     }
 
-    private static byte[] readAllStreamBytes(@NonNull InputStream is) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
-        byte[] buf = new byte[16 * 1024];
-        int read;
-        while ((read = is.read(buf)) > 0) {
-            baos.write(buf, 0, read);
+    @Nullable
+    private static Image decodePreEnhancedFileStream(@NonNull FileInputStream fis) throws IOException {
+        AnimatedStreamProbe probe = AnimatedImageDetector.inspectAnimatedStream(fis);
+        if (probe != null && probe.getAnimatedOrVideo()) {
+            return Image.Companion.decodeAnimatedPreScaled(fis);
         }
-        return baos.toByteArray();
+        fis.getChannel().position(0L);
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        opts.inScaled = false;
+        Bitmap bmp = BitmapFactory.decodeStream(fis, null, opts);
+        if (bmp == null) {
+            return null;
+        }
+        Image enhancedImage = Image.Companion.create(bmp);
+        if (enhancedImage == null && !bmp.isRecycled()) {
+            bmp.recycle();
+        }
+        return enhancedImage;
+    }
+
+    @Nullable
+    private static Image decodePreEnhancedNonFileStream(@NonNull InputStream is) throws IOException {
+        File tmp = File.createTempFile("eh_dir_enh_", ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[32 * 1024];
+                int read;
+                while ((read = is.read(buf)) > 0) {
+                    fos.write(buf, 0, read);
+                }
+            }
+            try (FileInputStream fis = new FileInputStream(tmp)) {
+                return decodePreEnhancedFileStream(fis);
+            }
+        } finally {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
     }
 
     @Nullable
@@ -364,7 +395,7 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
     }
 
     private static FilenameFilter imageFilter =
-        (dir, name) -> StringUtils.endsWith(name.toLowerCase(), SUPPORT_IMAGE_EXTENSIONS);
+        (dir, name) -> StringUtils.endsWith(name.toLowerCase(), SUPPORT_LOCAL_READER_EXTENSIONS);
 
     private static Comparator<UniFile> naturalComparator = new Comparator<UniFile>() {
         private NaturalComparator comparator = new NaturalComparator();

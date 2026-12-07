@@ -54,14 +54,15 @@ data class PageEnhanceMeta(
     val enhanced: Boolean,
 )
 
-data class EnhanceMetaSnapshot(
+data class EnhanceMetaSnapshot @JvmOverloads constructor(
     val scaleMode: String,
     val staticModelId: String,
     val animatedModelId: String,
     val pages: Map<String, PageEnhanceMeta>,
+    val frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
 )
 
-data class OfflineEnhanceRecord(
+data class OfflineEnhanceRecord @JvmOverloads constructor(
     val gid: Long,
     val token: String = "",
     val title: String = "",
@@ -81,6 +82,7 @@ data class OfflineEnhanceRecord(
     val errorMessage: String = "",
     val createdTime: Long = 0L,
     val updatedTime: Long = 0L,
+    val frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
 ) {
     fun suitableTitle(): String {
         val g = toGalleryInfo()
@@ -116,6 +118,7 @@ data class OfflineEnhanceRecord(
         put("scaleMode", scaleMode)
         put("staticModelId", staticModelId)
         put("animatedModelId", animatedModelId)
+        put("frameInterpolation", frameInterpolation)
         put("outputDirUri", outputDirUri)
         put("totalPages", totalPages)
         put("completedPages", completedPages)
@@ -129,12 +132,14 @@ data class OfflineEnhanceRecord(
         const val META_FILENAME = "enhance_meta.json"
 
         @JvmStatic
+        @JvmOverloads
         fun fromDownloadInfo(
             info: DownloadInfo,
             scaleMode: String,
             staticModelId: String,
             animatedModelId: String,
             nowMs: Long = System.currentTimeMillis(),
+            frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
         ): OfflineEnhanceRecord {
             return OfflineEnhanceRecord(
                 gid = info.gid,
@@ -156,6 +161,7 @@ data class OfflineEnhanceRecord(
                 errorMessage = "",
                 createdTime = nowMs,
                 updatedTime = nowMs,
+                frameInterpolation = frameInterpolation,
             )
         }
 
@@ -163,6 +169,11 @@ data class OfflineEnhanceRecord(
         fun fromJsonObject(obj: JSONObject): OfflineEnhanceRecord? {
             if (!obj.containsKey("gid")) return null
             val gid = obj.getLongValue("gid")
+            val frameInterp = if (obj.containsKey("frameInterpolation")) {
+                obj.getBooleanValue("frameInterpolation")
+            } else {
+                EnhanceConfig.DEFAULT_FRAME_INTERPOLATION
+            }
             return OfflineEnhanceRecord(
                 gid = gid,
                 token = obj.getString("token").orEmpty(),
@@ -183,6 +194,7 @@ data class OfflineEnhanceRecord(
                 errorMessage = obj.getString("errorMessage").orEmpty(),
                 createdTime = obj.getLongValue("createdTime"),
                 updatedTime = obj.getLongValue("updatedTime"),
+                frameInterpolation = frameInterp,
             )
         }
 
@@ -198,6 +210,7 @@ data class OfflineEnhanceRecord(
             root["scaleMode"] = record.scaleMode
             root["staticModelId"] = record.staticModelId
             root["animatedModelId"] = record.animatedModelId
+            root["frameInterpolation"] = record.frameInterpolation
             val arr = JSONArray()
             for (p in pages) {
                 val obj = JSONObject()
@@ -239,6 +252,11 @@ data class OfflineEnhanceRecord(
                 val scaleMode = EnhanceConfig.normalizeScaleMode(root.getString("scaleMode"))
                 val staticModelId = root.getString("staticModelId").orEmpty()
                 val animatedModelId = root.getString("animatedModelId").orEmpty()
+                val frameInterpolation = if (root.containsKey("frameInterpolation")) {
+                    root.getBooleanValue("frameInterpolation")
+                } else {
+                    EnhanceConfig.DEFAULT_FRAME_INTERPOLATION
+                }
                 val arr = root.getJSONArray("pages")
                 val result = LinkedHashMap<String, PageEnhanceMeta>(arr?.size ?: 0)
                 if (arr != null) {
@@ -256,6 +274,7 @@ data class OfflineEnhanceRecord(
                     staticModelId = staticModelId,
                     animatedModelId = animatedModelId,
                     pages = result,
+                    frameInterpolation = frameInterpolation,
                 )
             } catch (_: Throwable) {
                 null
