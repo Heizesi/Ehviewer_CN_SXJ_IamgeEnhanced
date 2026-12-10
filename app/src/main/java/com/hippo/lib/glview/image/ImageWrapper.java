@@ -367,6 +367,14 @@ public class ImageWrapper {
         return mImage.getVideoAnimPlayer();
     }
 
+    public boolean canUseDirectFullTextureUpload() {
+        return mImage.canUseDirectFullTextureUpload()
+                && mCut.left == 0
+                && mCut.top == 0
+                && mCut.right == mImage.getWidth()
+                && mCut.bottom == mImage.getHeight();
+    }
+
     public int getCutLeft() {
         return mCut.left;
     }

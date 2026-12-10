@@ -711,6 +711,7 @@ public class ImageTexture implements Texture, Animatable {
     private static final int TILE_LARGE = 1;
     private static final int TILE_FULL = 2;
     private static volatile int sMaxGlTextureSize = 4096;
+    private static final int MAX_STATIC_FULL_TEX_SIZE = 4096;
     private static final int SMALL_CONTENT_SIZE = 254;
     private static final int SMALL_BORDER_SIZE = 1;
     private static final int SMALL_TILE_SIZE = SMALL_CONTENT_SIZE + 2 * SMALL_BORDER_SIZE;
@@ -790,7 +791,8 @@ public class ImageTexture implements Texture, Animatable {
         }
         mOesTile = null;
 
-        if (image.hasNativeAnimPlayer() && sMaxGlTextureSize <= 4096) {
+        boolean directStaticFull = image.canUseDirectFullTextureUpload();
+        if ((image.hasNativeAnimPlayer() || directStaticFull) && sMaxGlTextureSize <= 4096) {
             try {
                 int[] maxTex = new int[1];
                 GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0);
@@ -800,8 +802,12 @@ public class ImageTexture implements Texture, Animatable {
         }
         ArrayList<Tile> list = new ArrayList<>();
 
-        if (image.hasNativeAnimPlayer() && width > 0 && height > 0
-                && width <= sMaxGlTextureSize && height <= sMaxGlTextureSize) {
+        int maxStaticTex = Math.min(sMaxGlTextureSize, MAX_STATIC_FULL_TEX_SIZE);
+        boolean useFullTile = width > 0 && height > 0 && (
+                (image.hasNativeAnimPlayer() && width <= sMaxGlTextureSize && height <= sMaxGlTextureSize)
+                || (directStaticFull && width <= maxStaticTex && height <= maxStaticTex)
+        );
+        if (useFullTile) {
             Tile fullTile = new Tile();
             fullTile.offsetX = 0;
             fullTile.offsetY = 0;

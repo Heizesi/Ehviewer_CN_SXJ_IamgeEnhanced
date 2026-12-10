@@ -103,6 +103,28 @@ class EnhanceDiskCache @JvmOverloads constructor(
             return false
         }
 
+        if (compressFormatOverride == null &&
+            bitmap.config == Bitmap.Config.ARGB_8888 &&
+            NativeAnimBridge.isAvailable()
+        ) {
+            val nativeBytes = try {
+                NativeAnimBridge.nativeEncodeStaticWebp(
+                    bitmap = bitmap,
+                    quality = WEBP_QUALITY,
+                    method = 1,
+                    threadLevel = 1,
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (nativeBytes != null && nativeBytes.isNotEmpty()) {
+                return diskCache.put(
+                    entryKey(galleryKey, index, modelId, scale),
+                    ByteArrayInputStream(nativeBytes),
+                )
+            }
+        }
+
         val format = compressFormatOverride ?: resolveCompressFormat()
         val quality = if (format == Bitmap.CompressFormat.PNG) 100 else WEBP_QUALITY
         val baos = ByteArrayOutputStream(256 * 1024)

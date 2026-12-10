@@ -544,4 +544,93 @@ class ImageLifecycleTest {
         assertEquals(1, closedCount)
         assertEquals(1, releasedCallbacks.get())
     }
+
+    @Test
+    fun enhanceBitmapPoolReuseEvictionAndImageRecycleReturn() {
+        // Budget = 128 KB: fits two 128x128 (64 KB each) bitmaps, evicts LRU on third.
+        val pool = EnhanceBitmapPool(maxBytes = 128L * 1024L, maxEntries = 2)
+        val b1 = pool.acquire(128, 128)
+        val b2 = pool.acquire(128, 128)
+        assertEquals(0 to 2, pool.stats())
+
+        // Immutable bitmap must be rejected and recycled rather than pooled.
+        val immut = b1.copy(Bitmap.Config.ARGB_8888, false)
+        assertFalse(pool.release(immut))
+        assertTrue(immut.isRecycled)
+
+        // Oversized bitmap (> maxBytes) must be rejected and recycled.
+        val huge = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        assertFalse(pool.release(huge))
+        assertTrue(huge.isRecycled)
+
+        // Returning b1 through Image.create(..., bitmapRecycler) keeps b1 alive in pool and returns exact same instance.
+        val returnedCount = AtomicInteger(0)
+        val img = Image.createPooled(b1) { bmp ->
+            returnedCount.incrementAndGet()
+            pool.release(bmp)
+        }!!
+        assertTrue(img.obtain())
+        img.release()
+        img.recycle() // idempotent second call must NOT double-return
+        assertEquals(1, returnedCount.get())
+        assertFalse(b1.isRecycled)
+        assertEquals(1, pool.currentCountForTest())
+
+        val reused = pool.acquire(128, 128)
+        assertTrue(reused === b1)
+        assertEquals(1 to 2, pool.stats())
+
+        // Release b1, b2, and a third 64x64 -> LRU b1 evicted & recycled, budget stays <= 128 KB.
+        assertTrue(pool.release(reused))
+        assertTrue(pool.release(b2))
+        val b3 = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        assertTrue(pool.release(b3))
+        assertTrue(reused.isRecycled)
+        assertFalse(b2.isRecycled)
+        assertFalse(b3.isRecycled)
+        assertEquals(2, pool.currentCountForTest())
+
+        pool.clear()
+        assertTrue(b2.isRecycled)
+        assertTrue(b3.isRecycled)
+        assertEquals(0, pool.currentCountForTest())
+        assertEquals(0L, pool.currentBytesForTest())
+        pool.close()
+    }
+
+    @Test
+    fun staticRgbaImageTextureUsesSingleFullTileUnlessCroppedOrOversized() {
+        ImageTexture.updateMaxGlTextureSize(16384)
+
+        // 1) Normal static ARGB_8888 bitmap (1920x2816 <= 4096) -> 1 single TILE_FULL
+        val fullBmp = Bitmap.createBitmap(1920, 2816, Bitmap.Config.ARGB_8888)
+        val fullImg = Image.create(fullBmp)!!
+        val fullWrapper = ImageWrapper(fullImg, "animevideo_v3", 4)
+        assertTrue(fullWrapper.canUseDirectFullTextureUpload())
+        assertTrue(fullWrapper.obtain())
+        val fullTex = ImageTexture(fullWrapper)
+        assertEquals(1, fullTex.tileCountForTest)
+        fullTex.recycle()
+        assertTrue(fullWrapper.isRecycled)
+
+        // 2) Cropped double-page spread (setCutRect) -> falls back cleanly to multi-tile
+        val spreadBmp = Bitmap.createBitmap(1200, 800, Bitmap.Config.ARGB_8888)
+        val spreadImg = Image.create(spreadBmp)!!
+        val spreadWrapper = ImageWrapper(spreadImg)
+        spreadWrapper.setCutRect(0, 0, 600, 800)
+        assertFalse(spreadWrapper.canUseDirectFullTextureUpload())
+        assertTrue(spreadWrapper.obtain())
+        val spreadTex = ImageTexture(spreadWrapper)
+        assertTrue("Cropped spread must use tiled upload", spreadTex.tileCountForTest > 1)
+        spreadTex.recycle()
+
+        // 3) Tall webtoon (> 4096px) -> falls back cleanly to multi-tile
+        val tallBmp = Bitmap.createBitmap(64, 4600, Bitmap.Config.ARGB_8888)
+        val tallImg = Image.create(tallBmp)!!
+        val tallWrapper = ImageWrapper(tallImg)
+        assertTrue(tallWrapper.obtain())
+        val tallTex = ImageTexture(tallWrapper)
+        assertTrue("Tall webtoon (>4096) must use tiled upload", tallTex.tileCountForTest > 1)
+        tallTex.recycle()
+    }
 }

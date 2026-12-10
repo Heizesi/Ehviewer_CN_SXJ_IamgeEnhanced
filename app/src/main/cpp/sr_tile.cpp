@@ -34,10 +34,20 @@
 
 #define LOG_TAG "SrTileBridge"
 #include "ehviewer.h"
+#include "sr_tile_internal.h"
 
 namespace {
 
 constexpr float kInv255 = 1.0f / 255.0f;
+
+using sr_tile::kBufFmtNchwFp32;
+using sr_tile::kBufFmtNchwFp16;
+using sr_tile::kBufFmtNhwcFp16;
+using sr_tile::kBufFmtNhwcUint8;
+using sr_tile::kBufFmtNhwcFp32;
+using sr_tile::kBufFmtNchwUint8;
+using sr_tile::bufferFormatElemBytes;
+using sr_tile::isValidBufferFormat;
 
 struct SrStripContext {
     int maxOutputWidth = 0;
@@ -49,6 +59,7 @@ struct SrStripContext {
     std::vector<float> prevRowStrip4;
     std::vector<float> nextRowStrip4;
     std::vector<float> weights;
+    std::vector<float> rowScratch;
 
     bool ensureCapacity(int neededWidth, int neededTileOutSize, int neededOverlapOut) {
         if (neededWidth <= 0 || neededTileOutSize <= 0 || neededOverlapOut < 0) {
@@ -86,9 +97,12 @@ struct SrStripContext {
                 rowStrip.resize(rowFloats, 0.0f);
             }
         }
+        const size_t scratchFloats = static_cast<size_t>(tileOutSize) * 3U;
+        if (rowScratch.size() < scratchFloats) {
+            rowScratch.resize(scratchFloats, 0.0f);
+        }
         return true;
     }
-
     bool ensurePartialCapacity(int neededWidth, int neededTileOutSize, int neededOverlapOut) {
         if (!ensureCapacity(neededWidth, neededTileOutSize, neededOverlapOut)) {
             return false;
@@ -224,34 +238,301 @@ inline void convertFp32RowToFp16(const float *src, uint16_t *dst, int count) {
     }
 }
 
-inline void loadPlanarRowFp32(
+inline void loadTileRowFp32(
         const void *srcRaw,
+        int tileWidth,
         size_t planePixels,
-        size_t rowOffset,
+        int rowY,
+        int startX,
         int count,
-        bool srcIsFp16,
+        int srcFormat,
         float *bufR,
         float *bufG,
         float *bufB,
         const float **outR,
         const float **outG,
         const float **outB) {
-    if (!srcIsFp16) {
+    const size_t rowOffset =
+            static_cast<size_t>(rowY) * static_cast<size_t>(tileWidth) + static_cast<size_t>(startX);
+    if (srcFormat == kBufFmtNchwFp32) {
         const auto *base = static_cast<const float *>(srcRaw);
         *outR = base + rowOffset;
         *outG = base + planePixels + rowOffset;
         *outB = base + planePixels * 2U + rowOffset;
         return;
     }
-    const auto *base16 = static_cast<const uint16_t *>(srcRaw);
-    convertFp16RowToFp32(base16 + rowOffset, bufR, count);
-    convertFp16RowToFp32(base16 + planePixels + rowOffset, bufG, count);
-    convertFp16RowToFp32(base16 + planePixels * 2U + rowOffset, bufB, count);
+    if (srcFormat == kBufFmtNchwFp16) {
+        const auto *base16 = static_cast<const uint16_t *>(srcRaw);
+        convertFp16RowToFp32(base16 + rowOffset, bufR, count);
+        convertFp16RowToFp32(base16 + planePixels + rowOffset, bufG, count);
+        convertFp16RowToFp32(base16 + planePixels * 2U + rowOffset, bufB, count);
+        *outR = bufR;
+        *outG = bufG;
+        *outB = bufB;
+        return;
+    }
+    if (srcFormat == kBufFmtNhwcUint8) {
+        const auto *src = static_cast<const uint8_t *>(srcRaw) + rowOffset * 3U;
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 16 <= count; i += 16) {
+            const uint8x16x3_t rgb = vld3q_u8(src + static_cast<size_t>(i) * 3U);
+            const uint16x8_t rLo16 = vmovl_u8(vget_low_u8(rgb.val[0]));
+            const uint16x8_t rHi16 = vmovl_u8(vget_high_u8(rgb.val[0]));
+            const uint16x8_t gLo16 = vmovl_u8(vget_low_u8(rgb.val[1]));
+            const uint16x8_t gHi16 = vmovl_u8(vget_high_u8(rgb.val[1]));
+            const uint16x8_t bLo16 = vmovl_u8(vget_low_u8(rgb.val[2]));
+            const uint16x8_t bHi16 = vmovl_u8(vget_high_u8(rgb.val[2]));
+            vst1q_f32(bufR + i + 0, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(rLo16))), kInv255));
+            vst1q_f32(bufR + i + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(rLo16))), kInv255));
+            vst1q_f32(bufR + i + 8, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(rHi16))), kInv255));
+            vst1q_f32(bufR + i + 12, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(rHi16))), kInv255));
+            vst1q_f32(bufG + i + 0, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(gLo16))), kInv255));
+            vst1q_f32(bufG + i + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(gLo16))), kInv255));
+            vst1q_f32(bufG + i + 8, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(gHi16))), kInv255));
+            vst1q_f32(bufG + i + 12, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(gHi16))), kInv255));
+            vst1q_f32(bufB + i + 0, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(bLo16))), kInv255));
+            vst1q_f32(bufB + i + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(bLo16))), kInv255));
+            vst1q_f32(bufB + i + 8, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(bHi16))), kInv255));
+            vst1q_f32(bufB + i + 12, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(bHi16))), kInv255));
+        }
+#endif
+        for (; i < count; ++i) {
+            bufR[i] = static_cast<float>(src[static_cast<size_t>(i) * 3U + 0U]) * kInv255;
+            bufG[i] = static_cast<float>(src[static_cast<size_t>(i) * 3U + 1U]) * kInv255;
+            bufB[i] = static_cast<float>(src[static_cast<size_t>(i) * 3U + 2U]) * kInv255;
+        }
+        *outR = bufR;
+        *outG = bufG;
+        *outB = bufB;
+        return;
+    }
+    if (srcFormat == kBufFmtNhwcFp16) {
+        const auto *src = static_cast<const uint16_t *>(srcRaw) + rowOffset * 3U;
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 8 <= count; i += 8) {
+            const uint16x8x3_t rgb = vld3q_u16(src + static_cast<size_t>(i) * 3U);
+            vst1q_f32(bufR + i, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(rgb.val[0]))));
+            vst1q_f32(bufR + i + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(rgb.val[0]))));
+            vst1q_f32(bufG + i, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(rgb.val[1]))));
+            vst1q_f32(bufG + i + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(rgb.val[1]))));
+            vst1q_f32(bufB + i, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(rgb.val[2]))));
+            vst1q_f32(bufB + i + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(rgb.val[2]))));
+        }
+#endif
+        for (; i < count; ++i) {
+            bufR[i] = fp16ToFp32(src[static_cast<size_t>(i) * 3U + 0U]);
+            bufG[i] = fp16ToFp32(src[static_cast<size_t>(i) * 3U + 1U]);
+            bufB[i] = fp16ToFp32(src[static_cast<size_t>(i) * 3U + 2U]);
+        }
+        *outR = bufR;
+        *outG = bufG;
+        *outB = bufB;
+        return;
+    }
+    if (srcFormat == kBufFmtNhwcFp32) {
+        const auto *src = static_cast<const float *>(srcRaw) + rowOffset * 3U;
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 4 <= count; i += 4) {
+            const float32x4x3_t rgb = vld3q_f32(src + static_cast<size_t>(i) * 3U);
+            vst1q_f32(bufR + i, rgb.val[0]);
+            vst1q_f32(bufG + i, rgb.val[1]);
+            vst1q_f32(bufB + i, rgb.val[2]);
+        }
+#endif
+        for (; i < count; ++i) {
+            bufR[i] = src[static_cast<size_t>(i) * 3U + 0U];
+            bufG[i] = src[static_cast<size_t>(i) * 3U + 1U];
+            bufB[i] = src[static_cast<size_t>(i) * 3U + 2U];
+        }
+        *outR = bufR;
+        *outG = bufG;
+        *outB = bufB;
+        return;
+    }
+    // kBufFmtNchwUint8
+    const auto *base8 = static_cast<const uint8_t *>(srcRaw);
+    const uint8_t *sR = base8 + rowOffset;
+    const uint8_t *sG = base8 + planePixels + rowOffset;
+    const uint8_t *sB = base8 + planePixels * 2U + rowOffset;
+    for (int i = 0; i < count; ++i) {
+        bufR[i] = static_cast<float>(sR[i]) * kInv255;
+        bufG[i] = static_cast<float>(sG[i]) * kInv255;
+        bufB[i] = static_cast<float>(sB[i]) * kInv255;
+    }
     *outR = bufR;
     *outG = bufG;
     *outB = bufB;
 }
 
+inline void storeTileRowFromFp32(
+        void *dstRaw,
+        size_t planePixels,
+        size_t rowOffset,
+        int count,
+        int dstFormat,
+        const float *inR,
+        const float *inG,
+        const float *inB) {
+    if (dstFormat == kBufFmtNchwFp32) {
+        auto *dst32 = static_cast<float *>(dstRaw);
+        std::memcpy(dst32 + rowOffset, inR, static_cast<size_t>(count) * sizeof(float));
+        std::memcpy(dst32 + planePixels + rowOffset, inG, static_cast<size_t>(count) * sizeof(float));
+        std::memcpy(dst32 + planePixels * 2U + rowOffset, inB, static_cast<size_t>(count) * sizeof(float));
+        return;
+    }
+    if (dstFormat == kBufFmtNchwFp16) {
+        auto *dst16 = static_cast<uint16_t *>(dstRaw);
+        convertFp32RowToFp16(inR, dst16 + rowOffset, count);
+        convertFp32RowToFp16(inG, dst16 + planePixels + rowOffset, count);
+        convertFp32RowToFp16(inB, dst16 + planePixels * 2U + rowOffset, count);
+        return;
+    }
+    if (dstFormat == kBufFmtNhwcUint8) {
+        auto *dst8 = static_cast<uint8_t *>(dstRaw) + rowOffset * 3U;
+        int i = 0;
+#if SR_USE_NEON
+        const float32x4_t vZero = vdupq_n_f32(0.0f);
+        const float32x4_t vOne = vdupq_n_f32(1.0f);
+        const float32x4_t v255 = vdupq_n_f32(255.0f);
+        const float32x4_t vHalf = vdupq_n_f32(0.5f);
+        auto pack8 = [&](const float *src) -> uint8x8_t {
+            const float32x4_t lo = vfmaq_f32(vHalf, vminq_f32(vOne, vmaxq_f32(vZero, vld1q_f32(src))), v255);
+            const float32x4_t hi = vfmaq_f32(vHalf, vminq_f32(vOne, vmaxq_f32(vZero, vld1q_f32(src + 4))), v255);
+            return vqmovn_u16(vcombine_u16(vqmovn_u32(vcvtq_u32_f32(lo)), vqmovn_u32(vcvtq_u32_f32(hi))));
+        };
+        for (; i + 8 <= count; i += 8) {
+            uint8x8x3_t rgb;
+            rgb.val[0] = pack8(inR + i);
+            rgb.val[1] = pack8(inG + i);
+            rgb.val[2] = pack8(inB + i);
+            vst3_u8(dst8 + static_cast<size_t>(i) * 3U, rgb);
+        }
+#endif
+        for (; i < count; ++i) {
+            dst8[static_cast<size_t>(i) * 3U + 0U] = floatToUint8(inR[i]);
+            dst8[static_cast<size_t>(i) * 3U + 1U] = floatToUint8(inG[i]);
+            dst8[static_cast<size_t>(i) * 3U + 2U] = floatToUint8(inB[i]);
+        }
+        return;
+    }
+    if (dstFormat == kBufFmtNhwcFp16) {
+        auto *dst16 = static_cast<uint16_t *>(dstRaw) + rowOffset * 3U;
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 8 <= count; i += 8) {
+            uint16x8x3_t rgb;
+            rgb.val[0] = vcombine_u16(
+                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(inR + i))),
+                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(inR + i + 4))));
+            rgb.val[1] = vcombine_u16(
+                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(inG + i))),
+                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(inG + i + 4))));
+            rgb.val[2] = vcombine_u16(
+                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(inB + i))),
+                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(inB + i + 4))));
+            vst3q_u16(dst16 + static_cast<size_t>(i) * 3U, rgb);
+        }
+#endif
+        for (; i < count; ++i) {
+            dst16[static_cast<size_t>(i) * 3U + 0U] = fp32ToFp16(inR[i]);
+            dst16[static_cast<size_t>(i) * 3U + 1U] = fp32ToFp16(inG[i]);
+            dst16[static_cast<size_t>(i) * 3U + 2U] = fp32ToFp16(inB[i]);
+        }
+        return;
+    }
+    if (dstFormat == kBufFmtNhwcFp32) {
+        auto *dst32 = static_cast<float *>(dstRaw) + rowOffset * 3U;
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 4 <= count; i += 4) {
+            float32x4x3_t rgb;
+            rgb.val[0] = vld1q_f32(inR + i);
+            rgb.val[1] = vld1q_f32(inG + i);
+            rgb.val[2] = vld1q_f32(inB + i);
+            vst3q_f32(dst32 + static_cast<size_t>(i) * 3U, rgb);
+        }
+#endif
+        for (; i < count; ++i) {
+            dst32[static_cast<size_t>(i) * 3U + 0U] = inR[i];
+            dst32[static_cast<size_t>(i) * 3U + 1U] = inG[i];
+            dst32[static_cast<size_t>(i) * 3U + 2U] = inB[i];
+        }
+        return;
+    }
+    // kBufFmtNchwUint8
+    auto *dst8 = static_cast<uint8_t *>(dstRaw);
+    for (int i = 0; i < count; ++i) {
+        dst8[rowOffset + static_cast<size_t>(i)] = floatToUint8(inR[i]);
+        dst8[planePixels + rowOffset + static_cast<size_t>(i)] = floatToUint8(inG[i]);
+        dst8[planePixels * 2U + rowOffset + static_cast<size_t>(i)] = floatToUint8(inB[i]);
+    }
+}
+
+inline void writeOpaqueRgbaFromFp32Row(
+        uint8_t *dstRgba,
+        const float *rowR,
+        const float *rowG,
+        const float *rowB,
+        int count) {
+    int i = 0;
+#if SR_USE_NEON
+    const float32x4_t vZero = vdupq_n_f32(0.0f);
+    const float32x4_t vOne = vdupq_n_f32(1.0f);
+    const float32x4_t v255 = vdupq_n_f32(255.0f);
+    const float32x4_t vHalf = vdupq_n_f32(0.5f);
+    const uint8x8_t vAlpha = vdup_n_u8(255U);
+    auto pack8 = [&](const float *src) -> uint8x8_t {
+        const float32x4_t lo = vfmaq_f32(vHalf, vminq_f32(vOne, vmaxq_f32(vZero, vld1q_f32(src))), v255);
+        const float32x4_t hi = vfmaq_f32(vHalf, vminq_f32(vOne, vmaxq_f32(vZero, vld1q_f32(src + 4))), v255);
+        return vqmovn_u16(vcombine_u16(vqmovn_u32(vcvtq_u32_f32(lo)), vqmovn_u32(vcvtq_u32_f32(hi))));
+    };
+    for (; i + 8 <= count; i += 8) {
+        uint8x8x4_t rgba;
+        rgba.val[0] = pack8(rowR + i);
+        rgba.val[1] = pack8(rowG + i);
+        rgba.val[2] = pack8(rowB + i);
+        rgba.val[3] = vAlpha;
+        vst4_u8(dstRgba + static_cast<size_t>(i) * 4U, rgba);
+    }
+#endif
+    for (; i < count; ++i) {
+        uint8_t *outPx = dstRgba + static_cast<size_t>(i) * 4U;
+        outPx[0] = floatToUint8(rowR[i]);
+        outPx[1] = floatToUint8(rowG[i]);
+        outPx[2] = floatToUint8(rowB[i]);
+        outPx[3] = 255U;
+    }
+}
+
+inline void writeOpaqueRgbaFromNhwcUint8Row(
+        uint8_t *dstRgba,
+        const uint8_t *srcRgb,
+        int count) {
+    int i = 0;
+#if SR_USE_NEON
+    const uint8x16_t vAlpha = vdupq_n_u8(255U);
+    for (; i + 16 <= count; i += 16) {
+        const uint8x16x3_t rgb = vld3q_u8(srcRgb + static_cast<size_t>(i) * 3U);
+        uint8x16x4_t rgba;
+        rgba.val[0] = rgb.val[0];
+        rgba.val[1] = rgb.val[1];
+        rgba.val[2] = rgb.val[2];
+        rgba.val[3] = vAlpha;
+        vst4q_u8(dstRgba + static_cast<size_t>(i) * 4U, rgba);
+    }
+#endif
+    for (; i < count; ++i) {
+        const uint8_t *s = srcRgb + static_cast<size_t>(i) * 3U;
+        uint8_t *d = dstRgba + static_cast<size_t>(i) * 4U;
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+        d[3] = 255U;
+    }
+}
 inline uint8_t sampleBilinearAlpha(
         const uint8_t *srcBase,
         uint32_t srcStride,
@@ -353,6 +634,7 @@ struct BlockMaskSampler {
     int bh = 0;
     int blockOutSize = 0;
     float invBlock = 0.0f;
+    const uint8_t *ptr = nullptr;
     std::vector<uint8_t> data;
 
     struct RowState {
@@ -361,9 +643,25 @@ struct BlockMaskSampler {
         float wy = 0.0f;
     };
 
+    bool initFromView(const sr_tile::BlockMaskView &view) {
+        if (view.blocks == nullptr || view.bw <= 0 || view.bh <= 0 || view.blockOutSize <= 0) {
+            enabled = false;
+            ptr = nullptr;
+            return true;
+        }
+        bw = view.bw;
+        bh = view.bh;
+        blockOutSize = view.blockOutSize;
+        invBlock = 1.0f / static_cast<float>(blockOutSize);
+        ptr = view.blocks;
+        enabled = true;
+        return true;
+    }
+
     bool init(JNIEnv *env, jbyteArray maskArr, jint maskBw, jint maskBh, jint blkOut) {
         if (maskArr == nullptr || maskBw <= 0 || maskBh <= 0 || blkOut <= 0) {
             enabled = false;
+            ptr = nullptr;
             return true;
         }
         const jsize len = env->GetArrayLength(maskArr);
@@ -385,6 +683,7 @@ struct BlockMaskSampler {
             env->ExceptionClear();
             return false;
         }
+        ptr = data.data();
         enabled = true;
         return true;
     }
@@ -396,8 +695,8 @@ struct BlockMaskSampler {
         const int iy = static_cast<int>(std::floor(fy));
         const int by0 = clampInt(iy, 0, bh - 1);
         const int by1 = clampInt(iy + 1, 0, bh - 1);
-        st.r0 = data.data() + static_cast<size_t>(by0) * static_cast<size_t>(bw);
-        st.r1 = data.data() + static_cast<size_t>(by1) * static_cast<size_t>(bw);
+        st.r0 = ptr + static_cast<size_t>(by0) * static_cast<size_t>(bw);
+        st.r1 = ptr + static_cast<size_t>(by1) * static_cast<size_t>(bw);
         st.wy = fy - static_cast<float>(iy);
         return st;
     }
@@ -492,210 +791,14 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeFreeStripBuffer(
     }
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractTileToNchwFloat(
-        JNIEnv *env,
-        jclass,
-        jobject srcBitmap,
-        jobject dstByteBuffer,
-        jint srcX,
-        jint srcY,
-        jint tileSize,
-        jboolean unpremultiplyAlpha,
-        jboolean dstIsFp16) {
-    if (srcBitmap == nullptr || dstByteBuffer == nullptr || tileSize <= 0) {
-        return JNI_FALSE;
-    }
-
-    const bool writeFp16 = (dstIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(writeFp16 ? sizeof(uint16_t) : sizeof(float));
-    void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
-    const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
-    const jlong requiredBytes =
-            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) * 3LL * elemBytes;
-    if (dstRaw == nullptr || dstCapacity < requiredBytes) {
-        LOGE("extractTile: invalid DirectByteBuffer addr=%p cap=%lld need=%lld",
-             dstRaw, static_cast<long long>(dstCapacity), static_cast<long long>(requiredBytes));
-        return JNI_FALSE;
-    }
-
-    AndroidBitmapInfo srcInfo{};
-    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS) {
-        LOGE("extractTile: AndroidBitmap_getInfo failed");
-        return JNI_FALSE;
-    }
-    if (srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-        srcInfo.width == 0 ||
-        srcInfo.height == 0 ||
-        srcInfo.stride < srcInfo.width * 4U) {
-        LOGE("extractTile: unsupported bitmap format=%d size=%ux%u stride=%u",
-             srcInfo.format, srcInfo.width, srcInfo.height, srcInfo.stride);
-        return JNI_FALSE;
-    }
-
-    void *srcPixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        srcPixels == nullptr) {
-        LOGE("extractTile: AndroidBitmap_lockPixels failed");
-        return JNI_FALSE;
-    }
-    ScopedBitmapUnlock srcGuard(env, srcBitmap);
-    try {
-    const int srcW = static_cast<int>(srcInfo.width);
-    const int srcH = static_cast<int>(srcInfo.height);
-    const uint32_t srcStride = srcInfo.stride;
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-
-    const size_t planePixels = static_cast<size_t>(tileSize) * static_cast<size_t>(tileSize);
-    auto *dstR32 = writeFp16 ? nullptr : static_cast<float *>(dstRaw);
-    float *dstG32 = writeFp16 ? nullptr : (dstR32 + planePixels);
-    float *dstB32 = writeFp16 ? nullptr : (dstG32 + planePixels);
-    auto *dstR16 = writeFp16 ? static_cast<uint16_t *>(dstRaw) : nullptr;
-    uint16_t *dstG16 = writeFp16 ? (dstR16 + planePixels) : nullptr;
-    uint16_t *dstB16 = writeFp16 ? (dstG16 + planePixels) : nullptr;
-
-    const bool contiguousX = (srcX >= 0 && srcX + tileSize <= srcW);
-    std::vector<int> clampedX;
-    if (!contiguousX) {
-        clampedX.resize(static_cast<size_t>(tileSize));
-        for (int tx = 0; tx < tileSize; ++tx) {
-            clampedX[static_cast<size_t>(tx)] = clampInt(srcX + tx, 0, srcW - 1);
-        }
-    }
-
-    std::vector<float> tmpRowBuf;
-    if (writeFp16) {
-        tmpRowBuf.resize(static_cast<size_t>(tileSize) * 3U);
-    }
-
-    if (unpremultiplyAlpha == JNI_FALSE) {
-        for (int ty = 0; ty < tileSize; ++ty) {
-            const int sy = clampInt(srcY + ty, 0, srcH - 1);
-            const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
-            const size_t rowOffset = static_cast<size_t>(ty) * static_cast<size_t>(tileSize);
-
-#if SR_USE_NEON
-            if (contiguousX) {
-                const uint8_t *srcPtr = row + static_cast<size_t>(srcX) * 4U;
-                int tx = 0;
-                if (writeFp16) {
-                    uint16_t *outR16 = dstR16 + rowOffset;
-                    uint16_t *outG16 = dstG16 + rowOffset;
-                    uint16_t *outB16 = dstB16 + rowOffset;
-                    for (; tx + 8 <= tileSize; tx += 8) {
-                        const uint8x8x4_t rgba = vld4_u8(srcPtr + static_cast<size_t>(tx) * 4U);
-                        const uint16x8_t r16 = vmovl_u8(rgba.val[0]);
-                        const uint16x8_t g16 = vmovl_u8(rgba.val[1]);
-                        const uint16x8_t b16 = vmovl_u8(rgba.val[2]);
-                        const float32x4_t rLo = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), kInv255);
-                        const float32x4_t rHi = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), kInv255);
-                        const float32x4_t gLo = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), kInv255);
-                        const float32x4_t gHi = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), kInv255);
-                        const float32x4_t bLo = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), kInv255);
-                        const float32x4_t bHi = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), kInv255);
-                        vst1q_u16(outR16 + tx, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(rLo)), vreinterpret_u16_f16(vcvt_f16_f32(rHi))));
-                        vst1q_u16(outG16 + tx, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(gLo)), vreinterpret_u16_f16(vcvt_f16_f32(gHi))));
-                        vst1q_u16(outB16 + tx, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(bLo)), vreinterpret_u16_f16(vcvt_f16_f32(bHi))));
-                    }
-                    for (; tx < tileSize; ++tx) {
-                        const uint8_t *px = srcPtr + static_cast<size_t>(tx) * 4U;
-                        outR16[tx] = fp32ToFp16(static_cast<float>(px[0]) * kInv255);
-                        outG16[tx] = fp32ToFp16(static_cast<float>(px[1]) * kInv255);
-                        outB16[tx] = fp32ToFp16(static_cast<float>(px[2]) * kInv255);
-                    }
-                } else {
-                    float *outR = dstR32 + rowOffset;
-                    float *outG = dstG32 + rowOffset;
-                    float *outB = dstB32 + rowOffset;
-                    for (; tx + 8 <= tileSize; tx += 8) {
-                        const uint8x8x4_t rgba = vld4_u8(srcPtr + static_cast<size_t>(tx) * 4U);
-                        const uint16x8_t r16 = vmovl_u8(rgba.val[0]);
-                        const uint16x8_t g16 = vmovl_u8(rgba.val[1]);
-                        const uint16x8_t b16 = vmovl_u8(rgba.val[2]);
-                        vst1q_f32(outR + tx, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), kInv255));
-                        vst1q_f32(outR + tx + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), kInv255));
-                        vst1q_f32(outG + tx, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), kInv255));
-                        vst1q_f32(outG + tx + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), kInv255));
-                        vst1q_f32(outB + tx, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), kInv255));
-                        vst1q_f32(outB + tx + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), kInv255));
-                    }
-                    for (; tx < tileSize; ++tx) {
-                        const uint8_t *px = srcPtr + static_cast<size_t>(tx) * 4U;
-                        outR[tx] = static_cast<float>(px[0]) * kInv255;
-                        outG[tx] = static_cast<float>(px[1]) * kInv255;
-                        outB[tx] = static_cast<float>(px[2]) * kInv255;
-                    }
-                }
-                continue;
-            }
-#endif
-            float *outR = writeFp16 ? tmpRowBuf.data() : (dstR32 + rowOffset);
-            float *outG = writeFp16 ? (tmpRowBuf.data() + tileSize) : (dstG32 + rowOffset);
-            float *outB = writeFp16 ? (tmpRowBuf.data() + static_cast<size_t>(tileSize) * 2U) : (dstB32 + rowOffset);
-            for (int tx = 0; tx < tileSize; ++tx) {
-                const int sx = contiguousX ? (srcX + tx) : clampedX[static_cast<size_t>(tx)];
-                const uint8_t *px = row + static_cast<size_t>(sx) * 4U;
-                outR[tx] = static_cast<float>(px[0]) * kInv255;
-                outG[tx] = static_cast<float>(px[1]) * kInv255;
-                outB[tx] = static_cast<float>(px[2]) * kInv255;
-            }
-            if (writeFp16) {
-                convertFp32RowToFp16(outR, dstR16 + rowOffset, tileSize);
-                convertFp32RowToFp16(outG, dstG16 + rowOffset, tileSize);
-                convertFp32RowToFp16(outB, dstB16 + rowOffset, tileSize);
-            }
-        }
-    } else {
-        for (int ty = 0; ty < tileSize; ++ty) {
-            const int sy = clampInt(srcY + ty, 0, srcH - 1);
-            const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
-            const size_t rowOffset = static_cast<size_t>(ty) * static_cast<size_t>(tileSize);
-            float *outR = writeFp16 ? tmpRowBuf.data() : (dstR32 + rowOffset);
-            float *outG = writeFp16 ? (tmpRowBuf.data() + tileSize) : (dstG32 + rowOffset);
-            float *outB = writeFp16 ? (tmpRowBuf.data() + static_cast<size_t>(tileSize) * 2U) : (dstB32 + rowOffset);
-            for (int tx = 0; tx < tileSize; ++tx) {
-                const int sx = contiguousX ? (srcX + tx) : clampedX[static_cast<size_t>(tx)];
-                const uint8_t *px = row + static_cast<size_t>(sx) * 4U;
-                const uint8_t a = px[3];
-                if (a == 0) {
-                    outR[tx] = 0.0f;
-                    outG[tx] = 0.0f;
-                    outB[tx] = 0.0f;
-                } else if (a == 255) {
-                    outR[tx] = static_cast<float>(px[0]) * kInv255;
-                    outG[tx] = static_cast<float>(px[1]) * kInv255;
-                    outB[tx] = static_cast<float>(px[2]) * kInv255;
-                } else {
-                    const float invA = 1.0f / static_cast<float>(a);
-                    outR[tx] = clamp01(static_cast<float>(px[0]) * invA);
-                    outG[tx] = clamp01(static_cast<float>(px[1]) * invA);
-                    outB[tx] = clamp01(static_cast<float>(px[2]) * invA);
-                }
-            }
-            if (writeFp16) {
-                convertFp32RowToFp16(outR, dstR16 + rowOffset, tileSize);
-                convertFp32RowToFp16(outG, dstG16 + rowOffset, tileSize);
-                convertFp32RowToFp16(outB, dstB16 + rowOffset, tileSize);
-            }
-        }
-    }
-
-    srcGuard.unlock();
-    return JNI_TRUE;
-    } catch (const std::bad_alloc &) {
-        LOGE("nativeExtractTileToNchwFloat: bad_alloc");
-        return JNI_FALSE;
-    }
-}
-
 namespace {
 
-constexpr jint kTileError = -1;
-constexpr jint kTileNeural = 0;
-constexpr jint kTileSolid = 1;
-constexpr jint kTileSmooth = 2;
+using sr_tile::kTileError;
+using sr_tile::kTileNeural;
+using sr_tile::kTileSolid;
+using sr_tile::kTileSmooth;
 
-void extractLockedRectToPlanarSlot(
+void extractLockedRectToSlot(
         const uint8_t *srcBase,
         uint32_t srcStride,
         int srcW,
@@ -709,15 +812,8 @@ void extractLockedRectToPlanarSlot(
         int slotW,
         int slotH,
         bool unpremultiply,
-        bool writeFp16) {
+        int dstFormat) {
     const size_t planePixels = static_cast<size_t>(canvasSize) * static_cast<size_t>(canvasSize);
-    auto *dstR32 = writeFp16 ? nullptr : static_cast<float *>(dstRaw);
-    float *dstG32 = writeFp16 ? nullptr : (dstR32 + planePixels);
-    float *dstB32 = writeFp16 ? nullptr : (dstG32 + planePixels);
-    auto *dstR16 = writeFp16 ? static_cast<uint16_t *>(dstRaw) : nullptr;
-    uint16_t *dstG16 = writeFp16 ? (dstR16 + planePixels) : nullptr;
-    uint16_t *dstB16 = writeFp16 ? (dstG16 + planePixels) : nullptr;
-
     const bool contiguousX = (cropSrcX >= 0 && cropSrcX + slotW <= srcW);
     std::vector<int> clampedX;
     if (!contiguousX) {
@@ -727,10 +823,55 @@ void extractLockedRectToPlanarSlot(
         }
     }
 
+    // Fast direct integer path: RGBA_8888 -> NHWC UINT8 RGB (0 float math!)
+    if (!unpremultiply && dstFormat == kBufFmtNhwcUint8) {
+        auto *dstBase8 = static_cast<uint8_t *>(dstRaw);
+        for (int ly = 0; ly < slotH; ++ly) {
+            const int sy = clampInt(cropSrcY + ly, 0, srcH - 1);
+            const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
+            const size_t rowOffset =
+                    static_cast<size_t>(slotY + ly) * static_cast<size_t>(canvasSize) +
+                    static_cast<size_t>(slotX);
+            uint8_t *outRgb = dstBase8 + rowOffset * 3U;
+            if (contiguousX) {
+                const uint8_t *srcPtr = row + static_cast<size_t>(cropSrcX) * 4U;
+                int lx = 0;
+#if SR_USE_NEON
+                for (; lx + 16 <= slotW; lx += 16) {
+                    const uint8x16x4_t rgba = vld4q_u8(srcPtr + static_cast<size_t>(lx) * 4U);
+                    uint8x16x3_t rgb;
+                    rgb.val[0] = rgba.val[0];
+                    rgb.val[1] = rgba.val[1];
+                    rgb.val[2] = rgba.val[2];
+                    vst3q_u8(outRgb + static_cast<size_t>(lx) * 3U, rgb);
+                }
+#endif
+                for (; lx < slotW; ++lx) {
+                    const uint8_t *px = srcPtr + static_cast<size_t>(lx) * 4U;
+                    outRgb[static_cast<size_t>(lx) * 3U + 0U] = px[0];
+                    outRgb[static_cast<size_t>(lx) * 3U + 1U] = px[1];
+                    outRgb[static_cast<size_t>(lx) * 3U + 2U] = px[2];
+                }
+            } else {
+                for (int lx = 0; lx < slotW; ++lx) {
+                    const uint8_t *px = row + static_cast<size_t>(clampedX[static_cast<size_t>(lx)]) * 4U;
+                    outRgb[static_cast<size_t>(lx) * 3U + 0U] = px[0];
+                    outRgb[static_cast<size_t>(lx) * 3U + 1U] = px[1];
+                    outRgb[static_cast<size_t>(lx) * 3U + 2U] = px[2];
+                }
+            }
+        }
+        return;
+    }
+
     std::vector<float> tmpRowBuf;
-    if (writeFp16) {
+    const bool needTmpRow = (dstFormat != kBufFmtNchwFp32);
+    if (needTmpRow) {
         tmpRowBuf.resize(static_cast<size_t>(slotW) * 3U);
     }
+    auto *dstR32 = (dstFormat == kBufFmtNchwFp32) ? static_cast<float *>(dstRaw) : nullptr;
+    float *dstG32 = (dstFormat == kBufFmtNchwFp32) ? (dstR32 + planePixels) : nullptr;
+    float *dstB32 = (dstFormat == kBufFmtNchwFp32) ? (dstG32 + planePixels) : nullptr;
 
     for (int ly = 0; ly < slotH; ++ly) {
         const int sy = clampInt(cropSrcY + ly, 0, srcH - 1);
@@ -743,10 +884,38 @@ void extractLockedRectToPlanarSlot(
         if (!unpremultiply && contiguousX) {
             const uint8_t *srcPtr = row + static_cast<size_t>(cropSrcX) * 4U;
             int lx = 0;
-            if (writeFp16) {
+            if (dstFormat == kBufFmtNhwcFp16) {
+                auto *outRgb16 = static_cast<uint16_t *>(dstRaw) + rowOffset * 3U;
+                for (; lx + 8 <= slotW; lx += 8) {
+                    const uint8x8x4_t rgba = vld4_u8(srcPtr + static_cast<size_t>(lx) * 4U);
+                    const uint16x8_t r16 = vmovl_u8(rgba.val[0]);
+                    const uint16x8_t g16 = vmovl_u8(rgba.val[1]);
+                    const uint16x8_t b16 = vmovl_u8(rgba.val[2]);
+                    const float32x4_t rLo = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16))), kInv255);
+                    const float32x4_t rHi = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16))), kInv255);
+                    const float32x4_t gLo = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16))), kInv255);
+                    const float32x4_t gHi = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16))), kInv255);
+                    const float32x4_t bLo = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16))), kInv255);
+                    const float32x4_t bHi = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16))), kInv255);
+                    uint16x8x3_t rgb16;
+                    rgb16.val[0] = vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(rLo)), vreinterpret_u16_f16(vcvt_f16_f32(rHi)));
+                    rgb16.val[1] = vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(gLo)), vreinterpret_u16_f16(vcvt_f16_f32(gHi)));
+                    rgb16.val[2] = vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(bLo)), vreinterpret_u16_f16(vcvt_f16_f32(bHi)));
+                    vst3q_u16(outRgb16 + static_cast<size_t>(lx) * 3U, rgb16);
+                }
+                for (; lx < slotW; ++lx) {
+                    const uint8_t *px = srcPtr + static_cast<size_t>(lx) * 4U;
+                    outRgb16[static_cast<size_t>(lx) * 3U + 0U] = fp32ToFp16(static_cast<float>(px[0]) * kInv255);
+                    outRgb16[static_cast<size_t>(lx) * 3U + 1U] = fp32ToFp16(static_cast<float>(px[1]) * kInv255);
+                    outRgb16[static_cast<size_t>(lx) * 3U + 2U] = fp32ToFp16(static_cast<float>(px[2]) * kInv255);
+                }
+                continue;
+            }
+            if (dstFormat == kBufFmtNchwFp16) {
+                auto *dstR16 = static_cast<uint16_t *>(dstRaw);
                 uint16_t *outR16 = dstR16 + rowOffset;
-                uint16_t *outG16 = dstG16 + rowOffset;
-                uint16_t *outB16 = dstB16 + rowOffset;
+                uint16_t *outG16 = dstR16 + planePixels + rowOffset;
+                uint16_t *outB16 = dstR16 + planePixels * 2U + rowOffset;
                 for (; lx + 8 <= slotW; lx += 8) {
                     const uint8x8x4_t rgba = vld4_u8(srcPtr + static_cast<size_t>(lx) * 4U);
                     const uint16x8_t r16 = vmovl_u8(rgba.val[0]);
@@ -768,7 +937,9 @@ void extractLockedRectToPlanarSlot(
                     outG16[lx] = fp32ToFp16(static_cast<float>(px[1]) * kInv255);
                     outB16[lx] = fp32ToFp16(static_cast<float>(px[2]) * kInv255);
                 }
-            } else {
+                continue;
+            }
+            if (dstFormat == kBufFmtNchwFp32) {
                 float *outR = dstR32 + rowOffset;
                 float *outG = dstG32 + rowOffset;
                 float *outB = dstB32 + rowOffset;
@@ -790,13 +961,13 @@ void extractLockedRectToPlanarSlot(
                     outG[lx] = static_cast<float>(px[1]) * kInv255;
                     outB[lx] = static_cast<float>(px[2]) * kInv255;
                 }
+                continue;
             }
-            continue;
         }
 #endif
-        float *outR = writeFp16 ? tmpRowBuf.data() : (dstR32 + rowOffset);
-        float *outG = writeFp16 ? (tmpRowBuf.data() + slotW) : (dstG32 + rowOffset);
-        float *outB = writeFp16 ? (tmpRowBuf.data() + static_cast<size_t>(slotW) * 2U) : (dstB32 + rowOffset);
+        float *outR = needTmpRow ? tmpRowBuf.data() : (dstR32 + rowOffset);
+        float *outG = needTmpRow ? (tmpRowBuf.data() + slotW) : (dstG32 + rowOffset);
+        float *outB = needTmpRow ? (tmpRowBuf.data() + static_cast<size_t>(slotW) * 2U) : (dstB32 + rowOffset);
         for (int lx = 0; lx < slotW; ++lx) {
             const int sx = contiguousX ? (cropSrcX + lx) : clampedX[static_cast<size_t>(lx)];
             const uint8_t *px = row + static_cast<size_t>(sx) * 4U;
@@ -822,18 +993,16 @@ void extractLockedRectToPlanarSlot(
                 }
             }
         }
-        if (writeFp16) {
-            convertFp32RowToFp16(outR, dstR16 + rowOffset, slotW);
-            convertFp32RowToFp16(outG, dstG16 + rowOffset, slotW);
-            convertFp32RowToFp16(outB, dstB16 + rowOffset, slotW);
+        if (needTmpRow) {
+            storeTileRowFromFp32(dstRaw, planePixels, rowOffset, slotW, dstFormat, outR, outG, outB);
         }
     }
 }
 
-void fillPlanarConstantColor(
+void fillConstantColor(
         void *dstRaw,
         int tileOutSize,
-        bool writeFp16,
+        int dstFormat,
         float cR,
         float cG,
         float cB) {
@@ -841,7 +1010,51 @@ void fillPlanarConstantColor(
     const float r = clamp01(cR);
     const float g = clamp01(cG);
     const float b = clamp01(cB);
-    if (writeFp16) {
+    if (dstFormat == kBufFmtNhwcUint8) {
+        auto *dst8 = static_cast<uint8_t *>(dstRaw);
+        const uint8_t uR = floatToUint8(r);
+        const uint8_t uG = floatToUint8(g);
+        const uint8_t uB = floatToUint8(b);
+        size_t i = 0;
+#if SR_USE_NEON
+        uint8x16x3_t rgb;
+        rgb.val[0] = vdupq_n_u8(uR);
+        rgb.val[1] = vdupq_n_u8(uG);
+        rgb.val[2] = vdupq_n_u8(uB);
+        for (; i + 16 <= planePixels; i += 16) {
+            vst3q_u8(dst8 + i * 3U, rgb);
+        }
+#endif
+        for (; i < planePixels; ++i) {
+            dst8[i * 3U + 0U] = uR;
+            dst8[i * 3U + 1U] = uG;
+            dst8[i * 3U + 2U] = uB;
+        }
+        return;
+    }
+    if (dstFormat == kBufFmtNhwcFp16) {
+        auto *dst16 = static_cast<uint16_t *>(dstRaw);
+        const uint16_t hR = fp32ToFp16(r);
+        const uint16_t hG = fp32ToFp16(g);
+        const uint16_t hB = fp32ToFp16(b);
+        size_t i = 0;
+#if SR_USE_NEON
+        uint16x8x3_t rgb;
+        rgb.val[0] = vdupq_n_u16(hR);
+        rgb.val[1] = vdupq_n_u16(hG);
+        rgb.val[2] = vdupq_n_u16(hB);
+        for (; i + 8 <= planePixels; i += 8) {
+            vst3q_u16(dst16 + i * 3U, rgb);
+        }
+#endif
+        for (; i < planePixels; ++i) {
+            dst16[i * 3U + 0U] = hR;
+            dst16[i * 3U + 1U] = hG;
+            dst16[i * 3U + 2U] = hB;
+        }
+        return;
+    }
+    if (dstFormat == kBufFmtNchwFp16) {
         auto *dst16 = static_cast<uint16_t *>(dstRaw);
         const uint16_t hR = fp32ToFp16(r);
         const uint16_t hG = fp32ToFp16(g);
@@ -869,12 +1082,28 @@ void fillPlanarConstantColor(
         std::fill(dst16 + planePixels, dst16 + planePixels * 2U, hG);
         std::fill(dst16 + planePixels * 2U, dst16 + planePixels * 3U, hB);
 #endif
-    } else {
-        auto *dst32 = static_cast<float *>(dstRaw);
-        std::fill(dst32, dst32 + planePixels, r);
-        std::fill(dst32 + planePixels, dst32 + planePixels * 2U, g);
-        std::fill(dst32 + planePixels * 2U, dst32 + planePixels * 3U, b);
+        return;
     }
+    if (dstFormat == kBufFmtNhwcFp32) {
+        auto *dst32 = static_cast<float *>(dstRaw);
+        for (size_t i = 0; i < planePixels; ++i) {
+            dst32[i * 3U + 0U] = r;
+            dst32[i * 3U + 1U] = g;
+            dst32[i * 3U + 2U] = b;
+        }
+        return;
+    }
+    if (dstFormat == kBufFmtNchwUint8) {
+        auto *dst8 = static_cast<uint8_t *>(dstRaw);
+        std::memset(dst8, floatToUint8(r), planePixels);
+        std::memset(dst8 + planePixels, floatToUint8(g), planePixels);
+        std::memset(dst8 + planePixels * 2U, floatToUint8(b), planePixels);
+        return;
+    }
+    auto *dst32 = static_cast<float *>(dstRaw);
+    std::fill(dst32, dst32 + planePixels, r);
+    std::fill(dst32 + planePixels, dst32 + planePixels * 2U, g);
+    std::fill(dst32 + planePixels * 2U, dst32 + planePixels * 3U, b);
 }
 
 inline void catmullRomWeights(float t, float *w) {
@@ -888,6 +1117,447 @@ inline void catmullRomWeights(float t, float *w) {
 
 } // namespace
 
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractTileToNchwFloat(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jobject dstByteBuffer,
+        jint srcX,
+        jint srcY,
+        jint tileSize,
+        jboolean unpremultiplyAlpha,
+        jint dstBufferFormat) {
+    if (srcBitmap == nullptr || dstByteBuffer == nullptr || tileSize <= 0 || !isValidBufferFormat(dstBufferFormat)) {
+        return JNI_FALSE;
+    }
+
+    const jlong elemBytes = static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
+    void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
+    const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
+    const jlong requiredBytes =
+            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) * 3LL * elemBytes;
+    if (dstRaw == nullptr || dstCapacity < requiredBytes) {
+        LOGE("extractTile: invalid DirectByteBuffer addr=%p cap=%lld need=%lld",
+             dstRaw, static_cast<long long>(dstCapacity), static_cast<long long>(requiredBytes));
+        return JNI_FALSE;
+    }
+
+    AndroidBitmapInfo srcInfo{};
+    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        srcInfo.width == 0 || srcInfo.height == 0 ||
+        srcInfo.stride < srcInfo.width * 4U) {
+        return JNI_FALSE;
+    }
+
+    void *srcPixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        srcPixels == nullptr) {
+        return JNI_FALSE;
+    }
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
+    try {
+        extractLockedRectToSlot(
+                static_cast<const uint8_t *>(srcPixels),
+                srcInfo.stride,
+                static_cast<int>(srcInfo.width),
+                static_cast<int>(srcInfo.height),
+                srcX,
+                srcY,
+                dstRaw,
+                tileSize,
+                0,
+                0,
+                tileSize,
+                tileSize,
+                unpremultiplyAlpha == JNI_TRUE,
+                dstBufferFormat);
+        srcGuard.unlock();
+        return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeExtractTileToNchwFloat: bad_alloc");
+        return JNI_FALSE;
+    }
+}
+
+}  // extern "C"
+
+namespace sr_tile {
+
+int probeAndExtractLocked(
+        const LockedBitmap &src,
+        void *dstRaw,
+        int srcX,
+        int srcY,
+        int tileSize,
+        bool unpremul,
+        int dstBufferFormat,
+        float outSolidRgb[3]) {
+    if (src.pixels == nullptr || dstRaw == nullptr || src.width <= 0 || src.height <= 0 ||
+        tileSize < 8 || !isValidBufferFormat(dstBufferFormat)) {
+        return kTileError;
+    }
+    try {
+        const int srcW = src.width;
+        const int srcH = src.height;
+        const uint32_t srcStride = src.stride;
+        const uint8_t *srcBase = src.pixels;
+        const bool contiguousX = (srcX >= 0 && srcX + tileSize <= srcW);
+
+        std::vector<int> clampedX;
+        if (!contiguousX) {
+            clampedX.resize(static_cast<size_t>(tileSize));
+            for (int tx = 0; tx < tileSize; ++tx) {
+                clampedX[static_cast<size_t>(tx)] = clampInt(srcX + tx, 0, srcW - 1);
+            }
+        }
+
+        uint8_t minR = 255U, maxR = 0U;
+        uint8_t minG = 255U, maxG = 0U;
+        uint8_t minB = 255U, maxB = 0U;
+        uint8_t minA = 255U, maxA = 0U;
+        uint64_t sumR = 0ULL, sumG = 0ULL, sumB = 0ULL;
+        uint64_t lapSum = 0ULL;
+
+        std::vector<uint8_t> lumaRows(static_cast<size_t>(tileSize) * 3U, 0U);
+        bool earlyNeural = false;
+
+        for (int ty = 0; ty < tileSize && !earlyNeural; ++ty) {
+            const int sy = clampInt(srcY + ty, 0, srcH - 1);
+            const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
+            uint8_t *yRow = lumaRows.data() + static_cast<size_t>(ty % 3) * static_cast<size_t>(tileSize);
+
+            int tx = 0;
+#if defined(__aarch64__)
+            if (contiguousX && !unpremul) {
+                const uint8_t *srcPtr = row + static_cast<size_t>(srcX) * 4U;
+                uint8x16_t vMinR = vdupq_n_u8(minR), vMaxR = vdupq_n_u8(maxR);
+                uint8x16_t vMinG = vdupq_n_u8(minG), vMaxG = vdupq_n_u8(maxG);
+                uint8x16_t vMinB = vdupq_n_u8(minB), vMaxB = vdupq_n_u8(maxB);
+                const uint8x8_t wR = vdup_n_u8(77U);
+                const uint8x8_t wG = vdup_n_u8(150U);
+                const uint8x8_t wB = vdup_n_u8(29U);
+                const uint16x8_t v128 = vdupq_n_u16(128U);
+                for (; tx + 16 <= tileSize; tx += 16) {
+                    const uint8x16x4_t rgba = vld4q_u8(srcPtr + static_cast<size_t>(tx) * 4U);
+                    vMinR = vminq_u8(vMinR, rgba.val[0]); vMaxR = vmaxq_u8(vMaxR, rgba.val[0]);
+                    vMinG = vminq_u8(vMinG, rgba.val[1]); vMaxG = vmaxq_u8(vMaxG, rgba.val[1]);
+                    vMinB = vminq_u8(vMinB, rgba.val[2]); vMaxB = vmaxq_u8(vMaxB, rgba.val[2]);
+                    sumR += static_cast<uint64_t>(vaddlvq_u8(rgba.val[0]));
+                    sumG += static_cast<uint64_t>(vaddlvq_u8(rgba.val[1]));
+                    sumB += static_cast<uint64_t>(vaddlvq_u8(rgba.val[2]));
+
+                    uint16x8_t yLo = vmlal_u8(v128, vget_low_u8(rgba.val[0]), wR);
+                    yLo = vmlal_u8(yLo, vget_low_u8(rgba.val[1]), wG);
+                    yLo = vmlal_u8(yLo, vget_low_u8(rgba.val[2]), wB);
+                    uint16x8_t yHi = vmlal_u8(v128, vget_high_u8(rgba.val[0]), wR);
+                    yHi = vmlal_u8(yHi, vget_high_u8(rgba.val[1]), wG);
+                    yHi = vmlal_u8(yHi, vget_high_u8(rgba.val[2]), wB);
+                    vst1q_u8(yRow + tx, vcombine_u8(vshrn_n_u16(yLo, 8), vshrn_n_u16(yHi, 8)));
+                }
+                minR = vminvq_u8(vMinR); maxR = vmaxvq_u8(vMaxR);
+                minG = vminvq_u8(vMinG); maxG = vmaxvq_u8(vMaxG);
+                minB = vminvq_u8(vMinB); maxB = vmaxvq_u8(vMaxB);
+            }
+#endif
+            for (; tx < tileSize; ++tx) {
+                const int sx = contiguousX ? (srcX + tx) : clampedX[static_cast<size_t>(tx)];
+                const uint8_t *px = row + static_cast<size_t>(sx) * 4U;
+                const uint8_t r = px[0];
+                const uint8_t g = px[1];
+                const uint8_t b = px[2];
+                const uint8_t a = px[3];
+
+                if (r < minR) minR = r;
+                if (r > maxR) maxR = r;
+                if (g < minG) minG = g;
+                if (g > maxG) maxG = g;
+                if (b < minB) minB = b;
+                if (b > maxB) maxB = b;
+                if (a < minA) minA = a;
+                if (a > maxA) maxA = a;
+
+                if (unpremul && static_cast<int>(maxA) - static_cast<int>(minA) > 1) {
+                    earlyNeural = true;
+                    break;
+                }
+                sumR += r;
+                sumG += g;
+                sumB += b;
+                yRow[tx] = static_cast<uint8_t>(
+                        (77U * static_cast<uint32_t>(r) +
+                         150U * static_cast<uint32_t>(g) +
+                         29U * static_cast<uint32_t>(b) + 128U) >> 8U);
+            }
+
+            if (!earlyNeural && ty >= 2) {
+                const uint8_t *yPrev = lumaRows.data() + static_cast<size_t>((ty - 2) % 3) * static_cast<size_t>(tileSize);
+                const uint8_t *yCur = lumaRows.data() + static_cast<size_t>((ty - 1) % 3) * static_cast<size_t>(tileSize);
+                const uint8_t *yNext = yRow;
+                int x = 1;
+#if defined(__aarch64__)
+                const uint8x16_t vTen = vdupq_n_u8(10U);
+                const uint8x16_t vSix = vdupq_n_u8(6U);
+                for (; x + 16 <= tileSize - 1; x += 16) {
+                    const uint8x16_t c = vld1q_u8(yCur + x);
+                    const uint8x16_t l = vld1q_u8(yCur + x - 1);
+                    const uint8x16_t r = vld1q_u8(yCur + x + 1);
+                    const uint8x16_t u = vld1q_u8(yPrev + x);
+                    const uint8x16_t d = vld1q_u8(yNext + x);
+                    const uint8x16_t grad = vqaddq_u8(vabdq_u8(r, l), vabdq_u8(d, u));
+                    if (vmaxvq_u8(vcgtq_u8(grad, vTen)) != 0U) {
+                        earlyNeural = true;
+                        break;
+                    }
+                    const uint8x16_t ul = vld1q_u8(yPrev + x - 1);
+                    const uint8x16_t ur = vld1q_u8(yPrev + x + 1);
+                    const uint8x16_t dl = vld1q_u8(yNext + x - 1);
+                    const uint8x16_t dr = vld1q_u8(yNext + x + 1);
+                    const uint8x16_t mn = vminq_u8(vminq_u8(vminq_u8(c, l), vminq_u8(r, u)), vminq_u8(vminq_u8(d, ul), vminq_u8(ur, vminq_u8(dl, dr))));
+                    const uint8x16_t mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(c, l), vmaxq_u8(r, u)), vmaxq_u8(vmaxq_u8(d, ul), vmaxq_u8(ur, vmaxq_u8(dl, dr))));
+                    if (vmaxvq_u8(vcgtq_u8(vsubq_u8(mx, mn), vSix)) != 0U) {
+                        earlyNeural = true;
+                        break;
+                    }
+                    const int16x8_t cLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(c)));
+                    const int16x8_t cHi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(c)));
+                    const int16x8_t nLo = vreinterpretq_s16_u16(vaddq_u16(vaddl_u8(vget_low_u8(l), vget_low_u8(r)), vaddl_u8(vget_low_u8(u), vget_low_u8(d))));
+                    const int16x8_t nHi = vreinterpretq_s16_u16(vaddq_u16(vaddl_u8(vget_high_u8(l), vget_high_u8(r)), vaddl_u8(vget_high_u8(u), vget_high_u8(d))));
+                    const uint16x8_t lapLo = vreinterpretq_u16_s16(vabdq_s16(vshlq_n_s16(cLo, 2), nLo));
+                    const uint16x8_t lapHi = vreinterpretq_u16_s16(vabdq_s16(vshlq_n_s16(cHi, 2), nHi));
+                    lapSum += static_cast<uint64_t>(vaddlvq_u16(lapLo)) + static_cast<uint64_t>(vaddlvq_u16(lapHi));
+                }
+#endif
+                for (; !earlyNeural && x < tileSize - 1; ++x) {
+                    const int c = static_cast<int>(yCur[x]);
+                    const int l = static_cast<int>(yCur[x - 1]);
+                    const int r = static_cast<int>(yCur[x + 1]);
+                    const int u = static_cast<int>(yPrev[x]);
+                    const int d = static_cast<int>(yNext[x]);
+                    const int grad = std::abs(r - l) + std::abs(d - u);
+                    if (grad > 10) {
+                        earlyNeural = true;
+                        break;
+                    }
+                    int mn = c;
+                    int mx = c;
+                    const int n8[8] = {
+                        static_cast<int>(yPrev[x - 1]), u, static_cast<int>(yPrev[x + 1]),
+                        l, r,
+                        static_cast<int>(yNext[x - 1]), d, static_cast<int>(yNext[x + 1])
+                    };
+                    for (int k = 0; k < 8; ++k) {
+                        if (n8[k] < mn) mn = n8[k];
+                        if (n8[k] > mx) mx = n8[k];
+                    }
+                    if (mx - mn > 6) {
+                        earlyNeural = true;
+                        break;
+                    }
+                    lapSum += static_cast<uint64_t>(std::abs(4 * c - l - r - u - d));
+                }
+            }
+        }
+
+        if (!earlyNeural) {
+            if (unpremul && maxA == 0U) {
+                if (outSolidRgb != nullptr) {
+                    outSolidRgb[0] = 0.0f; outSolidRgb[1] = 0.0f; outSolidRgb[2] = 0.0f;
+                }
+                return kTileSolid;
+            }
+            const bool alphaUniform = !unpremul || (minA == maxA && (minA == 255U || minA > 0U));
+            if (alphaUniform &&
+                static_cast<int>(maxR) - static_cast<int>(minR) <= 2 &&
+                static_cast<int>(maxG) - static_cast<int>(minG) <= 2 &&
+                static_cast<int>(maxB) - static_cast<int>(minB) <= 2) {
+                const double totalPx = static_cast<double>(tileSize) * static_cast<double>(tileSize);
+                const double denom = (unpremul && minA < 255U) ? (totalPx * static_cast<double>(minA)) : (totalPx * 255.0);
+                if (outSolidRgb != nullptr) {
+                    outSolidRgb[0] = clamp01(static_cast<float>(static_cast<double>(sumR) / denom));
+                    outSolidRgb[1] = clamp01(static_cast<float>(static_cast<double>(sumG) / denom));
+                    outSolidRgb[2] = clamp01(static_cast<float>(static_cast<double>(sumB) / denom));
+                }
+                return kTileSolid;
+            }
+
+            const uint64_t interiorCount =
+                    static_cast<uint64_t>(tileSize - 2) * static_cast<uint64_t>(tileSize - 2);
+            if ((!unpremul || minA == 255U) && lapSum * 5ULL <= interiorCount * 6ULL) {
+                return kTileSmooth;
+            }
+        }
+
+        extractLockedRectToSlot(
+                srcBase, srcStride, srcW, srcH, srcX, srcY,
+                dstRaw, tileSize, 0, 0, tileSize, tileSize,
+                unpremul, dstBufferFormat);
+        return kTileNeural;
+    } catch (const std::bad_alloc &) {
+        LOGE("probeAndExtractLocked: bad_alloc");
+        return kTileError;
+    }
+}
+
+bool synthesizeBypassLocked(
+        const LockedBitmap *src,
+        void *dstRaw,
+        int srcX,
+        int srcY,
+        int tileSize,
+        int tileOutSize,
+        bool unpremul,
+        int dstBufferFormat,
+        int mode,
+        float solidR,
+        float solidG,
+        float solidB) {
+    if (dstRaw == nullptr || tileSize <= 0 || tileOutSize <= 0 || !isValidBufferFormat(dstBufferFormat)) {
+        return false;
+    }
+    if (mode == kTileSolid) {
+        fillConstantColor(dstRaw, tileOutSize, dstBufferFormat, solidR, solidG, solidB);
+        return true;
+    }
+    if (mode != kTileSmooth || src == nullptr || src->pixels == nullptr || src->width <= 0 || src->height <= 0) {
+        return false;
+    }
+    try {
+        const int srcW = src->width;
+        const int srcH = src->height;
+        const uint32_t srcStride = src->stride;
+        const uint8_t *srcBase = src->pixels;
+
+        const float ratio = static_cast<float>(tileSize) / static_cast<float>(tileOutSize);
+        std::vector<int> ixLut(static_cast<size_t>(tileOutSize) * 4U);
+        std::vector<float> wxLut(static_cast<size_t>(tileOutSize) * 4U);
+        for (int u = 0; u < tileOutSize; ++u) {
+            const float fx = static_cast<float>(srcX) + (static_cast<float>(u) + 0.5f) * ratio - 0.5f;
+            const int ix = static_cast<int>(std::floor(fx));
+            const float tx = fx - static_cast<float>(ix);
+            float w[4];
+            catmullRomWeights(tx, w);
+            for (int k = 0; k < 4; ++k) {
+                ixLut[static_cast<size_t>(u) * 4U + static_cast<size_t>(k)] = clampInt(ix - 1 + k, 0, srcW - 1);
+                wxLut[static_cast<size_t>(u) * 4U + static_cast<size_t>(k)] = w[k];
+            }
+        }
+
+        const size_t rowFloats = static_cast<size_t>(tileOutSize);
+        std::vector<float> hRing(4U * 3U * rowFloats, 0.0f);
+        int cachedSy[4] = {-999999, -999999, -999999, -999999};
+
+        auto getHorizRow = [&](int sy, int ringSlot) -> const float * {
+            const int clampedSy = clampInt(sy, 0, srcH - 1);
+            float *slotBase = hRing.data() + static_cast<size_t>(ringSlot) * 3U * rowFloats;
+            if (cachedSy[ringSlot] == clampedSy) {
+                return slotBase;
+            }
+            cachedSy[ringSlot] = clampedSy;
+            float *rOut = slotBase;
+            float *gOut = slotBase + rowFloats;
+            float *bOut = slotBase + rowFloats * 2U;
+            const uint8_t *sRow = srcBase + static_cast<size_t>(clampedSy) * srcStride;
+
+            for (int u = 0; u < tileOutSize; ++u) {
+                const int *ix = ixLut.data() + static_cast<size_t>(u) * 4U;
+                const float *wx = wxLut.data() + static_cast<size_t>(u) * 4U;
+                float accR = 0.0f, accG = 0.0f, accB = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    const uint8_t *p = sRow + static_cast<size_t>(ix[k]) * 4U;
+                    float pr = static_cast<float>(p[0]) * kInv255;
+                    float pg = static_cast<float>(p[1]) * kInv255;
+                    float pb = static_cast<float>(p[2]) * kInv255;
+                    if (unpremul) {
+                        const uint8_t a = p[3];
+                        if (a == 0U) {
+                            pr = 0.0f; pg = 0.0f; pb = 0.0f;
+                        } else if (a < 255U) {
+                            const float scaleA = 255.0f / static_cast<float>(a);
+                            pr = clamp01(pr * scaleA);
+                            pg = clamp01(pg * scaleA);
+                            pb = clamp01(pb * scaleA);
+                        }
+                    }
+                    accR += wx[k] * pr;
+                    accG += wx[k] * pg;
+                    accB += wx[k] * pb;
+                }
+                rOut[u] = accR;
+                gOut[u] = accG;
+                bOut[u] = accB;
+            }
+            return slotBase;
+        };
+
+        const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
+        const bool needTmpRow = (dstBufferFormat != kBufFmtNchwFp32);
+        auto *dstR32 = (dstBufferFormat == kBufFmtNchwFp32) ? static_cast<float *>(dstRaw) : nullptr;
+        float *dstG32 = (dstBufferFormat == kBufFmtNchwFp32) ? (dstR32 + planePixels) : nullptr;
+        float *dstB32 = (dstBufferFormat == kBufFmtNchwFp32) ? (dstG32 + planePixels) : nullptr;
+        std::vector<float> tmpOutRow;
+        if (needTmpRow) {
+            tmpOutRow.resize(rowFloats * 3U);
+        }
+
+        for (int v = 0; v < tileOutSize; ++v) {
+            const float fy = static_cast<float>(srcY) + (static_cast<float>(v) + 0.5f) * ratio - 0.5f;
+            const int iy = static_cast<int>(std::floor(fy));
+            const float ty = fy - static_cast<float>(iy);
+            float wy[4];
+            catmullRomWeights(ty, wy);
+
+            const float *rows[4];
+            for (int k = 0; k < 4; ++k) {
+                const int sy = iy - 1 + k;
+                rows[k] = getHorizRow(sy, ((sy % 4) + 4) % 4);
+            }
+
+            const size_t outOff = static_cast<size_t>(v) * rowFloats;
+            float *outR = needTmpRow ? tmpOutRow.data() : (dstR32 + outOff);
+            float *outG = needTmpRow ? (tmpOutRow.data() + rowFloats) : (dstG32 + outOff);
+            float *outB = needTmpRow ? (tmpOutRow.data() + rowFloats * 2U) : (dstB32 + outOff);
+
+            for (int c = 0; c < 3; ++c) {
+                float *dstC = (c == 0) ? outR : ((c == 1) ? outG : outB);
+                const size_t cOff = static_cast<size_t>(c) * rowFloats;
+                const float *r0 = rows[0] + cOff;
+                const float *r1 = rows[1] + cOff;
+                const float *r2 = rows[2] + cOff;
+                const float *r3 = rows[3] + cOff;
+                int u = 0;
+#if SR_USE_NEON
+                const float32x4_t zero = vdupq_n_f32(0.0f);
+                const float32x4_t one = vdupq_n_f32(1.0f);
+                for (; u + 4 <= tileOutSize; u += 4) {
+                    float32x4_t acc = vmulq_n_f32(vld1q_f32(r0 + u), wy[0]);
+                    acc = vfmaq_n_f32(acc, vld1q_f32(r1 + u), wy[1]);
+                    acc = vfmaq_n_f32(acc, vld1q_f32(r2 + u), wy[2]);
+                    acc = vfmaq_n_f32(acc, vld1q_f32(r3 + u), wy[3]);
+                    vst1q_f32(dstC + u, vminq_f32(one, vmaxq_f32(zero, acc)));
+                }
+#endif
+                for (; u < tileOutSize; ++u) {
+                    dstC[u] = clamp01(wy[0] * r0[u] + wy[1] * r1[u] + wy[2] * r2[u] + wy[3] * r3[u]);
+                }
+            }
+
+            if (needTmpRow) {
+                storeTileRowFromFp32(dstRaw, planePixels, outOff, tileOutSize, dstBufferFormat, outR, outG, outB);
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc &) {
+        LOGE("synthesizeBypassLocked: bad_alloc");
+        return false;
+    }
+}
+
+}  // namespace sr_tile
+
+extern "C" {
+
 JNIEXPORT jint JNICALL
 Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
         JNIEnv *env,
@@ -898,14 +1568,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
         jint srcY,
         jint tileSize,
         jboolean unpremultiplyAlpha,
-        jboolean dstIsFp16,
+        jint dstBufferFormat,
         jfloatArray outSolidRgb) {
-    if (srcBitmap == nullptr || dstInputByteBuffer == nullptr || tileSize < 8) {
+    if (srcBitmap == nullptr || dstInputByteBuffer == nullptr || tileSize < 8 || !isValidBufferFormat(dstBufferFormat)) {
         return kTileError;
     }
-
-    const bool writeFp16 = (dstIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(writeFp16 ? sizeof(uint16_t) : sizeof(float));
+    const jlong elemBytes = static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
     void *dstRaw = env->GetDirectBufferAddress(dstInputByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstInputByteBuffer);
     const jlong requiredBytes =
@@ -913,7 +1581,6 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
     if (dstRaw == nullptr || dstCapacity < requiredBytes) {
         return kTileError;
     }
-
     AndroidBitmapInfo srcInfo{};
     if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
         srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
@@ -921,167 +1588,25 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
         srcInfo.stride < srcInfo.width * 4U) {
         return kTileError;
     }
-
     void *srcPixels = nullptr;
     if (AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
         srcPixels == nullptr) {
         return kTileError;
     }
     ScopedBitmapUnlock srcGuard(env, srcBitmap);
-    try {
-    const int srcW = static_cast<int>(srcInfo.width);
-    const int srcH = static_cast<int>(srcInfo.height);
-    const uint32_t srcStride = srcInfo.stride;
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-    const bool unpremul = (unpremultiplyAlpha == JNI_TRUE);
-    const bool contiguousX = (srcX >= 0 && srcX + tileSize <= srcW);
-
-    std::vector<int> clampedX;
-    if (!contiguousX) {
-        clampedX.resize(static_cast<size_t>(tileSize));
-        for (int tx = 0; tx < tileSize; ++tx) {
-            clampedX[static_cast<size_t>(tx)] = clampInt(srcX + tx, 0, srcW - 1);
-        }
-    }
-
-    uint8_t minR = 255U, maxR = 0U;
-    uint8_t minG = 255U, maxG = 0U;
-    uint8_t minB = 255U, maxB = 0U;
-    uint8_t minA = 255U, maxA = 0U;
-    uint64_t sumR = 0ULL, sumG = 0ULL, sumB = 0ULL;
-    uint64_t lapSum = 0ULL;
-
-    std::vector<uint8_t> lumaRows(static_cast<size_t>(tileSize) * 3U, 0U);
-    bool earlyNeural = false;
-
-    for (int ty = 0; ty < tileSize && !earlyNeural; ++ty) {
-        const int sy = clampInt(srcY + ty, 0, srcH - 1);
-        const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
-        uint8_t *yRow = lumaRows.data() + static_cast<size_t>(ty % 3) * static_cast<size_t>(tileSize);
-
-        for (int tx = 0; tx < tileSize; ++tx) {
-            const int sx = contiguousX ? (srcX + tx) : clampedX[static_cast<size_t>(tx)];
-            const uint8_t *px = row + static_cast<size_t>(sx) * 4U;
-            const uint8_t r = px[0];
-            const uint8_t g = px[1];
-            const uint8_t b = px[2];
-            const uint8_t a = px[3];
-
-            if (r < minR) minR = r;
-            if (r > maxR) maxR = r;
-            if (g < minG) minG = g;
-            if (g > maxG) maxG = g;
-            if (b < minB) minB = b;
-            if (b > maxB) maxB = b;
-            if (a < minA) minA = a;
-            if (a > maxA) maxA = a;
-
-            if (unpremul && static_cast<int>(maxA) - static_cast<int>(minA) > 1) {
-                earlyNeural = true;
-                break;
-            }
-            sumR += r;
-            sumG += g;
-            sumB += b;
-            yRow[tx] = static_cast<uint8_t>(
-                    (77U * static_cast<uint32_t>(r) +
-                     150U * static_cast<uint32_t>(g) +
-                     29U * static_cast<uint32_t>(b) + 128U) >> 8U);
-        }
-
-        if (!earlyNeural && ty >= 2) {
-            const uint8_t *yPrev = lumaRows.data() + static_cast<size_t>((ty - 2) % 3) * static_cast<size_t>(tileSize);
-            const uint8_t *yCur = lumaRows.data() + static_cast<size_t>((ty - 1) % 3) * static_cast<size_t>(tileSize);
-            const uint8_t *yNext = yRow;
-            for (int tx = 1; tx < tileSize - 1; ++tx) {
-                const int c = static_cast<int>(yCur[tx]);
-                const int l = static_cast<int>(yCur[tx - 1]);
-                const int r = static_cast<int>(yCur[tx + 1]);
-                const int u = static_cast<int>(yPrev[tx]);
-                const int d = static_cast<int>(yNext[tx]);
-                const int grad = std::abs(r - l) + std::abs(d - u);
-                if (grad > 10) {
-                    earlyNeural = true;
-                    break;
-                }
-                int mn = c;
-                int mx = c;
-                const int n8[8] = {
-                    static_cast<int>(yPrev[tx - 1]), u, static_cast<int>(yPrev[tx + 1]),
-                    l, r,
-                    static_cast<int>(yNext[tx - 1]), d, static_cast<int>(yNext[tx + 1])
-                };
-                for (int k = 0; k < 8; ++k) {
-                    if (n8[k] < mn) mn = n8[k];
-                    if (n8[k] > mx) mx = n8[k];
-                }
-                if (mx - mn > 6) {
-                    earlyNeural = true;
-                    break;
-                }
-                lapSum += static_cast<uint64_t>(std::abs(4 * c - l - r - u - d));
-            }
-        }
-    }
-
-    if (!earlyNeural) {
-        if (unpremul && maxA == 0U) {
-            srcGuard.unlock();
-            if (outSolidRgb != nullptr && env->GetArrayLength(outSolidRgb) >= 3) {
-                const jfloat zeros[3] = {0.0f, 0.0f, 0.0f};
-                env->SetFloatArrayRegion(outSolidRgb, 0, 3, zeros);
-            }
-            return kTileSolid;
-        }
-        const bool alphaUniform = !unpremul || (minA == maxA && (minA == 255U || minA > 0U));
-        if (alphaUniform &&
-            static_cast<int>(maxR) - static_cast<int>(minR) <= 2 &&
-            static_cast<int>(maxG) - static_cast<int>(minG) <= 2 &&
-            static_cast<int>(maxB) - static_cast<int>(minB) <= 2) {
-            const double totalPx = static_cast<double>(tileSize) * static_cast<double>(tileSize);
-            const double denom = (unpremul && minA < 255U) ? (totalPx * static_cast<double>(minA)) : (totalPx * 255.0);
-            const jfloat rgb[3] = {
-                clamp01(static_cast<float>(static_cast<double>(sumR) / denom)),
-                clamp01(static_cast<float>(static_cast<double>(sumG) / denom)),
-                clamp01(static_cast<float>(static_cast<double>(sumB) / denom)),
-            };
-            srcGuard.unlock();
-            if (outSolidRgb != nullptr && env->GetArrayLength(outSolidRgb) >= 3) {
-                env->SetFloatArrayRegion(outSolidRgb, 0, 3, rgb);
-            }
-            return kTileSolid;
-        }
-
-        const uint64_t interiorCount =
-                static_cast<uint64_t>(tileSize - 2) * static_cast<uint64_t>(tileSize - 2);
-        // Mean Laplacian <= 1.2 guarantees zero fine texture or halftone screentone dots.
-        if ((!unpremul || minA == 255U) && lapSum * 5ULL <= interiorCount * 6ULL) {
-            srcGuard.unlock();
-            return kTileSmooth;
-        }
-    }
-
-    extractLockedRectToPlanarSlot(
-            srcBase,
-            srcStride,
-            srcW,
-            srcH,
-            srcX,
-            srcY,
-            dstRaw,
-            tileSize,
-            0,
-            0,
-            tileSize,
-            tileSize,
-            unpremul,
-            writeFp16);
+    float solidRgb[3] = {0.0f, 0.0f, 0.0f};
+    const sr_tile::LockedBitmap locked{
+            static_cast<const uint8_t *>(srcPixels),
+            static_cast<int>(srcInfo.width),
+            static_cast<int>(srcInfo.height),
+            srcInfo.stride};
+    const int mode = sr_tile::probeAndExtractLocked(
+            locked, dstRaw, srcX, srcY, tileSize, unpremultiplyAlpha == JNI_TRUE, dstBufferFormat, solidRgb);
     srcGuard.unlock();
-    return kTileNeural;
-    } catch (const std::bad_alloc &) {
-        LOGE("nativeProbeAndExtractIfNeural: bad_alloc");
-        return kTileError;
+    if (mode == kTileSolid && outSolidRgb != nullptr && env->GetArrayLength(outSolidRgb) >= 3) {
+        env->SetFloatArrayRegion(outSolidRgb, 0, 3, solidRgb);
     }
+    return mode;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1095,16 +1620,15 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeSynthesizeBypassTile(
         jint tileSize,
         jint tileOutSize,
         jboolean unpremultiplyAlpha,
-        jboolean dstIsFp16,
+        jint dstBufferFormat,
         jint mode,
         jfloat solidR,
         jfloat solidG,
         jfloat solidB) {
-    if (dstOutputByteBuffer == nullptr || tileSize <= 0 || tileOutSize <= 0) {
+    if (dstOutputByteBuffer == nullptr || tileSize <= 0 || tileOutSize <= 0 || !isValidBufferFormat(dstBufferFormat)) {
         return JNI_FALSE;
     }
-    const bool writeFp16 = (dstIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(writeFp16 ? sizeof(uint16_t) : sizeof(float));
+    const jlong elemBytes = static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
     void *dstRaw = env->GetDirectBufferAddress(dstOutputByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstOutputByteBuffer);
     const jlong requiredBytes =
@@ -1112,15 +1636,15 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeSynthesizeBypassTile(
     if (dstRaw == nullptr || dstCapacity < requiredBytes) {
         return JNI_FALSE;
     }
-
     if (mode == kTileSolid) {
-        fillPlanarConstantColor(dstRaw, tileOutSize, writeFp16, solidR, solidG, solidB);
-        return JNI_TRUE;
+        return sr_tile::synthesizeBypassLocked(
+                nullptr, dstRaw, srcX, srcY, tileSize, tileOutSize,
+                unpremultiplyAlpha == JNI_TRUE, dstBufferFormat, mode, solidR, solidG, solidB)
+                ? JNI_TRUE : JNI_FALSE;
     }
     if (mode != kTileSmooth || srcBitmap == nullptr) {
         return JNI_FALSE;
     }
-
     AndroidBitmapInfo srcInfo{};
     if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
         srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
@@ -1134,143 +1658,16 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeSynthesizeBypassTile(
         return JNI_FALSE;
     }
     ScopedBitmapUnlock srcGuard(env, srcBitmap);
-    try {
-    const int srcW = static_cast<int>(srcInfo.width);
-    const int srcH = static_cast<int>(srcInfo.height);
-    const uint32_t srcStride = srcInfo.stride;
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-    const bool unpremul = (unpremultiplyAlpha == JNI_TRUE);
-
-    const float ratio = static_cast<float>(tileSize) / static_cast<float>(tileOutSize);
-    std::vector<int> ixLut(static_cast<size_t>(tileOutSize) * 4U);
-    std::vector<float> wxLut(static_cast<size_t>(tileOutSize) * 4U);
-    for (int u = 0; u < tileOutSize; ++u) {
-        const float fx = static_cast<float>(srcX) + (static_cast<float>(u) + 0.5f) * ratio - 0.5f;
-        const int ix = static_cast<int>(std::floor(fx));
-        const float tx = fx - static_cast<float>(ix);
-        float w[4];
-        catmullRomWeights(tx, w);
-        for (int k = 0; k < 4; ++k) {
-            ixLut[static_cast<size_t>(u) * 4U + static_cast<size_t>(k)] = clampInt(ix - 1 + k, 0, srcW - 1);
-            wxLut[static_cast<size_t>(u) * 4U + static_cast<size_t>(k)] = w[k];
-        }
-    }
-
-    // 4-row ring cache of horizontally interpolated planar RGB rows [4][3][tileOutSize].
-    const size_t rowFloats = static_cast<size_t>(tileOutSize);
-    std::vector<float> hRing(4U * 3U * rowFloats, 0.0f);
-    int cachedSy[4] = {-999999, -999999, -999999, -999999};
-
-    auto getHorizRow = [&](int sy, int ringSlot) -> const float * {
-        const int clampedSy = clampInt(sy, 0, srcH - 1);
-        float *slotBase = hRing.data() + static_cast<size_t>(ringSlot) * 3U * rowFloats;
-        if (cachedSy[ringSlot] == clampedSy) {
-            return slotBase;
-        }
-        cachedSy[ringSlot] = clampedSy;
-        float *rOut = slotBase;
-        float *gOut = slotBase + rowFloats;
-        float *bOut = slotBase + rowFloats * 2U;
-        const uint8_t *sRow = srcBase + static_cast<size_t>(clampedSy) * srcStride;
-
-        for (int u = 0; u < tileOutSize; ++u) {
-            const int *ix = ixLut.data() + static_cast<size_t>(u) * 4U;
-            const float *wx = wxLut.data() + static_cast<size_t>(u) * 4U;
-            float accR = 0.0f, accG = 0.0f, accB = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-                const uint8_t *p = sRow + static_cast<size_t>(ix[k]) * 4U;
-                float pr = static_cast<float>(p[0]) * kInv255;
-                float pg = static_cast<float>(p[1]) * kInv255;
-                float pb = static_cast<float>(p[2]) * kInv255;
-                if (unpremul) {
-                    const uint8_t a = p[3];
-                    if (a == 0U) {
-                        pr = 0.0f; pg = 0.0f; pb = 0.0f;
-                    } else if (a < 255U) {
-                        const float scaleA = 255.0f / static_cast<float>(a);
-                        pr = clamp01(pr * scaleA);
-                        pg = clamp01(pg * scaleA);
-                        pb = clamp01(pb * scaleA);
-                    }
-                }
-                accR += wx[k] * pr;
-                accG += wx[k] * pg;
-                accB += wx[k] * pb;
-            }
-            rOut[u] = accR;
-            gOut[u] = accG;
-            bOut[u] = accB;
-        }
-        return slotBase;
-    };
-
-    const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
-    auto *dstR32 = writeFp16 ? nullptr : static_cast<float *>(dstRaw);
-    float *dstG32 = writeFp16 ? nullptr : (dstR32 + planePixels);
-    float *dstB32 = writeFp16 ? nullptr : (dstG32 + planePixels);
-    auto *dstR16 = writeFp16 ? static_cast<uint16_t *>(dstRaw) : nullptr;
-    uint16_t *dstG16 = writeFp16 ? (dstR16 + planePixels) : nullptr;
-    uint16_t *dstB16 = writeFp16 ? (dstG16 + planePixels) : nullptr;
-    std::vector<float> tmpOutRow;
-    if (writeFp16) {
-        tmpOutRow.resize(rowFloats * 3U);
-    }
-
-    for (int v = 0; v < tileOutSize; ++v) {
-        const float fy = static_cast<float>(srcY) + (static_cast<float>(v) + 0.5f) * ratio - 0.5f;
-        const int iy = static_cast<int>(std::floor(fy));
-        const float ty = fy - static_cast<float>(iy);
-        float wy[4];
-        catmullRomWeights(ty, wy);
-
-        const float *rows[4];
-        for (int k = 0; k < 4; ++k) {
-            const int sy = iy - 1 + k;
-            rows[k] = getHorizRow(sy, ((sy % 4) + 4) % 4);
-        }
-
-        const size_t outOff = static_cast<size_t>(v) * rowFloats;
-        float *outR = writeFp16 ? tmpOutRow.data() : (dstR32 + outOff);
-        float *outG = writeFp16 ? (tmpOutRow.data() + rowFloats) : (dstG32 + outOff);
-        float *outB = writeFp16 ? (tmpOutRow.data() + rowFloats * 2U) : (dstB32 + outOff);
-
-        for (int c = 0; c < 3; ++c) {
-            float *dstC = (c == 0) ? outR : ((c == 1) ? outG : outB);
-            const size_t cOff = static_cast<size_t>(c) * rowFloats;
-            const float *r0 = rows[0] + cOff;
-            const float *r1 = rows[1] + cOff;
-            const float *r2 = rows[2] + cOff;
-            const float *r3 = rows[3] + cOff;
-            int u = 0;
-#if SR_USE_NEON
-            const float32x4_t zero = vdupq_n_f32(0.0f);
-            const float32x4_t one = vdupq_n_f32(1.0f);
-            for (; u + 4 <= tileOutSize; u += 4) {
-                float32x4_t acc = vmulq_n_f32(vld1q_f32(r0 + u), wy[0]);
-                acc = vfmaq_n_f32(acc, vld1q_f32(r1 + u), wy[1]);
-                acc = vfmaq_n_f32(acc, vld1q_f32(r2 + u), wy[2]);
-                acc = vfmaq_n_f32(acc, vld1q_f32(r3 + u), wy[3]);
-                vst1q_f32(dstC + u, vminq_f32(one, vmaxq_f32(zero, acc)));
-            }
-#endif
-            for (; u < tileOutSize; ++u) {
-                dstC[u] = clamp01(wy[0] * r0[u] + wy[1] * r1[u] + wy[2] * r2[u] + wy[3] * r3[u]);
-            }
-        }
-
-        if (writeFp16) {
-            convertFp32RowToFp16(outR, dstR16 + outOff, tileOutSize);
-            convertFp32RowToFp16(outG, dstG16 + outOff, tileOutSize);
-            convertFp32RowToFp16(outB, dstB16 + outOff, tileOutSize);
-        }
-    }
-
+    const sr_tile::LockedBitmap locked{
+            static_cast<const uint8_t *>(srcPixels),
+            static_cast<int>(srcInfo.width),
+            static_cast<int>(srcInfo.height),
+            srcInfo.stride};
+    const bool ok = sr_tile::synthesizeBypassLocked(
+            &locked, dstRaw, srcX, srcY, tileSize, tileOutSize,
+            unpremultiplyAlpha == JNI_TRUE, dstBufferFormat, mode, solidR, solidG, solidB);
     srcGuard.unlock();
-    return JNI_TRUE;
-    } catch (const std::bad_alloc &) {
-        LOGE("nativeSynthesizeBypassTile: bad_alloc");
-        return JNI_FALSE;
-    }
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1283,9 +1680,9 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
         jintArray patchRects,
         jint patchCount,
         jboolean unpremultiplyAlpha,
-        jboolean dstIsFp16) {
+        jint dstBufferFormat) {
     if (srcBitmap == nullptr || dstByteBuffer == nullptr || patchRects == nullptr ||
-        tileSize <= 0 || patchCount <= 0) {
+        tileSize <= 0 || patchCount <= 0 || !isValidBufferFormat(dstBufferFormat)) {
         return JNI_FALSE;
     }
 
@@ -1301,8 +1698,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
         return JNI_FALSE;
     }
 
-    const bool writeFp16 = (dstIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(writeFp16 ? sizeof(uint16_t) : sizeof(float));
+    const jlong elemBytes = static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
     void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
     const jlong requiredBytes =
@@ -1325,7 +1721,6 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
         return JNI_FALSE;
     }
     ScopedBitmapUnlock srcGuard(env, srcBitmap);
-    // Zero-initialize background canvas in case fewer than 4 quadrants are occupied (e.g., K=3).
     std::memset(dstRaw, 0, static_cast<size_t>(requiredBytes));
 
     const int srcW = static_cast<int>(srcInfo.width);
@@ -1347,7 +1742,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
             srcGuard.unlock();
             return JNI_FALSE;
         }
-        extractLockedRectToPlanarSlot(
+        extractLockedRectToSlot(
                 srcBase,
                 srcStride,
                 srcW,
@@ -1361,7 +1756,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
                 slotW,
                 slotH,
                 unpremul,
-                writeFp16);
+                dstBufferFormat);
     }
 
     srcGuard.unlock();
@@ -1371,6 +1766,311 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
         return JNI_FALSE;
     }
 }
+
+}  // extern "C"
+
+namespace sr_tile {
+
+bool blendTileRowStripLocked(
+        const void *srcRaw,
+        const LockedBitmap *alphaSrc,
+        const LockedMutableBitmap &dst,
+        int tileOutSize,
+        int overlapOut,
+        int dstX,
+        int dstY,
+        int validX0,
+        int validY0,
+        int validW,
+        int validH,
+        bool hasLeftOverlap,
+        bool hasTopOverlap,
+        bool keepRightOverlap,
+        bool keepBottomOverlap,
+        bool applyAlphaFromSrc,
+        int64_t stripHandle,
+        const BlockMaskView &maskView,
+        int srcBufferFormat) {
+    if (srcRaw == nullptr || dst.pixels == nullptr || dst.width <= 0 || dst.height <= 0 ||
+        tileOutSize <= 0 || validW <= 0 || validH <= 0 || overlapOut < 0 ||
+        validX0 < 0 || validY0 < 0 ||
+        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize ||
+        !isValidBufferFormat(srcBufferFormat)) {
+        return false;
+    }
+    try {
+        BlockMaskSampler mask{};
+        mask.initFromView(maskView);
+
+        const bool needStrip = hasLeftOverlap || hasTopOverlap || keepRightOverlap || keepBottomOverlap;
+        if (needStrip && overlapOut <= 0) {
+            return false;
+        }
+        const int emitW = keepRightOverlap ? (validW - overlapOut) : validW;
+        const int emitH = keepBottomOverlap ? (validH - overlapOut) : validH;
+        if (emitW < 0 || emitH < 0) {
+            return false;
+        }
+        if ((hasLeftOverlap && validW < overlapOut) || (hasTopOverlap && validH < overlapOut)) {
+            return false;
+        }
+        const int dstW = dst.width;
+        const int dstH = dst.height;
+        if (dstX < 0 || dstY < 0 || dstX + emitW > dstW || dstY + emitH > dstH) {
+            LOGE("blendTile: dst bounds mismatch dst=(%d,%d) emit=(%d,%d) img=(%d,%d)",
+                 dstX, dstY, emitW, emitH, dstW, dstH);
+            return false;
+        }
+        SrStripContext *ctx = nullptr;
+        if (needStrip) {
+            if (stripHandle == 0) {
+                return false;
+            }
+            ctx = reinterpret_cast<SrStripContext *>(stripHandle);
+            if (!ctx->ensureCapacity(dstW, tileOutSize, overlapOut)) {
+                return false;
+            }
+        }
+        if (applyAlphaFromSrc && (alphaSrc == nullptr || alphaSrc->pixels == nullptr ||
+                                  alphaSrc->width <= 0 || alphaSrc->height <= 0)) {
+            return false;
+        }
+
+        const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
+        std::vector<float> localScratch;
+        float *scratchBase = nullptr;
+        if (srcBufferFormat != kBufFmtNchwFp32) {
+            if (ctx != nullptr && ctx->rowScratch.size() >= static_cast<size_t>(validW) * 3U) {
+                scratchBase = ctx->rowScratch.data();
+            } else {
+                localScratch.resize(static_cast<size_t>(validW) * 3U);
+                scratchBase = localScratch.data();
+            }
+        }
+        float *scratchR = scratchBase;
+        float *scratchG = scratchBase != nullptr ? (scratchBase + validW) : nullptr;
+        float *scratchB = scratchBase != nullptr ? (scratchBase + static_cast<size_t>(validW) * 2U) : nullptr;
+
+        const uint8_t *srcBase = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->pixels : nullptr;
+        uint8_t *dstBase = dst.pixels;
+        const int srcImgW = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->width : 0;
+        const int srcImgH = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->height : 0;
+        const uint32_t srcStride = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->stride : 0U;
+        const uint32_t dstStride = dst.stride;
+
+        const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
+        const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
+        const float invScaleX = (applyAlphaFromSrc && dstW > 0)
+                ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
+                : 0.5f;
+        const float invScaleY = (applyAlphaFromSrc && dstH > 0)
+                ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
+                : 0.5f;
+        const bool opaqueUnmasked = (!mask.enabled && !applyAlphaFromSrc);
+        std::vector<float> tmpRight;
+
+        for (int r = 0; r < validH; ++r) {
+            const bool writingToDst = (r < emitH);
+            const bool blendTopRow = hasTopOverlap && (r < overlapOut);
+            uint8_t *dstRow = writingToDst
+                    ? (dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U)
+                    : nullptr;
+
+            if (srcBufferFormat == kBufFmtNhwcUint8 && writingToDst && !blendTopRow && opaqueUnmasked &&
+                !(keepRightOverlap && emitW < overlapOut)) {
+                const size_t srcRowOffset =
+                        static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
+                        static_cast<size_t>(validX0);
+                const auto *srcRgbRow = static_cast<const uint8_t *>(srcRaw) + srcRowOffset * 3U;
+                int xStart = 0;
+                if (hasLeftOverlap) {
+                    const int leftEnd = std::min(emitW, overlapOut);
+                    const float *leftColRow = ctx->colOverlap.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U;
+                    for (int xLocal = 0; xLocal < leftEnd; ++xLocal) {
+                        const float wx = weights[xLocal];
+                        const float oneMinusWx = 1.0f - wx;
+                        const size_t cIdx = static_cast<size_t>(xLocal) * 3U;
+                        const uint8_t *sp = srcRgbRow + cIdx;
+                        uint8_t *outPx = dstRow + static_cast<size_t>(xLocal) * 4U;
+                        outPx[0] = floatToUint8(leftColRow[cIdx + 0U] * oneMinusWx + (static_cast<float>(sp[0]) * kInv255) * wx);
+                        outPx[1] = floatToUint8(leftColRow[cIdx + 1U] * oneMinusWx + (static_cast<float>(sp[1]) * kInv255) * wx);
+                        outPx[2] = floatToUint8(leftColRow[cIdx + 2U] * oneMinusWx + (static_cast<float>(sp[2]) * kInv255) * wx);
+                        outPx[3] = 255U;
+                    }
+                    xStart = leftEnd;
+                }
+                if (xStart < emitW) {
+                    writeOpaqueRgbaFromNhwcUint8Row(
+                            dstRow + static_cast<size_t>(xStart) * 4U,
+                            srcRgbRow + static_cast<size_t>(xStart) * 3U,
+                            emitW - xStart);
+                }
+                if (keepRightOverlap) {
+                    float *dstColRow = ctx->colOverlap.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U;
+                    const uint8_t *rightSrc = srcRgbRow + static_cast<size_t>(emitW) * 3U;
+                    for (int k = 0; k < overlapOut; ++k) {
+                        const size_t idx3 = static_cast<size_t>(k) * 3U;
+                        dstColRow[idx3 + 0U] = static_cast<float>(rightSrc[idx3 + 0U]) * kInv255;
+                        dstColRow[idx3 + 1U] = static_cast<float>(rightSrc[idx3 + 1U]) * kInv255;
+                        dstColRow[idx3 + 2U] = static_cast<float>(rightSrc[idx3 + 2U]) * kInv255;
+                    }
+                }
+                continue;
+            }
+
+            const float *rowR = nullptr;
+            const float *rowG = nullptr;
+            const float *rowB = nullptr;
+            loadTileRowFp32(
+                    srcRaw, tileOutSize, planePixels, validY0 + r, validX0, validW,
+                    srcBufferFormat, scratchR, scratchG, scratchB, &rowR, &rowG, &rowB);
+
+            float *topStripRow = blendTopRow
+                    ? (ctx->rowStrip.data() +
+                       (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 3U)
+                    : nullptr;
+            float *saveBottomRow = !writingToDst
+                    ? (ctx->rowStrip.data() +
+                       (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 3U)
+                    : nullptr;
+            const float *leftColRow = hasLeftOverlap
+                    ? (ctx->colOverlap.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U)
+                    : nullptr;
+
+            const float wy = blendTopRow ? weights[r] : 1.0f;
+            const float oneMinusWy = 1.0f - wy;
+
+            bool useTmpRight = false;
+            if (keepRightOverlap && emitW < overlapOut) {
+                useTmpRight = true;
+                tmpRight.resize(static_cast<size_t>(overlapOut) * 3U);
+                for (int k = 0; k < overlapOut; ++k) {
+                    const size_t sIdx = static_cast<size_t>(emitW + k);
+                    tmpRight[static_cast<size_t>(k) * 3U + 0U] = clamp01(rowR[sIdx]);
+                    tmpRight[static_cast<size_t>(k) * 3U + 1U] = clamp01(rowG[sIdx]);
+                    tmpRight[static_cast<size_t>(k) * 3U + 2U] = clamp01(rowB[sIdx]);
+                }
+            }
+
+            if (writingToDst && !blendTopRow && opaqueUnmasked) {
+                int xStart = 0;
+                if (hasLeftOverlap) {
+                    const int leftEnd = std::min(emitW, overlapOut);
+                    for (int xLocal = 0; xLocal < leftEnd; ++xLocal) {
+                        const float wx = weights[xLocal];
+                        const float oneMinusWx = 1.0f - wx;
+                        const size_t cIdx = static_cast<size_t>(xLocal) * 3U;
+                        const float hr = leftColRow[cIdx + 0U] * oneMinusWx + clamp01(rowR[xLocal]) * wx;
+                        const float hg = leftColRow[cIdx + 1U] * oneMinusWx + clamp01(rowG[xLocal]) * wx;
+                        const float hb = leftColRow[cIdx + 2U] * oneMinusWx + clamp01(rowB[xLocal]) * wx;
+                        uint8_t *outPx = dstRow + static_cast<size_t>(xLocal) * 4U;
+                        outPx[0] = floatToUint8(hr);
+                        outPx[1] = floatToUint8(hg);
+                        outPx[2] = floatToUint8(hb);
+                        outPx[3] = 255U;
+                    }
+                    xStart = leftEnd;
+                }
+                if (xStart < emitW) {
+                    writeOpaqueRgbaFromFp32Row(
+                            dstRow + static_cast<size_t>(xStart) * 4U,
+                            rowR + xStart, rowG + xStart, rowB + xStart, emitW - xStart);
+                }
+            } else {
+                const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
+                for (int xLocal = 0; xLocal < emitW; ++xLocal) {
+                    const size_t sIdx = static_cast<size_t>(xLocal);
+                    float hr = clamp01(rowR[sIdx]);
+                    float hg = clamp01(rowG[sIdx]);
+                    float hb = clamp01(rowB[sIdx]);
+
+                    if (hasLeftOverlap && xLocal < overlapOut) {
+                        const float wx = weights[xLocal];
+                        const float oneMinusWx = 1.0f - wx;
+                        const size_t cIdx = static_cast<size_t>(xLocal) * 3U;
+                        hr = leftColRow[cIdx + 0U] * oneMinusWx + hr * wx;
+                        hg = leftColRow[cIdx + 1U] * oneMinusWx + hg * wx;
+                        hb = leftColRow[cIdx + 2U] * oneMinusWx + hb * wx;
+                    }
+
+                    if (writingToDst) {
+                        float vr = hr;
+                        float vg = hg;
+                        float vb = hb;
+                        if (blendTopRow) {
+                            const size_t tIdx = static_cast<size_t>(xLocal) * 3U;
+                            vr = topStripRow[tIdx + 0U] * oneMinusWy + hr * wy;
+                            vg = topStripRow[tIdx + 1U] * oneMinusWy + hg * wy;
+                            vb = topStripRow[tIdx + 2U] * oneMinusWy + hb * wy;
+                        }
+
+                        uint8_t *outPx = dstRow + static_cast<size_t>(xLocal) * 4U;
+                        if (mask.enabled) {
+                            const float m = mask.sample(maskRow, dstX + xLocal);
+                            if (m > 0.0f) {
+                                blendWeightedPixelToDst(
+                                        outPx, m * clamp01(vr), m * clamp01(vg), m * clamp01(vb), m,
+                                        applyAlphaFromSrc, srcBase, srcStride, srcImgW, srcImgH,
+                                        dstX + xLocal, dstY + r, invScaleX, invScaleY);
+                            }
+                        } else if (!applyAlphaFromSrc) {
+                            outPx[0] = floatToUint8(vr);
+                            outPx[1] = floatToUint8(vg);
+                            outPx[2] = floatToUint8(vb);
+                            outPx[3] = 255;
+                        } else {
+                            const uint8_t aOut = sampleBilinearAlpha(
+                                    srcBase, srcStride, srcImgW, srcImgH, dstX + xLocal, dstY + r, invScaleX, invScaleY);
+                            if (aOut == 0) {
+                                outPx[0] = 0; outPx[1] = 0; outPx[2] = 0; outPx[3] = 0;
+                            } else if (aOut == 255) {
+                                outPx[0] = floatToUint8(vr);
+                                outPx[1] = floatToUint8(vg);
+                                outPx[2] = floatToUint8(vb);
+                                outPx[3] = 255;
+                            } else {
+                                const float aScale = static_cast<float>(aOut);
+                                outPx[0] = static_cast<uint8_t>(clampInt(static_cast<int>(clamp01(vr) * aScale + 0.5f), 0, aOut));
+                                outPx[1] = static_cast<uint8_t>(clampInt(static_cast<int>(clamp01(vg) * aScale + 0.5f), 0, aOut));
+                                outPx[2] = static_cast<uint8_t>(clampInt(static_cast<int>(clamp01(vb) * aScale + 0.5f), 0, aOut));
+                                outPx[3] = aOut;
+                            }
+                        }
+                    } else {
+                        const size_t bIdx = static_cast<size_t>(xLocal) * 3U;
+                        saveBottomRow[bIdx + 0U] = hr;
+                        saveBottomRow[bIdx + 1U] = hg;
+                        saveBottomRow[bIdx + 2U] = hb;
+                    }
+                }
+            }
+
+            if (keepRightOverlap) {
+                float *dstColRow = ctx->colOverlap.data() +
+                                   static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U;
+                if (useTmpRight) {
+                    std::copy(tmpRight.begin(), tmpRight.end(), dstColRow);
+                } else {
+                    for (int k = 0; k < overlapOut; ++k) {
+                        const size_t sIdx = static_cast<size_t>(emitW + k);
+                        const size_t dIdx = static_cast<size_t>(k) * 3U;
+                        dstColRow[dIdx + 0U] = clamp01(rowR[sIdx]);
+                        dstColRow[dIdx + 1U] = clamp01(rowG[sIdx]);
+                        dstColRow[dIdx + 2U] = clamp01(rowB[sIdx]);
+                    }
+                }
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc &) {
+        LOGE("blendTileRowStripLocked: bad_alloc");
+        return false;
+    }
+}
+
+}  // namespace sr_tile
+
+extern "C" {
 
 JNIEXPORT jboolean JNICALL
 Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap(
@@ -1397,283 +2097,66 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
         jint maskBw,
         jint maskBh,
         jint blockOutSize,
-        jboolean srcIsFp16) {
-    if (srcByteBuffer == nullptr || dstBitmap == nullptr || tileOutSize <= 0 ||
-        validW <= 0 || validH <= 0 || overlapOut < 0 ||
-        validX0 < 0 || validY0 < 0 ||
-        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        jint srcBufferFormat) {
+    if (srcByteBuffer == nullptr || dstBitmap == nullptr || tileOutSize <= 0 || !isValidBufferFormat(srcBufferFormat)) {
         return JNI_FALSE;
     }
-
     try {
-    BlockMaskSampler mask{};
-    if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
-        return JNI_FALSE;
-    }
-
-    const bool needStrip =
-            (hasLeftOverlap == JNI_TRUE) || (hasTopOverlap == JNI_TRUE) ||
-            (keepRightOverlap == JNI_TRUE) || (keepBottomOverlap == JNI_TRUE);
-    if (needStrip && overlapOut <= 0) {
-        return JNI_FALSE;
-    }
-
-    const int emitW = (keepRightOverlap == JNI_TRUE) ? (validW - overlapOut) : validW;
-    const int emitH = (keepBottomOverlap == JNI_TRUE) ? (validH - overlapOut) : validH;
-    if (emitW < 0 || emitH < 0) {
-        return JNI_FALSE;
-    }
-    if ((hasLeftOverlap == JNI_TRUE && emitW < overlapOut) ||
-        (hasTopOverlap == JNI_TRUE && emitH < overlapOut)) {
-        if ((hasLeftOverlap == JNI_TRUE && validW < overlapOut) ||
-            (hasTopOverlap == JNI_TRUE && validH < overlapOut)) {
+        BlockMaskSampler mask{};
+        if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
             return JNI_FALSE;
         }
-    }
-
-    const bool readFp16 = (srcIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(readFp16 ? sizeof(uint16_t) : sizeof(float));
-    const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
-    const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
-    const jlong requiredBytes =
-            static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) * 3LL * elemBytes;
-    if (srcRaw == nullptr || srcCapacity < requiredBytes) {
-        LOGE("blendTile: invalid DirectByteBuffer addr=%p cap=%lld need=%lld",
-             srcRaw, static_cast<long long>(srcCapacity), static_cast<long long>(requiredBytes));
-        return JNI_FALSE;
-    }
-
-    AndroidBitmapInfo dstInfo{};
-    if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS) {
-        return JNI_FALSE;
-    }
-    if (dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-        dstInfo.width == 0 ||
-        dstInfo.height == 0 ||
-        dstInfo.stride < dstInfo.width * 4U) {
-        return JNI_FALSE;
-    }
-
-    const int dstW = static_cast<int>(dstInfo.width);
-    const int dstH = static_cast<int>(dstInfo.height);
-    if (dstX < 0 || dstY < 0 || dstX + emitW > dstW || dstY + emitH > dstH) {
-        LOGE("blendTile: dst bounds mismatch dst=(%d,%d) emit=(%d,%d) img=(%d,%d)",
-             dstX, dstY, emitW, emitH, dstW, dstH);
-        return JNI_FALSE;
-    }
-    if (keepBottomOverlap == JNI_TRUE && dstX + emitW > dstW) {
-        return JNI_FALSE;
-    }
-
-    SrStripContext *ctx = nullptr;
-    if (needStrip) {
-        if (stripHandle == 0) {
+        const jlong elemBytes = static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
+        const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
+        const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
+        const jlong requiredBytes =
+                static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) * 3LL * elemBytes;
+        if (srcRaw == nullptr || srcCapacity < requiredBytes) {
             return JNI_FALSE;
         }
-        ctx = reinterpret_cast<SrStripContext *>(stripHandle);
-        if (!ctx->ensureCapacity(dstW, tileOutSize, overlapOut)) {
+        AndroidBitmapInfo dstInfo{};
+        if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            dstInfo.width == 0 || dstInfo.height == 0 || dstInfo.stride < dstInfo.width * 4U) {
             return JNI_FALSE;
         }
-    }
-
-    AndroidBitmapInfo srcInfo{};
-    void *srcPixels = nullptr;
-    ScopedBitmapUnlock srcGuard;
-    if (applyAlphaFromSrc == JNI_TRUE) {
-        if (srcBitmap == nullptr ||
-            AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-            srcInfo.width == 0 || srcInfo.height == 0 ||
-            srcInfo.stride < srcInfo.width * 4U ||
-            AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            srcPixels == nullptr) {
+        AndroidBitmapInfo srcInfo{};
+        void *srcPixels = nullptr;
+        ScopedBitmapUnlock srcGuard;
+        sr_tile::LockedBitmap alphaLocked{};
+        if (applyAlphaFromSrc == JNI_TRUE) {
+            if (srcBitmap == nullptr ||
+                AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+                srcInfo.width == 0 || srcInfo.height == 0 || srcInfo.stride < srcInfo.width * 4U ||
+                AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                srcPixels == nullptr) {
+                return JNI_FALSE;
+            }
+            srcGuard.lock(env, srcBitmap);
+            alphaLocked = {static_cast<const uint8_t *>(srcPixels), static_cast<int>(srcInfo.width),
+                           static_cast<int>(srcInfo.height), srcInfo.stride};
+        }
+        void *dstPixels = nullptr;
+        if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            dstPixels == nullptr) {
             return JNI_FALSE;
         }
-        srcGuard.lock(env, srcBitmap);
-    }
-
-    void *dstPixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        dstPixels == nullptr) {
-        return JNI_FALSE;
-    }
-    ScopedBitmapUnlock dstGuard(env, dstBitmap);
-
-    const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
-    std::vector<float> fp16RowScratch;
-    if (readFp16) {
-        fp16RowScratch.resize(static_cast<size_t>(validW) * 3U);
-    }
-
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-    auto *dstBase = static_cast<uint8_t *>(dstPixels);
-    const int srcImgW = static_cast<int>(srcInfo.width);
-    const int srcImgH = static_cast<int>(srcInfo.height);
-    const uint32_t srcStride = srcInfo.stride;
-    const uint32_t dstStride = dstInfo.stride;
-
-    const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
-    const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
-    const float invScaleX = (applyAlphaFromSrc == JNI_TRUE && dstW > 0)
-            ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
-            : 0.5f;
-    const float invScaleY = (applyAlphaFromSrc == JNI_TRUE && dstH > 0)
-            ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
-            : 0.5f;
-
-    for (int r = 0; r < validH; ++r) {
-        const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
-        const size_t srcRowBase =
-                static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
-                static_cast<size_t>(validX0);
-        const float *rowR = nullptr;
-        const float *rowG = nullptr;
-        const float *rowB = nullptr;
-        loadPlanarRowFp32(
-                srcRaw,
-                planePixels,
-                srcRowBase,
-                validW,
-                readFp16,
-                readFp16 ? fp16RowScratch.data() : nullptr,
-                readFp16 ? (fp16RowScratch.data() + validW) : nullptr,
-                readFp16 ? (fp16RowScratch.data() + static_cast<size_t>(validW) * 2U) : nullptr,
-                &rowR,
-                &rowG,
-                &rowB);
-
-        const bool writingToDst = (r < emitH);
-        const bool blendTopRow = (hasTopOverlap == JNI_TRUE) && (r < overlapOut);
-        uint8_t *dstRow = writingToDst
-                ? (dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U)
-                : nullptr;
-        float *topStripRow = blendTopRow
-                ? (ctx->rowStrip.data() +
-                   (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 3U)
-                : nullptr;
-        float *saveBottomRow = !writingToDst
-                ? (ctx->rowStrip.data() +
-                   (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 3U)
-                : nullptr;
-        const float *leftColRow = (hasLeftOverlap == JNI_TRUE)
-                ? (ctx->colOverlap.data() +
-                   static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U)
-                : nullptr;
-
-        const float wy = blendTopRow ? weights[r] : 1.0f;
-        const float oneMinusWy = 1.0f - wy;
-
-        std::vector<float> tmpRight;
-        if (keepRightOverlap == JNI_TRUE && emitW < overlapOut) {
-            tmpRight.resize(static_cast<size_t>(overlapOut) * 3U);
-            for (int k = 0; k < overlapOut; ++k) {
-                const size_t sIdx = static_cast<size_t>(emitW + k);
-                tmpRight[static_cast<size_t>(k) * 3U + 0U] = clamp01(rowR[sIdx]);
-                tmpRight[static_cast<size_t>(k) * 3U + 1U] = clamp01(rowG[sIdx]);
-                tmpRight[static_cast<size_t>(k) * 3U + 2U] = clamp01(rowB[sIdx]);
-            }
-        }
-
-        for (int xLocal = 0; xLocal < emitW; ++xLocal) {
-            const size_t sIdx = static_cast<size_t>(xLocal);
-            float hr = clamp01(rowR[sIdx]);
-            float hg = clamp01(rowG[sIdx]);
-            float hb = clamp01(rowB[sIdx]);
-
-            if (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut) {
-                const float wx = weights[xLocal];
-                const float oneMinusWx = 1.0f - wx;
-                const size_t cIdx = static_cast<size_t>(xLocal) * 3U;
-                hr = leftColRow[cIdx + 0U] * oneMinusWx + hr * wx;
-                hg = leftColRow[cIdx + 1U] * oneMinusWx + hg * wx;
-                hb = leftColRow[cIdx + 2U] * oneMinusWx + hb * wx;
-            }
-
-            if (writingToDst) {
-                float vr = hr;
-                float vg = hg;
-                float vb = hb;
-                if (blendTopRow) {
-                    const size_t tIdx = static_cast<size_t>(xLocal) * 3U;
-                    vr = topStripRow[tIdx + 0U] * oneMinusWy + hr * wy;
-                    vg = topStripRow[tIdx + 1U] * oneMinusWy + hg * wy;
-                    vb = topStripRow[tIdx + 2U] * oneMinusWy + hb * wy;
-                }
-
-                uint8_t *outPx = dstRow + static_cast<size_t>(xLocal) * 4U;
-                if (mask.enabled) {
-                    const float m = mask.sample(maskRow, dstX + xLocal);
-                    if (m > 0.0f) {
-                        blendWeightedPixelToDst(
-                                outPx,
-                                m * clamp01(vr),
-                                m * clamp01(vg),
-                                m * clamp01(vb),
-                                m,
-                                applyAlphaFromSrc == JNI_TRUE,
-                                srcBase,
-                                srcStride,
-                                srcImgW,
-                                srcImgH,
-                                dstX + xLocal,
-                                dstY + r,
-                                invScaleX,
-                                invScaleY);
-                    }
-                } else if (applyAlphaFromSrc == JNI_FALSE) {
-                    outPx[0] = floatToUint8(vr);
-                    outPx[1] = floatToUint8(vg);
-                    outPx[2] = floatToUint8(vb);
-                    outPx[3] = 255;
-                } else {
-                    const uint8_t aOut = sampleBilinearAlpha(
-                            srcBase, srcStride, srcImgW, srcImgH, dstX + xLocal, dstY + r, invScaleX, invScaleY);
-                    if (aOut == 0) {
-                        outPx[0] = 0;
-                        outPx[1] = 0;
-                        outPx[2] = 0;
-                        outPx[3] = 0;
-                    } else if (aOut == 255) {
-                        outPx[0] = floatToUint8(vr);
-                        outPx[1] = floatToUint8(vg);
-                        outPx[2] = floatToUint8(vb);
-                        outPx[3] = 255;
-                    } else {
-                        const float aScale = static_cast<float>(aOut);
-                        outPx[0] = static_cast<uint8_t>(clampInt(static_cast<int>(clamp01(vr) * aScale + 0.5f), 0, aOut));
-                        outPx[1] = static_cast<uint8_t>(clampInt(static_cast<int>(clamp01(vg) * aScale + 0.5f), 0, aOut));
-                        outPx[2] = static_cast<uint8_t>(clampInt(static_cast<int>(clamp01(vb) * aScale + 0.5f), 0, aOut));
-                        outPx[3] = aOut;
-                    }
-                }
-            } else {
-                const size_t bIdx = static_cast<size_t>(xLocal) * 3U;
-                saveBottomRow[bIdx + 0U] = hr;
-                saveBottomRow[bIdx + 1U] = hg;
-                saveBottomRow[bIdx + 2U] = hb;
-            }
-        }
-
-        if (keepRightOverlap == JNI_TRUE) {
-            float *dstColRow = ctx->colOverlap.data() +
-                               static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U;
-            if (!tmpRight.empty()) {
-                std::copy(tmpRight.begin(), tmpRight.end(), dstColRow);
-            } else {
-                for (int k = 0; k < overlapOut; ++k) {
-                    const size_t sIdx = static_cast<size_t>(emitW + k);
-                    const size_t dIdx = static_cast<size_t>(k) * 3U;
-                    dstColRow[dIdx + 0U] = clamp01(rowR[sIdx]);
-                    dstColRow[dIdx + 1U] = clamp01(rowG[sIdx]);
-                    dstColRow[dIdx + 2U] = clamp01(rowB[sIdx]);
-                }
-            }
-        }
-    }
-
-    dstGuard.unlock();
-    srcGuard.unlock();
-    return JNI_TRUE;
+        ScopedBitmapUnlock dstGuard(env, dstBitmap);
+        const sr_tile::LockedMutableBitmap dstLocked{
+                static_cast<uint8_t *>(dstPixels), static_cast<int>(dstInfo.width),
+                static_cast<int>(dstInfo.height), dstInfo.stride};
+        const sr_tile::BlockMaskView maskView{
+                mask.enabled ? mask.ptr : nullptr, mask.bw, mask.bh, mask.blockOutSize};
+        const bool ok = sr_tile::blendTileRowStripLocked(
+                srcRaw, applyAlphaFromSrc == JNI_TRUE ? &alphaLocked : nullptr, dstLocked,
+                tileOutSize, overlapOut, dstX, dstY, validX0, validY0, validW, validH,
+                hasLeftOverlap == JNI_TRUE, hasTopOverlap == JNI_TRUE,
+                keepRightOverlap == JNI_TRUE, keepBottomOverlap == JNI_TRUE,
+                applyAlphaFromSrc == JNI_TRUE, stripHandle, maskView, srcBufferFormat);
+        dstGuard.unlock();
+        srcGuard.unlock();
+        return ok ? JNI_TRUE : JNI_FALSE;
     } catch (const std::bad_alloc &) {
         LOGE("nativeBlendTileRowStripToBitmap: bad_alloc");
         return JNI_FALSE;
@@ -1704,11 +2187,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
         jint maskBw,
         jint maskBh,
         jint blockOutSize,
-        jboolean srcIsFp16) {
+        jint srcBufferFormat) {
     if (srcByteBuffer == nullptr || dstBitmap == nullptr || tileOutSize <= 0 ||
         overlapOut < 0 || validW <= 0 || validH <= 0 ||
         validX0 < 0 || validY0 < 0 ||
-        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize ||
+        !isValidBufferFormat(srcBufferFormat)) {
         return JNI_FALSE;
     }
 
@@ -1718,8 +2202,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
         return JNI_FALSE;
     }
 
-    const bool readFp16 = (srcIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(readFp16 ? sizeof(uint16_t) : sizeof(float));
+    const jlong elemBytes = static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
     const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
     const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
     const jlong requiredBytes =
@@ -1765,9 +2248,9 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
     ScopedBitmapUnlock dstGuard(env, dstBitmap);
 
     const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
-    std::vector<float> fp16RowScratch;
-    if (readFp16) {
-        fp16RowScratch.resize(static_cast<size_t>(validW) * 3U);
+    std::vector<float> rowScratch;
+    if (srcBufferFormat != kBufFmtNchwFp32) {
+        rowScratch.resize(static_cast<size_t>(validW) * 3U);
     }
 
     const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
@@ -1797,21 +2280,20 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
             }
         }
 
-        const size_t srcRowBase =
-                static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
-                static_cast<size_t>(validX0);
         const float *rowR = nullptr;
         const float *rowG = nullptr;
         const float *rowB = nullptr;
-        loadPlanarRowFp32(
+        loadTileRowFp32(
                 srcRaw,
+                tileOutSize,
                 planePixels,
-                srcRowBase,
+                validY0 + r,
+                validX0,
                 validW,
-                readFp16,
-                readFp16 ? fp16RowScratch.data() : nullptr,
-                readFp16 ? (fp16RowScratch.data() + validW) : nullptr,
-                readFp16 ? (fp16RowScratch.data() + static_cast<size_t>(validW) * 2U) : nullptr,
+                srcBufferFormat,
+                rowScratch.empty() ? nullptr : rowScratch.data(),
+                rowScratch.empty() ? nullptr : (rowScratch.data() + validW),
+                rowScratch.empty() ? nullptr : (rowScratch.data() + static_cast<size_t>(validW) * 2U),
                 &rowR,
                 &rowG,
                 &rowB);
@@ -1865,6 +2347,512 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
     }
 }
 
+}  // extern "C"
+
+namespace sr_tile {
+
+bool resetPartialStripPass(int64_t stripHandle, int dstWidth, int tileOutSize, int overlapOut) {
+    if (stripHandle == 0) {
+        return false;
+    }
+    try {
+        auto *ctx = reinterpret_cast<SrStripContext *>(stripHandle);
+        if (!ctx->ensurePartialCapacity(dstWidth, tileOutSize, overlapOut)) {
+            return false;
+        }
+        ctx->resetPartialPass();
+        return true;
+    } catch (const std::bad_alloc &) {
+        LOGE("resetPartialStripPass: bad_alloc");
+        return false;
+    }
+}
+
+bool blendPartialGridTileLocked(
+        const void *srcRaw,
+        const LockedBitmap *alphaSrc,
+        const LockedMutableBitmap &dst,
+        int tileOutSize,
+        int overlapOut,
+        int dstX,
+        int dstY,
+        int validX0,
+        int validY0,
+        int validW,
+        int validH,
+        bool hasLeftOverlap,
+        bool hasTopOverlap,
+        bool keepRightOverlap,
+        bool keepBottomOverlap,
+        bool isDirty,
+        bool isLastInRow,
+        bool applyAlphaFromSrc,
+        int64_t stripHandle,
+        const BlockMaskView &maskView,
+        int srcBufferFormat) {
+    if (dst.pixels == nullptr || dst.width <= 0 || dst.height <= 0 ||
+        tileOutSize <= 0 || overlapOut < 0 || validW <= 0 || validH <= 0 ||
+        validX0 < 0 || validY0 < 0 ||
+        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize ||
+        !isValidBufferFormat(srcBufferFormat)) {
+        return false;
+    }
+    if (isDirty && srcRaw == nullptr) {
+        return false;
+    }
+    try {
+        BlockMaskSampler mask{};
+        mask.initFromView(maskView);
+
+        const bool needStrip = hasLeftOverlap || hasTopOverlap || keepRightOverlap || keepBottomOverlap;
+        if (needStrip && (overlapOut <= 0 || stripHandle == 0)) {
+            return false;
+        }
+        if ((hasLeftOverlap && validW < overlapOut) || (hasTopOverlap && validH < overlapOut)) {
+            return false;
+        }
+        const int emitW = keepRightOverlap ? (validW - overlapOut) : validW;
+        const int emitH = keepBottomOverlap ? (validH - overlapOut) : validH;
+        if (emitW < 0 || emitH < 0) {
+            return false;
+        }
+        const int dstW = dst.width;
+        const int dstH = dst.height;
+        if (dstX < 0 || dstY < 0 || dstX + emitW > dstW || dstY + emitH > dstH) {
+            return false;
+        }
+        SrStripContext *ctx = nullptr;
+        if (needStrip) {
+            ctx = reinterpret_cast<SrStripContext *>(stripHandle);
+            if (!ctx->ensurePartialCapacity(dstW, tileOutSize, overlapOut)) {
+                return false;
+            }
+        }
+        if (applyAlphaFromSrc && (alphaSrc == nullptr || alphaSrc->pixels == nullptr ||
+                                  alphaSrc->width <= 0 || alphaSrc->height <= 0)) {
+            return false;
+        }
+
+        const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
+        const uint8_t *srcBase = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->pixels : nullptr;
+        uint8_t *dstBase = dst.pixels;
+        const int srcImgW = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->width : 0;
+        const int srcImgH = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->height : 0;
+        const uint32_t srcStride = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->stride : 0U;
+        const uint32_t dstStride = dst.stride;
+        const float invScaleX = (applyAlphaFromSrc && dstW > 0)
+                ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
+                : 0.5f;
+        const float invScaleY = (applyAlphaFromSrc && dstH > 0)
+                ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
+                : 0.5f;
+        const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
+        const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
+
+        if (isDirty) {
+            std::vector<float> localScratch;
+            float *scratchBase = nullptr;
+            if (srcBufferFormat != kBufFmtNchwFp32) {
+                if (ctx != nullptr && ctx->rowScratch.size() >= static_cast<size_t>(validW) * 3U) {
+                    scratchBase = ctx->rowScratch.data();
+                } else {
+                    localScratch.resize(static_cast<size_t>(validW) * 3U);
+                    scratchBase = localScratch.data();
+                }
+            }
+            float *scratchR = scratchBase;
+            float *scratchG = scratchBase != nullptr ? (scratchBase + validW) : nullptr;
+            float *scratchB = scratchBase != nullptr ? (scratchBase + static_cast<size_t>(validW) * 2U) : nullptr;
+            std::vector<float> tmpRight4;
+
+            for (int r = 0; r < validH; ++r) {
+                const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
+                const float *rowR = nullptr;
+                const float *rowG = nullptr;
+                const float *rowB = nullptr;
+                loadTileRowFp32(
+                        srcRaw, tileOutSize, planePixels, validY0 + r, validX0, validW,
+                        srcBufferFormat, scratchR, scratchG, scratchB, &rowR, &rowG, &rowB);
+                const bool writingToDst = (r < emitH);
+                const bool blendTopRow = hasTopOverlap && (r < overlapOut);
+                uint8_t *dstRow = writingToDst
+                        ? (dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U)
+                        : nullptr;
+                const float *prevTopRow4 = blendTopRow
+                        ? (ctx->prevRowStrip4.data() +
+                           (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
+                        : nullptr;
+                float *nextBottomRow4 = !writingToDst
+                        ? (ctx->nextRowStrip4.data() +
+                           (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
+                        : nullptr;
+                const float *leftColRow4 = hasLeftOverlap
+                        ? (ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U)
+                        : nullptr;
+
+                float wy = 1.0f;
+                if (blendTopRow) {
+                    wy = weights[r];
+                } else if (!writingToDst && overlapOut > 0) {
+                    wy = 1.0f - weights[r - emitH];
+                }
+
+                if (keepRightOverlap && emitW < overlapOut) {
+                    tmpRight4.resize(static_cast<size_t>(overlapOut) * 4U);
+                    for (int k = 0; k < overlapOut; ++k) {
+                        const float w = (1.0f - weights[k]) * wy;
+                        const size_t sIdx = static_cast<size_t>(emitW + k);
+                        const size_t tIdx = static_cast<size_t>(k) * 4U;
+                        tmpRight4[tIdx + 0U] = w * clamp01(rowR[sIdx]);
+                        tmpRight4[tIdx + 1U] = w * clamp01(rowG[sIdx]);
+                        tmpRight4[tIdx + 2U] = w * clamp01(rowB[sIdx]);
+                        tmpRight4[tIdx + 3U] = w;
+                    }
+                }
+
+                for (int xLocal = 0; xLocal < emitW; ++xLocal) {
+                    const float wx = (hasLeftOverlap && xLocal < overlapOut) ? weights[xLocal] : 1.0f;
+                    const float w = wx * wy;
+                    const size_t sIdx = static_cast<size_t>(xLocal);
+                    float vR = w * clamp01(rowR[sIdx]);
+                    float vG = w * clamp01(rowG[sIdx]);
+                    float vB = w * clamp01(rowB[sIdx]);
+                    float vW = w;
+
+                    if (hasLeftOverlap && xLocal < overlapOut) {
+                        const size_t cIdx = static_cast<size_t>(xLocal) * 4U;
+                        vR += leftColRow4[cIdx + 0U];
+                        vG += leftColRow4[cIdx + 1U];
+                        vB += leftColRow4[cIdx + 2U];
+                        vW += leftColRow4[cIdx + 3U];
+                    }
+
+                    if (writingToDst) {
+                        if (blendTopRow) {
+                            const size_t tIdx = static_cast<size_t>(xLocal) * 4U;
+                            vR += prevTopRow4[tIdx + 0U];
+                            vG += prevTopRow4[tIdx + 1U];
+                            vB += prevTopRow4[tIdx + 2U];
+                            vW += prevTopRow4[tIdx + 3U];
+                        }
+                        const float m = mask.enabled ? mask.sample(maskRow, dstX + xLocal) : 1.0f;
+                        if (m > 0.0f) {
+                            blendWeightedPixelToDst(
+                                    dstRow + static_cast<size_t>(xLocal) * 4U,
+                                    m * vR, m * vG, m * vB, m * vW,
+                                    applyAlphaFromSrc, srcBase, srcStride, srcImgW, srcImgH,
+                                    dstX + xLocal, dstY + r, invScaleX, invScaleY);
+                        }
+                    } else {
+                        const size_t bIdx = static_cast<size_t>(xLocal) * 4U;
+                        nextBottomRow4[bIdx + 0U] = vR;
+                        nextBottomRow4[bIdx + 1U] = vG;
+                        nextBottomRow4[bIdx + 2U] = vB;
+                        nextBottomRow4[bIdx + 3U] = vW;
+                    }
+                }
+
+                if (keepRightOverlap) {
+                    float *dstColRow4 = ctx->colOverlap4.data() +
+                                        static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U;
+                    if (!tmpRight4.empty()) {
+                        std::copy(tmpRight4.begin(), tmpRight4.end(), dstColRow4);
+                    } else {
+                        for (int k = 0; k < overlapOut; ++k) {
+                            const float w = (1.0f - weights[k]) * wy;
+                            const size_t sIdx = static_cast<size_t>(emitW + k);
+                            const size_t dIdx = static_cast<size_t>(k) * 4U;
+                            dstColRow4[dIdx + 0U] = w * clamp01(rowR[sIdx]);
+                            dstColRow4[dIdx + 1U] = w * clamp01(rowG[sIdx]);
+                            dstColRow4[dIdx + 2U] = w * clamp01(rowB[sIdx]);
+                            dstColRow4[dIdx + 3U] = w;
+                        }
+                    }
+                }
+            }
+        } else if (needStrip) {
+            for (int r = 0; r < emitH; ++r) {
+                const bool checkTop = hasTopOverlap && (r < overlapOut);
+                if (!checkTop && !hasLeftOverlap) {
+                    if (r >= overlapOut) {
+                        break;
+                    }
+                    continue;
+                }
+                const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
+                const int xLimit = checkTop ? emitW : std::min(emitW, overlapOut);
+                uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
+                const float *prevTopRow4 = checkTop
+                        ? (ctx->prevRowStrip4.data() +
+                           (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
+                        : nullptr;
+                const float *leftColRow4 = hasLeftOverlap
+                        ? (ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U)
+                        : nullptr;
+
+                for (int xLocal = 0; xLocal < xLimit; ++xLocal) {
+                    float vR = 0.0f, vG = 0.0f, vB = 0.0f, vW = 0.0f;
+                    if (checkTop) {
+                        const size_t tIdx = static_cast<size_t>(xLocal) * 4U;
+                        vR += prevTopRow4[tIdx + 0U];
+                        vG += prevTopRow4[tIdx + 1U];
+                        vB += prevTopRow4[tIdx + 2U];
+                        vW += prevTopRow4[tIdx + 3U];
+                    }
+                    if (hasLeftOverlap && xLocal < overlapOut) {
+                        const size_t cIdx = static_cast<size_t>(xLocal) * 4U;
+                        vR += leftColRow4[cIdx + 0U];
+                        vG += leftColRow4[cIdx + 1U];
+                        vB += leftColRow4[cIdx + 2U];
+                        vW += leftColRow4[cIdx + 3U];
+                    }
+                    if (vW > 0.0f) {
+                        const float m = mask.enabled ? mask.sample(maskRow, dstX + xLocal) : 1.0f;
+                        if (m > 0.0f) {
+                            blendWeightedPixelToDst(
+                                    dstRow + static_cast<size_t>(xLocal) * 4U,
+                                    m * vR, m * vG, m * vB, m * vW,
+                                    applyAlphaFromSrc, srcBase, srcStride, srcImgW, srcImgH,
+                                    dstX + xLocal, dstY + r, invScaleX, invScaleY);
+                        }
+                    }
+                }
+            }
+
+            if (keepBottomOverlap && hasLeftOverlap) {
+                const int xCopy = std::min(emitW, overlapOut);
+                for (int r = emitH; r < validH; ++r) {
+                    const float *leftColRow4 =
+                            ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U;
+                    float *nextBottomRow4 =
+                            ctx->nextRowStrip4.data() +
+                            (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U;
+                    std::copy(leftColRow4, leftColRow4 + static_cast<size_t>(xCopy) * 4U, nextBottomRow4);
+                }
+            }
+
+            if (keepRightOverlap) {
+                std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
+            }
+        }
+
+        if (ctx != nullptr && isLastInRow) {
+            ctx->prevRowStrip4.swap(ctx->nextRowStrip4);
+            std::fill(ctx->nextRowStrip4.begin(), ctx->nextRowStrip4.end(), 0.0f);
+            std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
+        }
+        return true;
+    } catch (const std::bad_alloc &) {
+        LOGE("blendPartialGridTileLocked: bad_alloc");
+        return false;
+    }
+}
+
+bool resampleTileLocked(
+        const void *srcRaw,
+        int srcTileOutSize,
+        int srcBufferFormat,
+        void *dstRaw,
+        int dstTileOutSize,
+        int dstBufferFormat) {
+    if (srcRaw == nullptr || dstRaw == nullptr ||
+        srcTileOutSize <= 0 || dstTileOutSize <= 0 ||
+        !isValidBufferFormat(srcBufferFormat) || !isValidBufferFormat(dstBufferFormat)) {
+        return false;
+    }
+    const size_t srcPlane = static_cast<size_t>(srcTileOutSize) * static_cast<size_t>(srcTileOutSize);
+    const size_t dstPlane = static_cast<size_t>(dstTileOutSize) * static_cast<size_t>(dstTileOutSize);
+    if (srcTileOutSize == dstTileOutSize && srcBufferFormat == dstBufferFormat) {
+        if (srcRaw != dstRaw) {
+            const size_t bytes = srcPlane * 3U * bufferFormatElemBytes(srcBufferFormat);
+            std::memcpy(dstRaw, srcRaw, bytes);
+        }
+        return true;
+    }
+    if (srcRaw == dstRaw) {
+        return false;
+    }
+
+    if (srcBufferFormat == kBufFmtNhwcUint8 && dstBufferFormat == kBufFmtNhwcUint8) {
+        const auto *sBase = static_cast<const uint8_t *>(srcRaw);
+        auto *dBase = static_cast<uint8_t *>(dstRaw);
+        const size_t sStride = static_cast<size_t>(srcTileOutSize) * 3U;
+        const size_t dStride = static_cast<size_t>(dstTileOutSize) * 3U;
+
+        if (srcTileOutSize == dstTileOutSize * 2) {
+            for (int y = 0; y < dstTileOutSize; ++y) {
+                const uint8_t *r0 = sBase + static_cast<size_t>(y * 2) * sStride;
+                const uint8_t *r1 = r0 + sStride;
+                uint8_t *dr = dBase + static_cast<size_t>(y) * dStride;
+                int x = 0;
+#if SR_USE_NEON
+                for (; x + 8 <= dstTileOutSize; x += 8) {
+                    const uint8x16x3_t p0 = vld3q_u8(r0 + static_cast<size_t>(x * 2) * 3U);
+                    const uint8x16x3_t p1 = vld3q_u8(r1 + static_cast<size_t>(x * 2) * 3U);
+                    uint8x8x3_t out;
+                    for (int c = 0; c < 3; ++c) {
+                        const uint16x8_t sum = vaddq_u16(vpaddlq_u8(p0.val[c]), vpaddlq_u8(p1.val[c]));
+                        out.val[c] = vrshrn_n_u16(sum, 2);
+                    }
+                    vst3_u8(dr + static_cast<size_t>(x) * 3U, out);
+                }
+#endif
+                for (; x < dstTileOutSize; ++x) {
+                    const size_t sx = static_cast<size_t>(x * 2) * 3U;
+                    const size_t dx = static_cast<size_t>(x) * 3U;
+                    for (int c = 0; c < 3; ++c) {
+                        const uint32_t s = static_cast<uint32_t>(r0[sx + c]) +
+                                           static_cast<uint32_t>(r0[sx + 3U + c]) +
+                                           static_cast<uint32_t>(r1[sx + c]) +
+                                           static_cast<uint32_t>(r1[sx + 3U + c]);
+                        dr[dx + c] = static_cast<uint8_t>((s + 2U) >> 2U);
+                    }
+                }
+            }
+            return true;
+        }
+
+        try {
+            const float ratio = static_cast<float>(srcTileOutSize) / static_cast<float>(dstTileOutSize);
+            std::vector<int> x0Lut(static_cast<size_t>(dstTileOutSize));
+            std::vector<int> x1Lut(static_cast<size_t>(dstTileOutSize));
+            std::vector<uint32_t> wxLut(static_cast<size_t>(dstTileOutSize));
+            for (int x = 0; x < dstTileOutSize; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) * ratio - 0.5f;
+                fx = std::max(0.0f, std::min(fx, static_cast<float>(srcTileOutSize - 1)));
+                const int x0 = static_cast<int>(fx);
+                const int x1 = std::min(x0 + 1, srcTileOutSize - 1);
+                x0Lut[static_cast<size_t>(x)] = x0 * 3;
+                x1Lut[static_cast<size_t>(x)] = x1 * 3;
+                wxLut[static_cast<size_t>(x)] = static_cast<uint32_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
+            }
+            for (int y = 0; y < dstTileOutSize; ++y) {
+                float fy = (static_cast<float>(y) + 0.5f) * ratio - 0.5f;
+                fy = std::max(0.0f, std::min(fy, static_cast<float>(srcTileOutSize - 1)));
+                const int y0 = static_cast<int>(fy);
+                const int y1 = std::min(y0 + 1, srcTileOutSize - 1);
+                const uint32_t wy = static_cast<uint32_t>(std::lround((fy - static_cast<float>(y0)) * 256.0f));
+                const uint32_t iwy = 256U - wy;
+                const uint8_t *r0 = sBase + static_cast<size_t>(y0) * sStride;
+                const uint8_t *r1 = sBase + static_cast<size_t>(y1) * sStride;
+                uint8_t *dr = dBase + static_cast<size_t>(y) * dStride;
+                for (int x = 0; x < dstTileOutSize; ++x) {
+                    const int o0 = x0Lut[static_cast<size_t>(x)];
+                    const int o1 = x1Lut[static_cast<size_t>(x)];
+                    const uint32_t wx = wxLut[static_cast<size_t>(x)];
+                    const uint32_t iwx = 256U - wx;
+                    uint8_t *dp = dr + static_cast<size_t>(x) * 3U;
+                    for (int c = 0; c < 3; ++c) {
+                        const uint32_t top = r0[o0 + c] * iwx + r0[o1 + c] * wx;
+                        const uint32_t bot = r1[o0 + c] * iwx + r1[o1 + c] * wx;
+                        dp[c] = static_cast<uint8_t>((top * iwy + bot * wy + 32768U) >> 16U);
+                    }
+                }
+            }
+            return true;
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+    }
+
+    try {
+        std::vector<float> sBuf0(static_cast<size_t>(srcTileOutSize) * 3U);
+        std::vector<float> sBuf1(static_cast<size_t>(srcTileOutSize) * 3U);
+        std::vector<float> dBuf(static_cast<size_t>(dstTileOutSize) * 3U);
+        float *dR = dBuf.data();
+        float *dG = dR + dstTileOutSize;
+        float *dB = dG + dstTileOutSize;
+
+        if (srcTileOutSize == dstTileOutSize) {
+            for (int y = 0; y < dstTileOutSize; ++y) {
+                const float *rR = nullptr, *rG = nullptr, *rB = nullptr;
+                loadTileRowFp32(srcRaw, srcTileOutSize, srcPlane, y, 0, srcTileOutSize, srcBufferFormat,
+                                sBuf0.data(), sBuf0.data() + srcTileOutSize, sBuf0.data() + srcTileOutSize * 2,
+                                &rR, &rG, &rB);
+                storeTileRowFromFp32(dstRaw, dstPlane, static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize),
+                                     dstTileOutSize, dstBufferFormat, rR, rG, rB);
+            }
+            return true;
+        }
+
+        if (srcTileOutSize == dstTileOutSize * 2) {
+            for (int y = 0; y < dstTileOutSize; ++y) {
+                const float *r0R = nullptr, *r0G = nullptr, *r0B = nullptr;
+                const float *r1R = nullptr, *r1G = nullptr, *r1B = nullptr;
+                loadTileRowFp32(srcRaw, srcTileOutSize, srcPlane, y * 2, 0, srcTileOutSize, srcBufferFormat,
+                                sBuf0.data(), sBuf0.data() + srcTileOutSize, sBuf0.data() + srcTileOutSize * 2,
+                                &r0R, &r0G, &r0B);
+                loadTileRowFp32(srcRaw, srcTileOutSize, srcPlane, y * 2 + 1, 0, srcTileOutSize, srcBufferFormat,
+                                sBuf1.data(), sBuf1.data() + srcTileOutSize, sBuf1.data() + srcTileOutSize * 2,
+                                &r1R, &r1G, &r1B);
+                for (int x = 0; x < dstTileOutSize; ++x) {
+                    const int sx = x * 2;
+                    dR[x] = 0.25f * (r0R[sx] + r0R[sx + 1] + r1R[sx] + r1R[sx + 1]);
+                    dG[x] = 0.25f * (r0G[sx] + r0G[sx + 1] + r1G[sx] + r1G[sx + 1]);
+                    dB[x] = 0.25f * (r0B[sx] + r0B[sx + 1] + r1B[sx] + r1B[sx + 1]);
+                }
+                storeTileRowFromFp32(dstRaw, dstPlane, static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize),
+                                     dstTileOutSize, dstBufferFormat, dR, dG, dB);
+            }
+            return true;
+        }
+
+        const float ratio = static_cast<float>(srcTileOutSize) / static_cast<float>(dstTileOutSize);
+        std::vector<int> x0Lut(static_cast<size_t>(dstTileOutSize));
+        std::vector<int> x1Lut(static_cast<size_t>(dstTileOutSize));
+        std::vector<float> wxLut(static_cast<size_t>(dstTileOutSize));
+        for (int x = 0; x < dstTileOutSize; ++x) {
+            float fx = (static_cast<float>(x) + 0.5f) * ratio - 0.5f;
+            fx = std::max(0.0f, std::min(fx, static_cast<float>(srcTileOutSize - 1)));
+            const int x0 = static_cast<int>(fx);
+            const int x1 = std::min(x0 + 1, srcTileOutSize - 1);
+            x0Lut[static_cast<size_t>(x)] = x0;
+            x1Lut[static_cast<size_t>(x)] = x1;
+            wxLut[static_cast<size_t>(x)] = fx - static_cast<float>(x0);
+        }
+
+        for (int y = 0; y < dstTileOutSize; ++y) {
+            float fy = (static_cast<float>(y) + 0.5f) * ratio - 0.5f;
+            fy = std::max(0.0f, std::min(fy, static_cast<float>(srcTileOutSize - 1)));
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(y0 + 1, srcTileOutSize - 1);
+            const float wy = fy - static_cast<float>(y0);
+            const float *r0R = nullptr, *r0G = nullptr, *r0B = nullptr;
+            const float *r1R = nullptr, *r1G = nullptr, *r1B = nullptr;
+            loadTileRowFp32(srcRaw, srcTileOutSize, srcPlane, y0, 0, srcTileOutSize, srcBufferFormat,
+                            sBuf0.data(), sBuf0.data() + srcTileOutSize, sBuf0.data() + srcTileOutSize * 2,
+                            &r0R, &r0G, &r0B);
+            loadTileRowFp32(srcRaw, srcTileOutSize, srcPlane, y1, 0, srcTileOutSize, srcBufferFormat,
+                            sBuf1.data(), sBuf1.data() + srcTileOutSize, sBuf1.data() + srcTileOutSize * 2,
+                            &r1R, &r1G, &r1B);
+            for (int x = 0; x < dstTileOutSize; ++x) {
+                const int x0 = x0Lut[static_cast<size_t>(x)];
+                const int x1 = x1Lut[static_cast<size_t>(x)];
+                const float wx = wxLut[static_cast<size_t>(x)];
+                const float topR = r0R[x0] + (r0R[x1] - r0R[x0]) * wx;
+                const float botR = r1R[x0] + (r1R[x1] - r1R[x0]) * wx;
+                dR[x] = topR + (botR - topR) * wy;
+                const float topG = r0G[x0] + (r0G[x1] - r0G[x0]) * wx;
+                const float botG = r1G[x0] + (r1G[x1] - r1G[x0]) * wx;
+                dG[x] = topG + (botG - topG) * wy;
+                const float topB = r0B[x0] + (r0B[x1] - r0B[x0]) * wx;
+                const float botB = r1B[x0] + (r1B[x1] - r1B[x0]) * wx;
+                dB[x] = topB + (botB - topB) * wy;
+            }
+            storeTileRowFromFp32(dstRaw, dstPlane, static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize),
+                                 dstTileOutSize, dstBufferFormat, dR, dG, dB);
+        }
+        return true;
+    } catch (const std::bad_alloc &) {
+        LOGE("resampleTileLocked: bad_alloc");
+        return false;
+    }
+}
+
+}  // namespace sr_tile
+
+extern "C" {
+
 JNIEXPORT jboolean JNICALL
 Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResetPartialStripPass(
         JNIEnv *,
@@ -1873,20 +2861,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResetPartialStripPass(
         jint dstWidth,
         jint tileOutSize,
         jint overlapOut) {
-    if (stripHandle == 0) {
-        return JNI_FALSE;
-    }
-    try {
-        auto *ctx = reinterpret_cast<SrStripContext *>(stripHandle);
-        if (!ctx->ensurePartialCapacity(dstWidth, tileOutSize, overlapOut)) {
-            return JNI_FALSE;
-        }
-        ctx->resetPartialPass();
-        return JNI_TRUE;
-    } catch (const std::bad_alloc &) {
-        LOGE("nativeResetPartialStripPass: bad_alloc");
-        return JNI_FALSE;
-    }
+    return sr_tile::resetPartialStripPass(stripHandle, dstWidth, tileOutSize, overlapOut)
+            ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1918,338 +2894,68 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
         jint maskBw,
         jint maskBh,
         jint blockOutSize,
-        jboolean srcIsFp16) {
-    if (dstBitmap == nullptr || tileOutSize <= 0 || overlapOut < 0 ||
-        validW <= 0 || validH <= 0 || validX0 < 0 || validY0 < 0 ||
-        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize) {
+        jint srcBufferFormat) {
+    if (dstBitmap == nullptr || tileOutSize <= 0 || !isValidBufferFormat(srcBufferFormat)) {
         return JNI_FALSE;
     }
-
     try {
-    BlockMaskSampler mask{};
-    if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
-        return JNI_FALSE;
-    }
-
-    const bool needStrip =
-            (hasLeftOverlap == JNI_TRUE) || (hasTopOverlap == JNI_TRUE) ||
-            (keepRightOverlap == JNI_TRUE) || (keepBottomOverlap == JNI_TRUE);
-    if (needStrip && (overlapOut <= 0 || stripHandle == 0)) {
-        return JNI_FALSE;
-    }
-    if ((hasLeftOverlap == JNI_TRUE && validW < overlapOut) ||
-        (hasTopOverlap == JNI_TRUE && validH < overlapOut)) {
-        return JNI_FALSE;
-    }
-
-    const int emitW = (keepRightOverlap == JNI_TRUE) ? (validW - overlapOut) : validW;
-    const int emitH = (keepBottomOverlap == JNI_TRUE) ? (validH - overlapOut) : validH;
-    if (emitW < 0 || emitH < 0) {
-        return JNI_FALSE;
-    }
-
-    const bool readFp16 = (srcIsFp16 == JNI_TRUE);
-    const jlong elemBytes = static_cast<jlong>(readFp16 ? sizeof(uint16_t) : sizeof(float));
-    const void *srcRaw = nullptr;
-    const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
-    if (isDirty == JNI_TRUE) {
-        if (srcByteBuffer == nullptr) {
+        BlockMaskSampler mask{};
+        if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
             return JNI_FALSE;
         }
-        srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
-        const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
-        const jlong requiredBytes =
-                static_cast<jlong>(planePixels) * 3LL * elemBytes;
-        if (srcRaw == nullptr || srcCapacity < requiredBytes) {
+        const void *srcRaw = nullptr;
+        if (isDirty == JNI_TRUE) {
+            if (srcByteBuffer == nullptr) return JNI_FALSE;
+            srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
+            const jlong cap = env->GetDirectBufferCapacity(srcByteBuffer);
+            const jlong req = static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) *
+                              3LL * static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
+            if (srcRaw == nullptr || cap < req) return JNI_FALSE;
+        }
+        AndroidBitmapInfo dstInfo{};
+        if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            dstInfo.width == 0 || dstInfo.height == 0 || dstInfo.stride < dstInfo.width * 4U) {
             return JNI_FALSE;
         }
-    }
-
-    AndroidBitmapInfo dstInfo{};
-    if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-        dstInfo.width == 0 || dstInfo.height == 0 ||
-        dstInfo.stride < dstInfo.width * 4U) {
-        return JNI_FALSE;
-    }
-    const int dstW = static_cast<int>(dstInfo.width);
-    const int dstH = static_cast<int>(dstInfo.height);
-    if (dstX < 0 || dstY < 0 || dstX + emitW > dstW || dstY + emitH > dstH) {
-        return JNI_FALSE;
-    }
-
-    SrStripContext *ctx = nullptr;
-    if (needStrip) {
-        ctx = reinterpret_cast<SrStripContext *>(stripHandle);
-        if (!ctx->ensurePartialCapacity(dstW, tileOutSize, overlapOut)) {
+        AndroidBitmapInfo srcInfo{};
+        void *srcPixels = nullptr;
+        ScopedBitmapUnlock srcGuard;
+        sr_tile::LockedBitmap alphaLocked{};
+        if (applyAlphaFromSrc == JNI_TRUE) {
+            if (srcBitmap == nullptr ||
+                AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+                srcInfo.width == 0 || srcInfo.height == 0 || srcInfo.stride < srcInfo.width * 4U ||
+                AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                srcPixels == nullptr) {
+                return JNI_FALSE;
+            }
+            srcGuard.lock(env, srcBitmap);
+            alphaLocked = {static_cast<const uint8_t *>(srcPixels), static_cast<int>(srcInfo.width),
+                           static_cast<int>(srcInfo.height), srcInfo.stride};
+        }
+        void *dstPixels = nullptr;
+        if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            dstPixels == nullptr) {
             return JNI_FALSE;
         }
-    }
-
-    AndroidBitmapInfo srcInfo{};
-    void *srcPixels = nullptr;
-    ScopedBitmapUnlock srcGuard;
-    if (applyAlphaFromSrc == JNI_TRUE) {
-        if (srcBitmap == nullptr ||
-            AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-            srcInfo.width == 0 || srcInfo.height == 0 ||
-            srcInfo.stride < srcInfo.width * 4U ||
-            AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-            srcPixels == nullptr) {
-            return JNI_FALSE;
-        }
-        srcGuard.lock(env, srcBitmap);
-    }
-
-    void *dstPixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
-        dstPixels == nullptr) {
-        return JNI_FALSE;
-    }
-    ScopedBitmapUnlock dstGuard(env, dstBitmap);
-
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-    auto *dstBase = static_cast<uint8_t *>(dstPixels);
-    const int srcImgW = static_cast<int>(srcInfo.width);
-    const int srcImgH = static_cast<int>(srcInfo.height);
-    const uint32_t srcStride = srcInfo.stride;
-    const uint32_t dstStride = dstInfo.stride;
-    const float invScaleX = (applyAlphaFromSrc == JNI_TRUE && dstW > 0)
-            ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
-            : 0.5f;
-    const float invScaleY = (applyAlphaFromSrc == JNI_TRUE && dstH > 0)
-            ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
-            : 0.5f;
-    const int rowStripWidth = ctx != nullptr ? ctx->maxOutputWidth : dstW;
-    const float *weights = (ctx != nullptr && !ctx->weights.empty()) ? ctx->weights.data() : nullptr;
-
-    if (isDirty == JNI_TRUE) {
-        std::vector<float> fp16RowScratch;
-        if (readFp16) {
-            fp16RowScratch.resize(static_cast<size_t>(validW) * 3U);
-        }
-        std::vector<float> tmpRight4;
-
-        for (int r = 0; r < validH; ++r) {
-            const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
-            const size_t srcRowBase =
-                    static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
-                    static_cast<size_t>(validX0);
-            const float *rowR = nullptr;
-            const float *rowG = nullptr;
-            const float *rowB = nullptr;
-            loadPlanarRowFp32(
-                    srcRaw,
-                    planePixels,
-                    srcRowBase,
-                    validW,
-                    readFp16,
-                    readFp16 ? fp16RowScratch.data() : nullptr,
-                    readFp16 ? (fp16RowScratch.data() + validW) : nullptr,
-                    readFp16 ? (fp16RowScratch.data() + static_cast<size_t>(validW) * 2U) : nullptr,
-                    &rowR,
-                    &rowG,
-                    &rowB);
-            const bool writingToDst = (r < emitH);
-            const bool blendTopRow = (hasTopOverlap == JNI_TRUE) && (r < overlapOut);
-            uint8_t *dstRow = writingToDst
-                    ? (dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U)
-                    : nullptr;
-            const float *prevTopRow4 = blendTopRow
-                    ? (ctx->prevRowStrip4.data() +
-                       (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
-                    : nullptr;
-            float *nextBottomRow4 = !writingToDst
-                    ? (ctx->nextRowStrip4.data() +
-                       (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
-                    : nullptr;
-            const float *leftColRow4 = (hasLeftOverlap == JNI_TRUE)
-                    ? (ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U)
-                    : nullptr;
-
-            float wy = 1.0f;
-            if (blendTopRow) {
-                wy = weights[r];
-            } else if (!writingToDst && overlapOut > 0) {
-                wy = 1.0f - weights[r - emitH];
-            }
-
-            if (keepRightOverlap == JNI_TRUE && emitW < overlapOut) {
-                tmpRight4.resize(static_cast<size_t>(overlapOut) * 4U);
-                for (int k = 0; k < overlapOut; ++k) {
-                    const float w = (1.0f - weights[k]) * wy;
-                    const size_t sIdx = static_cast<size_t>(emitW + k);
-                    const size_t tIdx = static_cast<size_t>(k) * 4U;
-                    tmpRight4[tIdx + 0U] = w * clamp01(rowR[sIdx]);
-                    tmpRight4[tIdx + 1U] = w * clamp01(rowG[sIdx]);
-                    tmpRight4[tIdx + 2U] = w * clamp01(rowB[sIdx]);
-                    tmpRight4[tIdx + 3U] = w;
-                }
-            }
-
-            for (int xLocal = 0; xLocal < emitW; ++xLocal) {
-                const float wx = (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut)
-                        ? weights[xLocal]
-                        : 1.0f;
-                const float w = wx * wy;
-                const size_t sIdx = static_cast<size_t>(xLocal);
-                float vR = w * clamp01(rowR[sIdx]);
-                float vG = w * clamp01(rowG[sIdx]);
-                float vB = w * clamp01(rowB[sIdx]);
-                float vW = w;
-
-                if (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut) {
-                    const size_t cIdx = static_cast<size_t>(xLocal) * 4U;
-                    vR += leftColRow4[cIdx + 0U];
-                    vG += leftColRow4[cIdx + 1U];
-                    vB += leftColRow4[cIdx + 2U];
-                    vW += leftColRow4[cIdx + 3U];
-                }
-
-                if (writingToDst) {
-                    if (blendTopRow) {
-                        const size_t tIdx = static_cast<size_t>(xLocal) * 4U;
-                        vR += prevTopRow4[tIdx + 0U];
-                        vG += prevTopRow4[tIdx + 1U];
-                        vB += prevTopRow4[tIdx + 2U];
-                        vW += prevTopRow4[tIdx + 3U];
-                    }
-                    const float m = mask.enabled ? mask.sample(maskRow, dstX + xLocal) : 1.0f;
-                    if (m > 0.0f) {
-                        blendWeightedPixelToDst(
-                                dstRow + static_cast<size_t>(xLocal) * 4U,
-                                m * vR,
-                                m * vG,
-                                m * vB,
-                                m * vW,
-                                applyAlphaFromSrc == JNI_TRUE,
-                                srcBase,
-                                srcStride,
-                                srcImgW,
-                                srcImgH,
-                                dstX + xLocal,
-                                dstY + r,
-                                invScaleX,
-                                invScaleY);
-                    }
-                } else {
-                    const size_t bIdx = static_cast<size_t>(xLocal) * 4U;
-                    nextBottomRow4[bIdx + 0U] = vR;
-                    nextBottomRow4[bIdx + 1U] = vG;
-                    nextBottomRow4[bIdx + 2U] = vB;
-                    nextBottomRow4[bIdx + 3U] = vW;
-                }
-            }
-
-            if (keepRightOverlap == JNI_TRUE) {
-                float *dstColRow4 = ctx->colOverlap4.data() +
-                                    static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U;
-                if (!tmpRight4.empty()) {
-                    std::copy(tmpRight4.begin(), tmpRight4.end(), dstColRow4);
-                } else {
-                    for (int k = 0; k < overlapOut; ++k) {
-                        const float w = (1.0f - weights[k]) * wy;
-                        const size_t sIdx = static_cast<size_t>(emitW + k);
-                        const size_t dIdx = static_cast<size_t>(k) * 4U;
-                        dstColRow4[dIdx + 0U] = w * clamp01(rowR[sIdx]);
-                        dstColRow4[dIdx + 1U] = w * clamp01(rowG[sIdx]);
-                        dstColRow4[dIdx + 2U] = w * clamp01(rowB[sIdx]);
-                        dstColRow4[dIdx + 3U] = w;
-                    }
-                }
-            }
-        }
-    } else if (needStrip) {
-        // Skipped tile: contributes 0 of its own NPU pixels, but must flush any overlapping
-        // top/left border contributions into dstBitmap and forward left bottom-corner strips.
-        for (int r = 0; r < emitH; ++r) {
-            const bool checkTop = (hasTopOverlap == JNI_TRUE) && (r < overlapOut);
-            if (!checkTop && hasLeftOverlap != JNI_TRUE) {
-                if (r >= overlapOut) {
-                    break;
-                }
-                continue;
-            }
-            const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
-            const int xLimit = checkTop ? emitW : std::min(emitW, overlapOut);
-            uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
-            const float *prevTopRow4 = checkTop
-                    ? (ctx->prevRowStrip4.data() +
-                       (static_cast<size_t>(r) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U)
-                    : nullptr;
-            const float *leftColRow4 = (hasLeftOverlap == JNI_TRUE)
-                    ? (ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U)
-                    : nullptr;
-
-            for (int xLocal = 0; xLocal < xLimit; ++xLocal) {
-                float vR = 0.0f;
-                float vG = 0.0f;
-                float vB = 0.0f;
-                float vW = 0.0f;
-                if (checkTop) {
-                    const size_t tIdx = static_cast<size_t>(xLocal) * 4U;
-                    vR += prevTopRow4[tIdx + 0U];
-                    vG += prevTopRow4[tIdx + 1U];
-                    vB += prevTopRow4[tIdx + 2U];
-                    vW += prevTopRow4[tIdx + 3U];
-                }
-                if (hasLeftOverlap == JNI_TRUE && xLocal < overlapOut) {
-                    const size_t cIdx = static_cast<size_t>(xLocal) * 4U;
-                    vR += leftColRow4[cIdx + 0U];
-                    vG += leftColRow4[cIdx + 1U];
-                    vB += leftColRow4[cIdx + 2U];
-                    vW += leftColRow4[cIdx + 3U];
-                }
-                if (vW > 0.0f) {
-                    const float m = mask.enabled ? mask.sample(maskRow, dstX + xLocal) : 1.0f;
-                    if (m > 0.0f) {
-                        blendWeightedPixelToDst(
-                                dstRow + static_cast<size_t>(xLocal) * 4U,
-                                m * vR,
-                                m * vG,
-                                m * vB,
-                                m * vW,
-                                applyAlphaFromSrc == JNI_TRUE,
-                                srcBase,
-                                srcStride,
-                                srcImgW,
-                                srcImgH,
-                                dstX + xLocal,
-                                dstY + r,
-                                invScaleX,
-                                invScaleY);
-                    }
-                }
-            }
-        }
-
-        if (keepBottomOverlap == JNI_TRUE && hasLeftOverlap == JNI_TRUE) {
-            const int xCopy = std::min(emitW, overlapOut);
-            for (int r = emitH; r < validH; ++r) {
-                const float *leftColRow4 =
-                        ctx->colOverlap4.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 4U;
-                float *nextBottomRow4 =
-                        ctx->nextRowStrip4.data() +
-                        (static_cast<size_t>(r - emitH) * static_cast<size_t>(rowStripWidth) + static_cast<size_t>(dstX)) * 4U;
-                std::copy(leftColRow4, leftColRow4 + static_cast<size_t>(xCopy) * 4U, nextBottomRow4);
-            }
-        }
-
-        if (keepRightOverlap == JNI_TRUE) {
-            std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
-        }
-    }
-
-    if (ctx != nullptr && isLastInRow == JNI_TRUE) {
-        ctx->prevRowStrip4.swap(ctx->nextRowStrip4);
-        std::fill(ctx->nextRowStrip4.begin(), ctx->nextRowStrip4.end(), 0.0f);
-        std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
-    }
-
-    dstGuard.unlock();
-    srcGuard.unlock();
-    return JNI_TRUE;
+        ScopedBitmapUnlock dstGuard(env, dstBitmap);
+        const sr_tile::LockedMutableBitmap dstLocked{
+                static_cast<uint8_t *>(dstPixels), static_cast<int>(dstInfo.width),
+                static_cast<int>(dstInfo.height), dstInfo.stride};
+        const sr_tile::BlockMaskView maskView{
+                mask.enabled ? mask.ptr : nullptr, mask.bw, mask.bh, mask.blockOutSize};
+        const bool ok = sr_tile::blendPartialGridTileLocked(
+                srcRaw, applyAlphaFromSrc == JNI_TRUE ? &alphaLocked : nullptr, dstLocked,
+                tileOutSize, overlapOut, dstX, dstY, validX0, validY0, validW, validH,
+                hasLeftOverlap == JNI_TRUE, hasTopOverlap == JNI_TRUE,
+                keepRightOverlap == JNI_TRUE, keepBottomOverlap == JNI_TRUE,
+                isDirty == JNI_TRUE, isLastInRow == JNI_TRUE, applyAlphaFromSrc == JNI_TRUE,
+                stripHandle, maskView, srcBufferFormat);
+        dstGuard.unlock();
+        srcGuard.unlock();
+        return ok ? JNI_TRUE : JNI_FALSE;
     } catch (const std::bad_alloc &) {
         LOGE("nativeBlendPartialGridTile: bad_alloc");
         return JNI_FALSE;
@@ -2262,136 +2968,29 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResampleTilePlanarChw(
         jclass,
         jobject srcByteBuffer,
         jint srcTileOutSize,
-        jboolean srcIsFp16,
+        jint srcBufferFormat,
         jobject dstByteBuffer,
-        jint dstTileOutSize) {
+        jint dstTileOutSize,
+        jint dstBufferFormat) {
     if (srcByteBuffer == nullptr || dstByteBuffer == nullptr ||
-        srcTileOutSize <= 0 || dstTileOutSize <= 0) {
+        srcTileOutSize <= 0 || dstTileOutSize <= 0 ||
+        !isValidBufferFormat(srcBufferFormat) || !isValidBufferFormat(dstBufferFormat)) {
         return JNI_FALSE;
     }
-
-    const bool readFp16 = (srcIsFp16 == JNI_TRUE);
-    const jlong srcElemBytes = static_cast<jlong>(readFp16 ? sizeof(uint16_t) : sizeof(float));
     const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
     void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
-    const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
-    const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
-    const jlong srcBytes =
-            static_cast<jlong>(srcTileOutSize) * static_cast<jlong>(srcTileOutSize) * 3LL * srcElemBytes;
-    const jlong dstBytes =
-            static_cast<jlong>(dstTileOutSize) * static_cast<jlong>(dstTileOutSize) * 3LL * static_cast<jlong>(sizeof(float));
-    if (srcRaw == nullptr || dstRaw == nullptr || srcCapacity < srcBytes || dstCapacity < dstBytes) {
+    const jlong srcCap = env->GetDirectBufferCapacity(srcByteBuffer);
+    const jlong dstCap = env->GetDirectBufferCapacity(dstByteBuffer);
+    const jlong srcBytes = static_cast<jlong>(srcTileOutSize) * static_cast<jlong>(srcTileOutSize) *
+                           3LL * static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
+    const jlong dstBytes = static_cast<jlong>(dstTileOutSize) * static_cast<jlong>(dstTileOutSize) *
+                           3LL * static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
+    if (srcRaw == nullptr || dstRaw == nullptr || srcCap < srcBytes || dstCap < dstBytes) {
         return JNI_FALSE;
     }
-
-    auto *dst = static_cast<float *>(dstRaw);
-    const size_t srcPlane = static_cast<size_t>(srcTileOutSize) * static_cast<size_t>(srcTileOutSize);
-    const size_t dstPlane = static_cast<size_t>(dstTileOutSize) * static_cast<size_t>(dstTileOutSize);
-
-    if (srcTileOutSize == dstTileOutSize) {
-        if (readFp16) {
-            if (srcRaw == dstRaw) {
-                return JNI_FALSE;
-            }
-            convertFp16RowToFp32(
-                    static_cast<const uint16_t *>(srcRaw),
-                    dst,
-                    static_cast<int>(srcPlane * 3U));
-        } else if (srcRaw != dstRaw) {
-            const auto *src = static_cast<const float *>(srcRaw);
-            std::copy(src, src + srcPlane * 3U, dst);
-        }
-        return JNI_TRUE;
-    }
-
-    if (srcRaw == dstRaw) {
-        return JNI_FALSE;
-    }
-
-    try {
-    std::vector<float> srcPlaneBuf;
-    if (readFp16) {
-        srcPlaneBuf.resize(srcPlane);
-    }
-
-    // Exact 2x2 box average when downsampling 4x -> 2x.
-    if (srcTileOutSize == dstTileOutSize * 2) {
-        for (int c = 0; c < 3; ++c) {
-            const float *sp = nullptr;
-            if (readFp16) {
-                convertFp16RowToFp32(
-                        static_cast<const uint16_t *>(srcRaw) + static_cast<size_t>(c) * srcPlane,
-                        srcPlaneBuf.data(),
-                        static_cast<int>(srcPlane));
-                sp = srcPlaneBuf.data();
-            } else {
-                sp = static_cast<const float *>(srcRaw) + static_cast<size_t>(c) * srcPlane;
-            }
-            float *dp = dst + static_cast<size_t>(c) * dstPlane;
-            for (int y = 0; y < dstTileOutSize; ++y) {
-                const float *r0 = sp + static_cast<size_t>(y * 2) * static_cast<size_t>(srcTileOutSize);
-                const float *r1 = r0 + static_cast<size_t>(srcTileOutSize);
-                float *dr = dp + static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize);
-                for (int x = 0; x < dstTileOutSize; ++x) {
-                    const int sx = x * 2;
-                    dr[x] = 0.25f * (r0[sx] + r0[sx + 1] + r1[sx] + r1[sx + 1]);
-                }
-            }
-        }
-        return JNI_TRUE;
-    }
-
-    const float ratio = static_cast<float>(srcTileOutSize) / static_cast<float>(dstTileOutSize);
-    std::vector<int> x0Lut(static_cast<size_t>(dstTileOutSize));
-    std::vector<int> x1Lut(static_cast<size_t>(dstTileOutSize));
-    std::vector<float> wxLut(static_cast<size_t>(dstTileOutSize));
-    for (int x = 0; x < dstTileOutSize; ++x) {
-        float fx = (static_cast<float>(x) + 0.5f) * ratio - 0.5f;
-        fx = std::max(0.0f, std::min(fx, static_cast<float>(srcTileOutSize - 1)));
-        const int x0 = static_cast<int>(fx);
-        const int x1 = std::min(x0 + 1, srcTileOutSize - 1);
-        x0Lut[static_cast<size_t>(x)] = x0;
-        x1Lut[static_cast<size_t>(x)] = x1;
-        wxLut[static_cast<size_t>(x)] = fx - static_cast<float>(x0);
-    }
-
-    for (int c = 0; c < 3; ++c) {
-        const float *sp = nullptr;
-        if (readFp16) {
-            convertFp16RowToFp32(
-                    static_cast<const uint16_t *>(srcRaw) + static_cast<size_t>(c) * srcPlane,
-                    srcPlaneBuf.data(),
-                    static_cast<int>(srcPlane));
-            sp = srcPlaneBuf.data();
-        } else {
-            sp = static_cast<const float *>(srcRaw) + static_cast<size_t>(c) * srcPlane;
-        }
-        float *dp = dst + static_cast<size_t>(c) * dstPlane;
-        for (int y = 0; y < dstTileOutSize; ++y) {
-            float fy = (static_cast<float>(y) + 0.5f) * ratio - 0.5f;
-            fy = std::max(0.0f, std::min(fy, static_cast<float>(srcTileOutSize - 1)));
-            const int y0 = static_cast<int>(fy);
-            const int y1 = std::min(y0 + 1, srcTileOutSize - 1);
-            const float wy = fy - static_cast<float>(y0);
-
-            const float *r0 = sp + static_cast<size_t>(y0) * static_cast<size_t>(srcTileOutSize);
-            const float *r1 = sp + static_cast<size_t>(y1) * static_cast<size_t>(srcTileOutSize);
-            float *dr = dp + static_cast<size_t>(y) * static_cast<size_t>(dstTileOutSize);
-            for (int x = 0; x < dstTileOutSize; ++x) {
-                const int x0 = x0Lut[static_cast<size_t>(x)];
-                const int x1 = x1Lut[static_cast<size_t>(x)];
-                const float wx = wxLut[static_cast<size_t>(x)];
-                const float top = r0[x0] + (r0[x1] - r0[x0]) * wx;
-                const float bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
-                dr[x] = top + (bot - top) * wy;
-            }
-        }
-    }
-    return JNI_TRUE;
-    } catch (const std::bad_alloc &) {
-        LOGE("nativeResampleTilePlanarChw: bad_alloc");
-        return JNI_FALSE;
-    }
+    return sr_tile::resampleTileLocked(
+            srcRaw, srcTileOutSize, srcBufferFormat, dstRaw, dstTileOutSize, dstBufferFormat)
+            ? JNI_TRUE : JNI_FALSE;
 }
 
 namespace {
@@ -2489,20 +3088,19 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractSubTilePlanarBlurr
         jclass,
         jobject srcByteBuffer,
         jint srcSize,
-        jboolean srcIsFp16,
+        jint srcBufferFormat,
         jint cropX,
         jint cropY,
         jobject dstByteBuffer,
         jint dstSize,
-        jboolean dstIsFp16,
+        jint dstBufferFormat,
         jfloat sigma) {
-    if (srcByteBuffer == nullptr || dstByteBuffer == nullptr || srcSize <= 0 || dstSize <= 0) {
+    if (srcByteBuffer == nullptr || dstByteBuffer == nullptr || srcSize <= 0 || dstSize <= 0 ||
+        !isValidBufferFormat(srcBufferFormat) || !isValidBufferFormat(dstBufferFormat)) {
         return JNI_FALSE;
     }
-    const bool readFp16 = (srcIsFp16 == JNI_TRUE);
-    const bool writeFp16 = (dstIsFp16 == JNI_TRUE);
-    const jlong srcElemBytes = static_cast<jlong>(readFp16 ? sizeof(uint16_t) : sizeof(float));
-    const jlong dstElemBytes = static_cast<jlong>(writeFp16 ? sizeof(uint16_t) : sizeof(float));
+    const jlong srcElemBytes = static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
+    const jlong dstElemBytes = static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
     const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
     void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
     const jlong srcCap = env->GetDirectBufferCapacity(srcByteBuffer);
@@ -2517,98 +3115,76 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractSubTilePlanarBlurr
 
     const size_t srcPlane = static_cast<size_t>(srcSize) * static_cast<size_t>(srcSize);
     const size_t dstPlane = static_cast<size_t>(dstSize) * static_cast<size_t>(dstSize);
-    auto *dst32 = writeFp16 ? nullptr : static_cast<float *>(dstRaw);
-    auto *dst16 = writeFp16 ? static_cast<uint16_t *>(dstRaw) : nullptr;
     try {
-    std::vector<float> srcRowTmp(readFp16 ? static_cast<size_t>(srcSize) : 0U);
-    std::vector<float> dstRowTmp(writeFp16 ? static_cast<size_t>(dstSize) : 0U);
+    std::vector<float> srcRowTmp(static_cast<size_t>(srcSize) * 3U);
+    std::vector<float> dstRowTmp(static_cast<size_t>(dstSize) * 3U);
+    float *dR = dstRowTmp.data();
+    float *dG = dR + dstSize;
+    float *dB = dG + dstSize;
 
     std::vector<float> kernel;
     const int radius = buildGaussianKernel1D(sigma, &kernel);
     if (radius == 0) {
-        for (int c = 0; c < 3; ++c) {
-            for (int y = 0; y < dstSize; ++y) {
-                const int sy = clampInt(cropY + y, 0, srcSize - 1);
-                const float *sr = nullptr;
-                if (readFp16) {
-                    convertFp16RowToFp32(
-                            static_cast<const uint16_t *>(srcRaw) +
-                                    static_cast<size_t>(c) * srcPlane +
-                                    static_cast<size_t>(sy) * static_cast<size_t>(srcSize),
-                            srcRowTmp.data(),
-                            srcSize);
-                    sr = srcRowTmp.data();
-                } else {
-                    sr = static_cast<const float *>(srcRaw) +
-                         static_cast<size_t>(c) * srcPlane +
-                         static_cast<size_t>(sy) * static_cast<size_t>(srcSize);
-                }
-                float *dr = writeFp16
-                        ? dstRowTmp.data()
-                        : (dst32 + static_cast<size_t>(c) * dstPlane + static_cast<size_t>(y) * static_cast<size_t>(dstSize));
-                for (int x = 0; x < dstSize; ++x) {
-                    const int sx = clampInt(cropX + x, 0, srcSize - 1);
-                    dr[x] = clamp01(sr[sx]);
-                }
-                if (writeFp16) {
-                    convertFp32RowToFp16(
-                            dr,
-                            dst16 + static_cast<size_t>(c) * dstPlane + static_cast<size_t>(y) * static_cast<size_t>(dstSize),
-                            dstSize);
-                }
+        for (int y = 0; y < dstSize; ++y) {
+            const int sy = clampInt(cropY + y, 0, srcSize - 1);
+            const float *sR = nullptr, *sG = nullptr, *sB = nullptr;
+            loadTileRowFp32(srcRaw, srcSize, srcPlane, sy, 0, srcSize, srcBufferFormat,
+                            srcRowTmp.data(), srcRowTmp.data() + srcSize, srcRowTmp.data() + srcSize * 2,
+                            &sR, &sG, &sB);
+            for (int x = 0; x < dstSize; ++x) {
+                const int sx = clampInt(cropX + x, 0, srcSize - 1);
+                dR[x] = clamp01(sR[sx]);
+                dG[x] = clamp01(sG[sx]);
+                dB[x] = clamp01(sB[sx]);
             }
+            storeTileRowFromFp32(dstRaw, dstPlane, static_cast<size_t>(y) * static_cast<size_t>(dstSize),
+                                 dstSize, dstBufferFormat, dR, dG, dB);
         }
         return JNI_TRUE;
     }
 
     const int extH = dstSize + 2 * radius;
-    std::vector<float> hTmp(static_cast<size_t>(extH) * static_cast<size_t>(dstSize));
-    for (int c = 0; c < 3; ++c) {
-        for (int ey = 0; ey < extH; ++ey) {
-            const int sy = clampInt(cropY + ey - radius, 0, srcSize - 1);
-            const float *sr = nullptr;
-            if (readFp16) {
-                convertFp16RowToFp32(
-                        static_cast<const uint16_t *>(srcRaw) +
-                                static_cast<size_t>(c) * srcPlane +
-                                static_cast<size_t>(sy) * static_cast<size_t>(srcSize),
-                        srcRowTmp.data(),
-                        srcSize);
-                sr = srcRowTmp.data();
-            } else {
-                sr = static_cast<const float *>(srcRaw) +
-                     static_cast<size_t>(c) * srcPlane +
-                     static_cast<size_t>(sy) * static_cast<size_t>(srcSize);
+    const size_t hPlane = static_cast<size_t>(extH) * static_cast<size_t>(dstSize);
+    std::vector<float> hTmp(hPlane * 3U);
+    for (int ey = 0; ey < extH; ++ey) {
+        const int sy = clampInt(cropY + ey - radius, 0, srcSize - 1);
+        const float *sR = nullptr, *sG = nullptr, *sB = nullptr;
+        loadTileRowFp32(srcRaw, srcSize, srcPlane, sy, 0, srcSize, srcBufferFormat,
+                        srcRowTmp.data(), srcRowTmp.data() + srcSize, srcRowTmp.data() + srcSize * 2,
+                        &sR, &sG, &sB);
+        float *hrR = hTmp.data() + static_cast<size_t>(ey) * static_cast<size_t>(dstSize);
+        float *hrG = hrR + hPlane;
+        float *hrB = hrG + hPlane;
+        for (int x = 0; x < dstSize; ++x) {
+            float aR = 0.0f, aG = 0.0f, aB = 0.0f;
+            for (int k = -radius; k <= radius; ++k) {
+                const int sx = clampInt(cropX + x + k, 0, srcSize - 1);
+                const float w = kernel[static_cast<size_t>(k + radius)];
+                aR += w * clamp01(sR[sx]);
+                aG += w * clamp01(sG[sx]);
+                aB += w * clamp01(sB[sx]);
             }
-            float *hr = hTmp.data() + static_cast<size_t>(ey) * static_cast<size_t>(dstSize);
-            for (int x = 0; x < dstSize; ++x) {
-                float acc = 0.0f;
-                for (int k = -radius; k <= radius; ++k) {
-                    const int sx = clampInt(cropX + x + k, 0, srcSize - 1);
-                    acc += kernel[static_cast<size_t>(k + radius)] * clamp01(sr[sx]);
-                }
-                hr[x] = acc;
-            }
+            hrR[x] = aR;
+            hrG[x] = aG;
+            hrB[x] = aB;
         }
-        for (int y = 0; y < dstSize; ++y) {
-            float *dr = writeFp16
-                    ? dstRowTmp.data()
-                    : (dst32 + static_cast<size_t>(c) * dstPlane + static_cast<size_t>(y) * static_cast<size_t>(dstSize));
-            for (int x = 0; x < dstSize; ++x) {
-                float acc = 0.0f;
-                for (int k = -radius; k <= radius; ++k) {
-                    const float *hr = hTmp.data() + static_cast<size_t>(y + radius + k) * static_cast<size_t>(dstSize);
-                    acc += kernel[static_cast<size_t>(k + radius)] * hr[x];
-                }
-                dr[x] = clamp01(acc);
+    }
+    for (int y = 0; y < dstSize; ++y) {
+        for (int x = 0; x < dstSize; ++x) {
+            float aR = 0.0f, aG = 0.0f, aB = 0.0f;
+            for (int k = -radius; k <= radius; ++k) {
+                const size_t off = static_cast<size_t>(y + radius + k) * static_cast<size_t>(dstSize) + static_cast<size_t>(x);
+                const float w = kernel[static_cast<size_t>(k + radius)];
+                aR += w * hTmp[off];
+                aG += w * hTmp[hPlane + off];
+                aB += w * hTmp[hPlane * 2U + off];
             }
-            if (writeFp16) {
-                convertFp32RowToFp16(
-                        dr,
-                        dst16 + static_cast<size_t>(c) * dstPlane + static_cast<size_t>(y) * static_cast<size_t>(dstSize),
-                        dstSize);
-            }
+            dR[x] = clamp01(aR);
+            dG[x] = clamp01(aG);
+            dB[x] = clamp01(aB);
         }
+        storeTileRowFromFp32(dstRaw, dstPlane, static_cast<size_t>(y) * static_cast<size_t>(dstSize),
+                             dstSize, dstBufferFormat, dR, dG, dB);
     }
     return JNI_TRUE;
     } catch (const std::bad_alloc &) {

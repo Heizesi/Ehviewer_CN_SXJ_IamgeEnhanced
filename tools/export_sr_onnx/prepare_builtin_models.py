@@ -49,7 +49,11 @@ class ModelSpec:
     homepage: str
     is_default: bool = False
     quantize_qdq: bool = False
-
+    collapse_srvgg: bool = False
+    rrdb_diag_cle: bool = False
+    zero_barrier_rrdb: bool = False
+    nhwc_io: bool = True
+    calib_samples: int = 24
 
 BUILTIN_SPECS: tuple[ModelSpec, ...] = (
     # --- 1. Real-ESRGAN AnimeVideo v3 (2x / 3x / 4x) ---
@@ -76,6 +80,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         homepage="https://github.com/xinntao/Real-ESRGAN",
         is_default=True,
         quantize_qdq=True,
+        collapse_srvgg=True,
     ),
     ModelSpec(
         model_id="realesr_animevideov3_x3",
@@ -99,6 +104,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="Xintao Wang (xinntao/Real-ESRGAN)",
         homepage="https://github.com/xinntao/Real-ESRGAN",
         quantize_qdq=True,
+        collapse_srvgg=True,
     ),
     ModelSpec(
         model_id="realesr_animevideov3_x4",
@@ -116,12 +122,13 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         archive_member=None,
         source_sha256="b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d",
         target_scale=4,
-        tile_size=128,
-        overlap=12,
+        tile_size=192,
+        overlap=16,
         license_name="BSD-3-Clause",
         author="Xintao Wang (xinntao/Real-ESRGAN)",
         homepage="https://github.com/xinntao/Real-ESRGAN",
         quantize_qdq=True,
+        collapse_srvgg=True,
     ),
     # --- 2. Real-CUGAN Conservative (2x / 3x / 4x) ---
     ModelSpec(
@@ -212,6 +219,9 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         license_name="MIT",
         author="Boyang Wang et al. (Kiteretsu77)",
         homepage="https://github.com/Kiteretsu77/APISR",
+        quantize_qdq=True,
+        zero_barrier_rrdb=True,
+        calib_samples=12,
     ),
     ModelSpec(
         model_id="apisr_rrdb_x4",
@@ -229,11 +239,14 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         archive_member=None,
         source_sha256="6bd14a66224c90d4754011f378ac828b18e221f2d031026ec99cb5facdf40c19",
         target_scale=4,
-        tile_size=192,
+        tile_size=160,
         overlap=16,
         license_name="MIT",
         author="Boyang Wang et al. (Kiteretsu77)",
         homepage="https://github.com/Kiteretsu77/APISR",
+        quantize_qdq=True,
+        zero_barrier_rrdb=True,
+        calib_samples=12,
     ),
     # --- 4. Real-ESRGAN x4plus Anime 6B (4x native; 2x/3x via C++ resample) ---
     ModelSpec(
@@ -252,11 +265,15 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         archive_member=None,
         source_sha256="f872d837d3c90ed2e05227bed711af5671a6fd1c9f7d7e91c911a61f155e99da",
         target_scale=4,
-        tile_size=192,
+        tile_size=160,
         overlap=16,
         license_name="BSD-3-Clause",
         author="Xintao Wang (xinntao/Real-ESRGAN)",
         homepage="https://github.com/xinntao/Real-ESRGAN",
+        quantize_qdq=True,
+        zero_barrier_rrdb=True,
+        rrdb_diag_cle=True,
+        calib_samples=12,
     ),
     # --- 5. AnimeJaNai V3 Compact (2x native; 3x/4x via 2-pass 2x cascade) ---
     ModelSpec(
@@ -281,6 +298,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
         quantize_qdq=True,
+        collapse_srvgg=True,
     ),
     # --- 6. AnimeJaNai V3 UltraCompact (2x native; recommended animated default) ---
     ModelSpec(
@@ -305,6 +323,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
         quantize_qdq=True,
+        collapse_srvgg=True,
     ),
     # --- 7. AnimeJaNai V3 SuperUltraCompact (2x native; ultra-lightweight) ---
     ModelSpec(
@@ -329,6 +348,7 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
         quantize_qdq=True,
+        collapse_srvgg=True,
     ),
 )
 
@@ -405,9 +425,8 @@ def write_notices(notices_path: Path, entries: list[tuple[ModelSpec, ExportRepor
         "",
         "All `.onnx` models under `app/src/main/assets/enhance_models/` are converted directly",
         "from upstream public PyTorch checkpoints into standard static-shape ONNX models",
-        "(`W8A16` QDQ for contiguous `SRVGGNetCompact` trunks and native `FP16` for multi-branch",
-        "`UpCunet` / `RRDBNet`; external I/O: `[1, 3, T, T]` float16 `[0, 1]` -> `[1, 3, s*T, s*T]` float16 `[0, 1]`).",
-        "",
+        "(`W8A16` QDQ with QNN-native `NHWC UINT8` I/O for `SRVGGNetCompact` and `RRDBNet`, and",
+        "native `NHWC FP16` for multi-branch `UpCunet`; zero chip-bound precompiled binaries).",
     ]
     seen_families: set[str] = set()
     for spec, _ in entries:
@@ -442,13 +461,13 @@ def main() -> int:
     manifest_models: list[dict[str, object]] = []
     reports: list[tuple[ModelSpec, ExportReport]] = []
 
-    expected_onnx_names = {spec.onnx_filename for spec in BUILTIN_SPECS}
+    preserved_non_sr_assets = {"rife_v4_25_lite_384.onnx"}
+    expected_onnx_names = {spec.onnx_filename for spec in BUILTIN_SPECS} | preserved_non_sr_assets
     if assets_dir.is_dir():
         for existing in assets_dir.glob("*.onnx"):
             if existing.name not in expected_onnx_names:
                 existing.unlink()
                 print(f"Removed obsolete duplicate asset: {existing.name}")
-
     for spec in BUILTIN_SPECS:
         cached = cache_dir / spec.cache_filename
         download_file(spec.url, cached)
@@ -467,6 +486,11 @@ def main() -> int:
                 tile_size=spec.tile_size,
                 target_scale=spec.target_scale,
                 trunk_w8a8=False,
+                calib_samples=spec.calib_samples,
+                collapse_srvgg=spec.collapse_srvgg,
+                rrdb_diag_cle=spec.rrdb_diag_cle,
+                zero_barrier=spec.zero_barrier_rrdb,
+                nhwc_uint8_io=spec.nhwc_io,
             )
             report = qdq_report.export_report
             print(
@@ -485,6 +509,7 @@ def main() -> int:
                 max_diff_threshold=2.5e-2,
                 target_scale=spec.target_scale,
                 fp16=True,
+                nhwc_io=spec.nhwc_io,
             )
             print(
                 f"[OK] {onnx_out.name} ({spec.model_id}): mode={report.tensor_dtype}, "

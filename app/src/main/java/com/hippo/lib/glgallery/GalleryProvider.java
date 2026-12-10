@@ -60,6 +60,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -99,6 +100,8 @@ public abstract class GalleryProvider {
     private final Set<Integer> mSilentReloadPages = Collections.synchronizedSet(new HashSet<>());
     private final ConcurrentHashMap<Integer, AtomicBoolean> mPendingDiskDecodes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, DisplayedPageState> mDisplayedPages = new ConcurrentHashMap<>();
+    private final Set<Integer> mPreloadDiskWritePending = Collections.synchronizedSet(new HashSet<>());
+    private final Semaphore mPreloadDiskWriteSem = new Semaphore(2);
     private final AtomicBoolean mCompileToastShown = new AtomicBoolean(false);
 
     private volatile Listener mListener;
@@ -192,6 +195,7 @@ public abstract class GalleryProvider {
 
         mSilentReloadPages.clear();
         mDisplayedPages.clear();
+        mPreloadDiskWritePending.clear();
         mImageCache.evictAll();
         mOriginCache.evictAll();
     }
@@ -919,20 +923,18 @@ public abstract class GalleryProvider {
             @Nullable AtomicBoolean cancelFlag,
             @Nullable com.hippo.ehviewer.enhance.CancelToken cancelToken) {
         if (isEnhanceJobStale(manager, submitGen, modelId, false, targetScaleMode, cancelFlag, cancelToken)) {
-            if (!outBitmap.isRecycled()) {
-                outBitmap.recycle();
-            }
+            manager.recycleOrPoolStaticBitmap(outBitmap);
             return false;
         }
 
-        Image enhancedImage = Image.create(outBitmap);
+        Image enhancedImage = Image.createPooled(outBitmap, bmp -> {
+            manager.recycleOrPoolStaticBitmap(bmp);
+            return kotlin.Unit.INSTANCE;
+        });
         if (enhancedImage == null) {
-            if (!outBitmap.isRecycled()) {
-                outBitmap.recycle();
-            }
+            manager.recycleOrPoolStaticBitmap(outBitmap);
             return false;
         }
-
         ImageWrapper persistWrapper = new ImageWrapper(enhancedImage, modelId, scale);
         if (!persistWrapper.obtain()) {
             enhancedImage.recycle();
@@ -1425,6 +1427,9 @@ public abstract class GalleryProvider {
                 if (manager.getScheduler().hasPendingOrRunning(mProviderId, submitGen, i)) {
                     continue;
                 }
+                if (mPreloadDiskWritePending.contains(i)) {
+                    continue;
+                }
                 if (!isPageAvailableOnDisk(i)) {
                     continue;
                 }
@@ -1594,19 +1599,11 @@ public abstract class GalleryProvider {
         UpscaleOutcome.Success success = (UpscaleOutcome.Success) outcome;
         Bitmap outBitmap = success.getBitmap();
         if (isEnhanceJobStale(manager, submitGen, success.getModelId(), false, scaleMode, null, cancelToken)) {
-            if (!outBitmap.isRecycled()) {
-                outBitmap.recycle();
-            }
+            manager.recycleOrPoolStaticBitmap(outBitmap);
             return;
         }
 
-        if (manager.getDiskCache().putBitmap(
-                galleryKey, pageIndex, success.getModelId(), outBitmap, success.getScale())) {
-            manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
-        }
-
-        // Only populate mImageCache if page is currently resident/bound in RAM; otherwise
-        // recycle outBitmap immediately so RAM consumption matches original preload behavior.
+        // Deliver immediately to screen if page became bound in RAM, offloading WebP disk write.
         ImageWrapper live = mImageCache.get(pageIndex);
         if (live != null && !live.isEnhanced()) {
             deliverEnhancedBitmap(
@@ -1616,15 +1613,51 @@ public abstract class GalleryProvider {
                     success.getScale(),
                     scaleMode,
                     true,
-                    false,
+                    true,
                     galleryKey,
                     manager,
                     submitGen,
                     null,
                     cancelToken
             );
-        } else if (!outBitmap.isRecycled()) {
-            outBitmap.recycle();
+            return;
+        }
+
+        // Pure lookahead preload: offload WebP encode + DiskCache write off EhEnhanceWorker so
+        // consecutive NPU pages execute back-to-back without stalling or triggering Idle DCVS.
+        final String encodedModelId = success.getModelId();
+        final int encodedScale = success.getScale();
+        final Bitmap encodedBitmap = outBitmap;
+        if (mPreloadDiskWriteSem.tryAcquire()) {
+            mPreloadDiskWritePending.add(pageIndex);
+            try {
+                manager.submitDiskIo(() -> {
+                    try {
+                        if (manager.getDiskCache().putBitmap(
+                                galleryKey, pageIndex, encodedModelId, encodedBitmap, encodedScale)) {
+                            manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
+                        }
+                    } finally {
+                        mPreloadDiskWritePending.remove(pageIndex);
+                        manager.recycleOrPoolStaticBitmap(encodedBitmap);
+                        mPreloadDiskWriteSem.release();
+                    }
+                });
+            } catch (Throwable t) {
+                mPreloadDiskWritePending.remove(pageIndex);
+                manager.recycleOrPoolStaticBitmap(encodedBitmap);
+                mPreloadDiskWriteSem.release();
+            }
+        } else {
+            // Back-pressure: 2 background WebP encodes already in flight; run inline to bound RAM.
+            try {
+                if (manager.getDiskCache().putBitmap(
+                        galleryKey, pageIndex, encodedModelId, encodedBitmap, encodedScale)) {
+                    manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
+                }
+            } finally {
+                manager.recycleOrPoolStaticBitmap(encodedBitmap);
+            }
         }
     }
 

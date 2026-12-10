@@ -284,6 +284,16 @@ interface PageUpscaler : Closeable {
         }
     }
 
+
+    fun recycleOrPoolOutputBitmap(bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+    }
+
+    fun clearOutputBitmapPool() {}
+
+    fun relaxHardwarePerfToIdle() {}
     fun releaseSession()
 }
 
@@ -298,6 +308,8 @@ interface PageUpscaler : Closeable {
  * - Falls back automatically along `QNN_HTP (FP16) -> QNN_GPU -> ORT_CPU`.
  * - Reuses pinned native-order Direct `ByteBuffer`s and `NativeTileBridge.Workspace` without GC churn.
  */
+private const val ORT_VERSION_TAG_FILE = "ort_version.tag"
+
 class OrtQnnUpscaler(
     context: Context,
     private val modelRegistry: EnhanceModelRegistry,
@@ -318,8 +330,8 @@ class OrtQnnUpscaler(
         val scale: Int,
         val rawNativeScale: Int,
         val tileOutSize: Int,
-        val inputFp16: Boolean,
-        val rawOutputFp16: Boolean,
+        val inputBufferFormat: Int,
+        val rawOutputBufferFormat: Int,
     )
 
     private val sessionCache = object : LinkedHashMap<String, OrtSessionHolder>(4, 0.75f, true) {
@@ -341,6 +353,7 @@ class OrtQnnUpscaler(
         }
     }
     private var cascadePass1Workspace: NativeTileBridge.Workspace? = null
+    private val outputBitmapPool = EnhanceBitmapPool()
     private var cascadeMidBitmap: Bitmap? = null
     private val npuExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(
@@ -384,6 +397,8 @@ class OrtQnnUpscaler(
 
     @Synchronized
     override fun trimMemory(keepActiveSession: Boolean) {
+        outputBitmapPool.clear()
+        NativeQnnBridge.relaxPerfToIdle()
         if (!keepActiveSession) {
             releaseSession()
             return
@@ -391,6 +406,18 @@ class OrtQnnUpscaler(
         trimSessionCacheTo(1)
         trimWorkspaceCacheTo(1)
         releaseCascadeScratch()
+    }
+
+    override fun recycleOrPoolOutputBitmap(bitmap: Bitmap) {
+        outputBitmapPool.release(bitmap)
+    }
+
+    override fun clearOutputBitmapPool() {
+        outputBitmapPool.clear()
+    }
+
+    override fun relaxHardwarePerfToIdle() {
+        NativeQnnBridge.relaxPerfToIdle()
     }
 
     @Synchronized
@@ -443,7 +470,7 @@ class OrtQnnUpscaler(
             return UpscaleOutcome.Failed("Invalid source dimensions ${srcW}x${srcH}")
         }
         return try {
-            val dstBitmap = createBitmap(srcW * outScale, srcH * outScale)
+            val dstBitmap = outputBitmapPool.acquire(srcW * outScale, srcH * outScale)
             var keepDst = false
             try {
                 val outcome = runTwoPassPlanIntoWithApi24Engine(
@@ -468,7 +495,7 @@ class OrtQnnUpscaler(
                 outcome
             } finally {
                 if (!keepDst && !dstBitmap.isRecycled) {
-                    dstBitmap.recycle()
+                    outputBitmapPool.release(dstBitmap)
                 }
                 val mid = cascadeMidBitmap
                 if (mid != null && !mid.isRecycled &&
@@ -678,11 +705,11 @@ class OrtQnnUpscaler(
                 outputWidth = plan.outputWidth,
                 scale = targetScale,
                 rawNativeScale = holder.nativeScale,
-                inputFp16 = holder.inputFp16,
-                rawOutputFp16 = holder.outputFp16,
+                inputBufferFormat = holder.inputBufferFormat,
+                rawOutputBufferFormat = holder.outputBufferFormat,
             )
 
-            val dstBitmap = createBitmap(plan.outputWidth, plan.outputHeight)
+            val dstBitmap = outputBitmapPool.acquire(plan.outputWidth, plan.outputHeight)
             val hasAlpha = softwareSrc.hasAlpha()
             dstBitmap.setHasAlpha(hasAlpha)
 
@@ -722,7 +749,7 @@ class OrtQnnUpscaler(
                 finished = true
             } finally {
                 if (!finished && !dstBitmap.isRecycled) {
-                    dstBitmap.recycle()
+                    outputBitmapPool.release(dstBitmap)
                 }
             }
 
@@ -807,8 +834,8 @@ class OrtQnnUpscaler(
                 outputWidth = dstBitmap.width,
                 scale = targetScale,
                 rawNativeScale = holder.nativeScale,
-                inputFp16 = holder.inputFp16,
-                rawOutputFp16 = holder.outputFp16,
+                inputBufferFormat = holder.inputBufferFormat,
+                rawOutputBufferFormat = holder.outputBufferFormat,
             )
             holder.bindWorkspaceBuffers(ws)
 
@@ -1057,8 +1084,8 @@ class OrtQnnUpscaler(
                 scale = targetScale,
                 rawNativeScale = holder.nativeScale,
                 effectiveTileOutSize = virtTile * targetScale,
-                inputFp16 = holder.inputFp16,
-                rawOutputFp16 = holder.outputFp16,
+                inputBufferFormat = holder.inputBufferFormat,
+                rawOutputBufferFormat = holder.outputBufferFormat,
             )
 
             var effectivePlan: FrameExecutionPlan = plan
@@ -1142,12 +1169,12 @@ class OrtQnnUpscaler(
                     if (!NativeTileBridge.nativeExtractSubTilePlanarBlurred(
                             srcByteBuffer = ws2.slots[0].modelOutputByteBuffer,
                             srcSize = ws2.rawTileOutSize,
-                            srcIsFp16 = ws2.rawOutputFp16,
+                            srcBufferFormat = ws2.rawOutputBufferFormat,
                             cropX = cropX,
                             cropY = cropY,
                             dstByteBuffer = ws2.slots[0].inputByteBuffer,
                             dstSize = tileSize,
-                            dstIsFp16 = ws2.inputFp16,
+                            dstBufferFormat = ws2.inputBufferFormat,
                             sigma = EnhanceConfig.TWOPASS_MID_BLUR_SIGMA,
                         )
                     ) {
@@ -1232,12 +1259,12 @@ class OrtQnnUpscaler(
                     if (!NativeTileBridge.nativeExtractSubTilePlanarBlurred(
                             srcByteBuffer = ws2.slots[0].modelOutputByteBuffer,
                             srcSize = ws2.rawTileOutSize,
-                            srcIsFp16 = ws2.rawOutputFp16,
+                            srcBufferFormat = ws2.rawOutputBufferFormat,
                             cropX = pad * 2,
                             cropY = pad * 2,
                             dstByteBuffer = ws2.slots[0].inputByteBuffer,
                             dstSize = tileSize,
-                            dstIsFp16 = ws2.inputFp16,
+                            dstBufferFormat = ws2.inputBufferFormat,
                             sigma = EnhanceConfig.TWOPASS_MID_BLUR_SIGMA,
                         )
                     ) {
@@ -1366,8 +1393,8 @@ class OrtQnnUpscaler(
                             overlapOut = p1Plan.overlapOut,
                             outputWidth = midW,
                             rawNativeScale = holder.nativeScale,
-                            inputFp16 = holder.inputFp16,
-                            rawOutputFp16 = holder.outputFp16,
+                            inputBufferFormat = holder.inputBufferFormat,
+                            rawOutputBufferFormat = holder.outputBufferFormat,
                         )
                     }
 
@@ -1490,7 +1517,7 @@ class OrtQnnUpscaler(
         }
     }
 
-    private sealed class GridPipeResult {
+    internal sealed class GridPipeResult {
         data class Ok(
             val inferredTiles: Int,
             val solidTiles: Int = 0,
@@ -1519,6 +1546,23 @@ class OrtQnnUpscaler(
         isCancelled: () -> Boolean,
         labelPrefix: String,
     ): GridPipeResult {
+        holder.executeTileGridFast(
+            ws = ws,
+            gridPlan = gridPlan,
+            dirtyMask = dirtyMask,
+            extractSrcBitmap = extractSrcBitmap,
+            srcCoordinateScale = srcCoordinateScale,
+            unpremultiplyExtractAlpha = unpremultiplyExtractAlpha,
+            blendAlphaSrcBitmap = blendAlphaSrcBitmap,
+            dstBitmap = dstBitmap,
+            applyAlphaFromSrc = applyAlphaFromSrc,
+            maskBlocks = maskBlocks,
+            maskBw = maskBw,
+            maskBh = maskBh,
+            blockOutSize = blockOutSize,
+            isCancelled = isCancelled,
+            labelPrefix = labelPrefix,
+        )?.let { return it }
         holder.bindWorkspaceBuffers(ws)
         if (dirtyMask != null && !ws.resetPartialStripPass(dstBitmap.width)) {
             return GridPipeResult.Failed("Native $labelPrefix resetPartialStripPass failed")
@@ -1837,8 +1881,8 @@ class OrtQnnUpscaler(
         scale: Int,
         rawNativeScale: Int,
         effectiveTileOutSize: Int = tileSize * scale,
-        inputFp16: Boolean = false,
-        rawOutputFp16: Boolean = false,
+        inputBufferFormat: Int = NativeTileBridge.BUFFER_FORMAT_NCHW_FP32,
+        rawOutputBufferFormat: Int = NativeTileBridge.BUFFER_FORMAT_NCHW_FP32,
     ): NativeTileBridge.Workspace {
         val key = WorkspaceKey(
             tileSize = tileSize,
@@ -1846,8 +1890,8 @@ class OrtQnnUpscaler(
             scale = scale,
             rawNativeScale = rawNativeScale,
             tileOutSize = effectiveTileOutSize,
-            inputFp16 = inputFp16,
-            rawOutputFp16 = rawOutputFp16,
+            inputBufferFormat = inputBufferFormat,
+            rawOutputBufferFormat = rawOutputBufferFormat,
         )
         workspaceCache[key]?.let { cached ->
             cached.ensureStripHandle(outputWidth)
@@ -1860,8 +1904,8 @@ class OrtQnnUpscaler(
             scale = scale,
             rawNativeScale = rawNativeScale,
             effectiveTileOutSize = effectiveTileOutSize,
-            inputFp16 = inputFp16,
-            rawOutputFp16 = rawOutputFp16,
+            inputBufferFormat = inputBufferFormat,
+            rawOutputBufferFormat = rawOutputBufferFormat,
         )
         workspaceCache[key] = created
         return created
@@ -1872,8 +1916,8 @@ class OrtQnnUpscaler(
         overlapOut: Int,
         outputWidth: Int,
         rawNativeScale: Int,
-        inputFp16: Boolean = false,
-        rawOutputFp16: Boolean = false,
+        inputBufferFormat: Int = NativeTileBridge.BUFFER_FORMAT_NCHW_FP32,
+        rawOutputBufferFormat: Int = NativeTileBridge.BUFFER_FORMAT_NCHW_FP32,
     ): NativeTileBridge.Workspace {
         val tileOut = tileSize * 2
         val current = cascadePass1Workspace
@@ -1883,8 +1927,8 @@ class OrtQnnUpscaler(
             current.scale == 2 &&
             current.rawNativeScale == rawNativeScale &&
             current.tileOutSize == tileOut &&
-            current.inputFp16 == inputFp16 &&
-            current.rawOutputFp16 == rawOutputFp16
+            current.inputBufferFormat == inputBufferFormat &&
+            current.rawOutputBufferFormat == rawOutputBufferFormat
         ) {
             current.ensureStripHandle(outputWidth)
             return current
@@ -1899,8 +1943,8 @@ class OrtQnnUpscaler(
             scale = 2,
             rawNativeScale = rawNativeScale,
             effectiveTileOutSize = tileOut,
-            inputFp16 = inputFp16,
-            rawOutputFp16 = rawOutputFp16,
+            inputBufferFormat = inputBufferFormat,
+            rawOutputBufferFormat = rawOutputBufferFormat,
         )
         cascadePass1Workspace = created
         return created
@@ -1954,104 +1998,168 @@ class OrtQnnUpscaler(
             System.currentTimeMillis()
         }
 
-        val modelFile = modelRegistry.ensureModelFileReady(spec)
-        val modelSha = spec.sha256.ifBlank { EnhanceModelRegistry.computeSha256(modelFile) }
-        val env = OrtEnvironment.getEnvironment()
         val socId = QnnRuntimeEnv.resolveSocIdentifier()
-        val ortVersion = try {
-            env.version
-        } catch (_: Throwable) {
-            "ort"
-        }
-        diagnostics.recordEnvironment(socId, ortVersion)
+        val canProbeQnn = QnnRuntimeEnv.isArm64Process() && QnnRuntimeEnv.shouldAttemptQnn()
 
         val fallbackReasons = ArrayList<String>(2)
+        var selectedHolder: OrtSessionHolder? = null
         var selectedSession: OrtSession? = null
         var selectedBackend = EnhanceBackend.ORT_CPU
         var cacheHit = false
+        var resolvedOrtVersion: String? = null
+        var resolvedEnv: OrtEnvironment? = null
+        var resolvedModelFile: File? = null
 
-        val canProbeQnn = QnnRuntimeEnv.isArm64Process() && QnnRuntimeEnv.shouldAttemptQnn()
+        fun ensureOrtEnvAndVersion(): Pair<OrtEnvironment, String> {
+            resolvedEnv?.let { existingEnv ->
+                return existingEnv to (resolvedOrtVersion ?: "ort")
+            }
+            val env = OrtEnvironment.getEnvironment()
+            val ver = try {
+                env.version
+            } catch (_: Throwable) {
+                "ort"
+            }
+            resolvedEnv = env
+            resolvedOrtVersion = ver
+            writeCachedOrtVersionTag(ver)
+            return env to ver
+        }
 
-        // Tier 1: Qualcomm Hexagon NPU via QNN HTP (FP16) with two-stage EPContext cache.
-        if (canProbeQnn && QnnRuntimeEnv.hasQnnHtpLibrary(appContext)) {
-            QnnRuntimeEnv.ensureAdspLibraryPath(appContext)
-            val cacheKey = EnhanceModelRegistry.computeEpContextCacheKey(spec, socId, ortVersion)
-            modelRegistry.pruneStaleEpCacheForModel(spec.id, cacheKey)
-            val ctxFile = modelRegistry.getEpContextFile(cacheKey)
+        fun ensureModelFileAndSha(): Pair<File, String> {
+            val file = resolvedModelFile ?: modelRegistry.ensureModelFileReady(spec).also {
+                resolvedModelFile = it
+            }
+            val sha = spec.sha256.ifBlank { EnhanceModelRegistry.computeSha256(file) }
+            return file to sha
+        }
 
-            // Stage B: fast load from existing EPContext cache
-            if (ctxFile.isFile && ctxFile.length() > 0L) {
-                try {
-                    selectedSession = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
-                    selectedBackend = EnhanceBackend.QNN_HTP
-                    cacheHit = true
-                } catch (e: OrtException) {
-                    EnhanceLog.w("Stale/corrupt QNN EPContext cache for $cacheKey; removing and recompiling", e)
-                    modelRegistry.deleteEpCacheForKey(cacheKey)
+        // Fast warm direct QNN HTP path: if APK-matched ORT version tag & spec.sha256 are known,
+        // load *_ctx_qnn.bin directly without loading the 24 MB libonnxruntime.so or unpacking .onnx!
+        if (canProbeQnn && QnnRuntimeEnv.hasQnnHtpLibrary(appContext) && spec.sha256.isNotBlank()) {
+            val cachedOrtVer = readCachedOrtVersionTag()
+            if (!cachedOrtVer.isNullOrBlank()) {
+                QnnRuntimeEnv.ensureAdspLibraryPath(appContext)
+                val cacheKey = EnhanceModelRegistry.computeEpContextCacheKey(spec, socId, cachedOrtVer)
+                val ctxFile = modelRegistry.getEpContextFile(cacheKey)
+                if (ctxFile.isFile && ctxFile.length() > 0L) {
+                    selectedHolder = tryCreateNativeQnnHtpHolder(spec, ctxFile, cleanPerf, spec.sha256)
+                    if (selectedHolder != null) {
+                        resolvedOrtVersion = cachedOrtVer
+                        selectedBackend = EnhanceBackend.QNN_HTP
+                        cacheHit = true
+                        modelRegistry.pruneStaleEpCacheForModel(spec.id, cacheKey)
+                    }
                 }
             }
+        }
 
-            // Stage A -> B: online compile into isolated tmp_{uuid} subdir keeping exact basenames
-            if (selectedSession == null) {
-                try {
-                    onFirstCompileNotice?.invoke()
-                } catch (_: Throwable) {
+        val ortVersion: String
+        val modelSha: String
+        if (selectedHolder != null) {
+            ortVersion = resolvedOrtVersion ?: "ort"
+            modelSha = spec.sha256
+            diagnostics.recordEnvironment(socId, ortVersion)
+        } else {
+            val (modelFile, sha) = ensureModelFileAndSha()
+            modelSha = sha
+            val (env, ver) = ensureOrtEnvAndVersion()
+            ortVersion = ver
+            diagnostics.recordEnvironment(socId, ortVersion)
+
+            // Tier 1: Qualcomm Hexagon NPU via Direct QNN HTP (ION zero-copy + C++ tile pipeline)
+            // backed by ORT's online-compiled EPContext binary cache (no offline chip-bound blobs).
+            if (canProbeQnn && QnnRuntimeEnv.hasQnnHtpLibrary(appContext)) {
+                QnnRuntimeEnv.ensureAdspLibraryPath(appContext)
+                val cacheKey = EnhanceModelRegistry.computeEpContextCacheKey(spec, socId, ortVersion)
+                modelRegistry.pruneStaleEpCacheForModel(spec.id, cacheKey)
+                val ctxFile = modelRegistry.getEpContextFile(cacheKey)
+
+                // Stage B: fast load from existing EPContext cache
+                if (ctxFile.isFile && ctxFile.length() > 0L) {
+                    selectedHolder = tryCreateNativeQnnHtpHolder(spec, ctxFile, cleanPerf, modelSha)
+                    if (selectedHolder != null) {
+                        selectedBackend = EnhanceBackend.QNN_HTP
+                        cacheHit = true
+                    } else {
+                        try {
+                            selectedSession = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
+                            selectedBackend = EnhanceBackend.QNN_HTP
+                            cacheHit = true
+                        } catch (e: OrtException) {
+                            EnhanceLog.w("Stale/corrupt QNN EPContext cache for $cacheKey; removing and recompiling", e)
+                            modelRegistry.deleteEpCacheForKey(cacheKey)
+                        }
+                    }
                 }
-                val tmpDir = File(modelRegistry.getEpCacheDir(), "tmp_${UUID.randomUUID()}")
+
+                // Stage A -> B: online compile into isolated tmp_{uuid} subdir keeping exact basenames
+                if (selectedHolder == null && selectedSession == null) {
+                    try {
+                        onFirstCompileNotice?.invoke()
+                    } catch (_: Throwable) {
+                    }
+                    val tmpDir = File(modelRegistry.getEpCacheDir(), "tmp_${UUID.randomUUID()}")
+                    try {
+                        tmpDir.mkdirs()
+                        val tmpCtxFile = File(tmpDir, "${cacheKey}_ctx.onnx")
+                        createQnnHtpCompileSession(env, modelFile, tmpCtxFile, cleanPerf).use {
+                            // Closing compile session flushes EPContext external .bin files cleanly.
+                        }
+                        if (!tmpCtxFile.isFile || tmpCtxFile.length() == 0L) {
+                            throw OrtException("EPContext file not generated at ${tmpCtxFile.name}")
+                        }
+                        moveCompiledContextFiles(tmpDir, modelRegistry.getEpCacheDir())
+                        selectedHolder = tryCreateNativeQnnHtpHolder(spec, ctxFile, cleanPerf, modelSha)
+                        if (selectedHolder == null) {
+                            selectedSession = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
+                        }
+                        selectedBackend = EnhanceBackend.QNN_HTP
+                        cacheHit = false
+                    } catch (t: Throwable) {
+                        val reason = "QNN_HTP unavailable: ${t.message ?: t.javaClass.simpleName}"
+                        EnhanceLog.w(reason, t)
+                        fallbackReasons.add(reason)
+                        modelRegistry.deleteEpCacheForKey(cacheKey)
+                        selectedHolder?.close()
+                        selectedHolder = null
+                        selectedSession?.closeQuietly()
+                        selectedSession = null
+                    } finally {
+                        tmpDir.deleteRecursively()
+                    }
+                }
+            } else if (!QnnRuntimeEnv.isArm64Process()) {
+                fallbackReasons.add("Non-arm64 ABI")
+            } else if (!QnnRuntimeEnv.shouldAttemptQnn()) {
+                fallbackReasons.add("Non-Qualcomm SoC ($socId)")
+            } else {
+                fallbackReasons.add("libQnnHtp.so not packaged")
+            }
+
+            // Tier 2: Qualcomm Adreno GPU via QNN GPU EP
+            if (selectedHolder == null && selectedSession == null && canProbeQnn && QnnRuntimeEnv.hasQnnGpuLibrary(appContext)) {
                 try {
-                    tmpDir.mkdirs()
-                    val tmpCtxFile = File(tmpDir, "${cacheKey}_ctx.onnx")
-                    createQnnHtpCompileSession(env, modelFile, tmpCtxFile, cleanPerf).use {
-                        // Closing compile session flushes EPContext external .bin files cleanly.
-                    }
-                    if (!tmpCtxFile.isFile || tmpCtxFile.length() == 0L) {
-                        throw OrtException("EPContext file not generated at ${tmpCtxFile.name}")
-                    }
-                    moveCompiledContextFiles(tmpDir, modelRegistry.getEpCacheDir())
-                    selectedSession = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
-                    selectedBackend = EnhanceBackend.QNN_HTP
-                    cacheHit = false
+                    selectedSession = createQnnGpuSession(env, modelFile)
+                    selectedBackend = EnhanceBackend.QNN_GPU
                 } catch (t: Throwable) {
-                    val reason = "QNN_HTP unavailable: ${t.message ?: t.javaClass.simpleName}"
+                    val reason = "QNN_GPU unavailable: ${t.message ?: t.javaClass.simpleName}"
                     EnhanceLog.w(reason, t)
                     fallbackReasons.add(reason)
-                    modelRegistry.deleteEpCacheForKey(cacheKey)
-                    selectedSession?.closeQuietly()
                     selectedSession = null
-                } finally {
-                    tmpDir.deleteRecursively()
                 }
             }
-        } else if (!QnnRuntimeEnv.isArm64Process()) {
-            fallbackReasons.add("Non-arm64 ABI")
-        } else if (!QnnRuntimeEnv.shouldAttemptQnn()) {
-            fallbackReasons.add("Non-Qualcomm SoC ($socId)")
-        } else {
-            fallbackReasons.add("libQnnHtp.so not packaged")
-        }
 
-        // Tier 2: Qualcomm Adreno GPU via QNN GPU EP
-        if (selectedSession == null && canProbeQnn && QnnRuntimeEnv.hasQnnGpuLibrary(appContext)) {
-            try {
-                selectedSession = createQnnGpuSession(env, modelFile)
-                selectedBackend = EnhanceBackend.QNN_GPU
-            } catch (t: Throwable) {
-                val reason = "QNN_GPU unavailable: ${t.message ?: t.javaClass.simpleName}"
-                EnhanceLog.w(reason, t)
-                fallbackReasons.add(reason)
-                selectedSession = null
+            // Tier 3: ORT CPU Fallback
+            if (selectedHolder == null && selectedSession == null) {
+                selectedSession = createCpuFallbackSession(env, modelFile)
+                selectedBackend = EnhanceBackend.ORT_CPU
             }
         }
 
-        // Tier 3: ORT CPU Fallback
-        if (selectedSession == null) {
-            selectedSession = createCpuFallbackSession(env, modelFile)
-            selectedBackend = EnhanceBackend.ORT_CPU
-        }
-
-        val holder: OrtSessionHolder = Api24OrtSessionHolder(
-            env = env,
-            session = selectedSession,
+        val holder: OrtSessionHolder = selectedHolder ?: Api24OrtSessionHolder(
+            env = checkNotNull(resolvedEnv),
+            session = checkNotNull(selectedSession),
             backend = selectedBackend,
             modelId = spec.id,
             modelSha256 = modelSha,
@@ -2077,11 +2185,68 @@ class OrtQnnUpscaler(
             fallbackReason = fallbackReasons.takeIf { it.isNotEmpty() }?.joinToString(" | "),
         )
         EnhanceLog.i(
-            "Session ready: backend=$selectedBackend, model=${spec.id}, perf=$cleanPerf, " +
-                "tile=${holder.tileSize}, initMs=$initDurationMs, cacheHit=$cacheHit, " +
+            "Session ready: backend=$selectedBackend, engine=${holder.engineTag}, model=${spec.id}, " +
+                "perf=$cleanPerf, tile=${holder.tileSize}, initMs=$initDurationMs, cacheHit=$cacheHit, " +
                 "epCacheBytes=$epBytes, soc=$socId, ort=$ortVersion"
         )
         return holder
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    private fun tryCreateNativeQnnHtpHolder(
+        spec: EnhanceModelSpec,
+        ctxOnnxFile: File,
+        perfMode: String,
+        modelSha256: String,
+    ): OrtSessionHolder? {
+        if (!QnnRuntimeEnv.hasQnnSystemLibrary(appContext) || !NativeQnnBridge.isNativeAvailable()) {
+            return null
+        }
+        val ctxBinFile = NativeQnnBridge.resolvePureSingleEpContextBinary(ctxOnnxFile) ?: return null
+        val htpPath = QnnRuntimeEnv.resolveQnnHtpPath(appContext)
+        val sysPath = QnnRuntimeEnv.resolveQnnSystemPath(appContext)
+        val burstMode = perfMode != EnhanceConfig.PERF_MODE_BALANCED
+        return try {
+            val opened = NativeQnnBridge.openSession(
+                htpPath = htpPath,
+                sysPath = sysPath,
+                ctxBinPath = ctxBinFile.absolutePath,
+                burstMode = burstMode,
+            ) ?: return null
+            NativeQnnHtpSessionHolder(
+                opened = opened,
+                modelId = spec.id,
+                modelSha256 = modelSha256,
+                perfMode = perfMode,
+            )
+        } catch (t: Throwable) {
+            EnhanceLog.w("Direct QNN HTP open failed for ${spec.id}; falling back to ORT QNN EP", t)
+            null
+        }
+    }
+
+    private fun readCachedOrtVersionTag(): String? {
+        return try {
+            val tagFile = File(modelRegistry.getEpCacheDir(), ORT_VERSION_TAG_FILE)
+            if (!tagFile.isFile) return null
+            val text = tagFile.readText(Charsets.UTF_8).trim()
+            val expectedPrefix = "${BuildConfig.VERSION_CODE}|"
+            if (!text.startsWith(expectedPrefix)) return null
+            text.substring(expectedPrefix.length).trim().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun writeCachedOrtVersionTag(ortVersion: String) {
+        if (ortVersion.isBlank()) return
+        try {
+            val dir = modelRegistry.getEpCacheDir()
+            dir.mkdirs()
+            val tagFile = File(dir, ORT_VERSION_TAG_FILE)
+            tagFile.writeText("${BuildConfig.VERSION_CODE}|$ortVersion", Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun maybeDumpDebugOutput(bitmap: Bitmap, modelId: String, srcW: Int, srcH: Int) {
@@ -2118,7 +2283,7 @@ class OrtQnnUpscaler(
                     "backend_path" to htpPath,
                     "htp_performance_mode" to perfMode,
                     "enable_htp_fp16_precision" to "1",
-                    "htp_graph_finalization_optimization_mode" to "2",
+                    "htp_graph_finalization_optimization_mode" to "3",
                 )
             )
             return env.createSession(rawModelFile.absolutePath, opts)
@@ -2254,31 +2419,179 @@ class OrtQnnUpscaler(
                 ws.close()
             }
             releaseCascadeScratch()
+            outputBitmapPool.clear()
         }
+        NativeQnnBridge.relaxPerfToIdle()
     }
 
     @Synchronized
     override fun close() {
         releaseSession()
+        outputBitmapPool.close()
         npuExecutor.shutdown()
     }
 }
 
 private interface OrtSessionHolder : Closeable {
     val backend: EnhanceBackend
+    val engineTag: String
     val modelId: String
     val modelSha256: String
     val perfMode: String
     val tileSize: Int
     val nativeScale: Int
-    val inputFp16: Boolean
-    val outputFp16: Boolean
+    val inputBufferFormat: Int
+    val outputBufferFormat: Int
 
     fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace)
     fun isBoundToWorkspace(ws: NativeTileBridge.Workspace): Boolean
     fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int = 0)
     fun runSingleTile(ws: NativeTileBridge.Workspace, slotIndex: Int = 0)
     fun clearPinnedTensors()
+
+    fun executeTileGridFast(
+        ws: NativeTileBridge.Workspace,
+        gridPlan: TilePlan,
+        dirtyMask: BooleanArray?,
+        extractSrcBitmap: Bitmap,
+        srcCoordinateScale: Int,
+        unpremultiplyExtractAlpha: Boolean,
+        blendAlphaSrcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        applyAlphaFromSrc: Boolean,
+        maskBlocks: ByteArray?,
+        maskBw: Int,
+        maskBh: Int,
+        blockOutSize: Int,
+        isCancelled: () -> Boolean,
+        labelPrefix: String,
+    ): OrtQnnUpscaler.GridPipeResult? = null
+}
+
+@RequiresApi(Build.VERSION_CODES.N)
+private class NativeQnnHtpSessionHolder(
+    opened: NativeQnnBridge.OpenedSession,
+    override val modelId: String,
+    override val modelSha256: String,
+    override val perfMode: String,
+) : OrtSessionHolder {
+
+    override val backend: EnhanceBackend = EnhanceBackend.QNN_HTP
+    override val engineTag: String = if (opened.ionZeroCopy) "direct_qnn_ion" else "direct_qnn_raw"
+    override val tileSize: Int = opened.tileSize
+    override val nativeScale: Int = opened.nativeScale
+    override val inputBufferFormat: Int = opened.inputBufferFormat
+    override val outputBufferFormat: Int = opened.outputBufferFormat
+
+    private val burstMode: Boolean = perfMode != EnhanceConfig.PERF_MODE_BALANCED
+    @Volatile
+    private var nativeHandle: Long = opened.handle
+
+    override fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace) {
+        check(
+            ws.tileSize == tileSize &&
+                ws.rawTileOutSize == tileSize * nativeScale &&
+                ws.inputBufferFormat == inputBufferFormat &&
+                ws.rawOutputBufferFormat == outputBufferFormat
+        ) {
+            "Direct QNN workspace mismatch: ws=${ws.tileSize}(fmt=${ws.inputBufferFormat})->${ws.rawTileOutSize}(fmt=${ws.rawOutputBufferFormat}) " +
+                "vs model=$tileSize(fmt=$inputBufferFormat)->${tileSize * nativeScale}(fmt=$outputBufferFormat)"
+        }
+    }
+
+    override fun isBoundToWorkspace(ws: NativeTileBridge.Workspace): Boolean = false
+
+    override fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int) {
+        val handle = nativeHandle
+        check(handle != 0L) { "Direct QNN HTP session is closed" }
+        val s = slotIndex and 1
+        val slot = ws.slots[s]
+        check(
+            NativeQnnBridge.executeSingleSlotBuffers(
+                handle = handle,
+                inByteBuffer = slot.inputByteBuffer,
+                outByteBuffer = slot.modelOutputByteBuffer,
+                slotIndex = s,
+                burstMode = burstMode,
+            )
+        ) {
+            "NativeQnnBridge.executeSingleSlotBuffers failed on $modelId (slot=$s)"
+        }
+    }
+
+    override fun runSingleTile(ws: NativeTileBridge.Workspace, slotIndex: Int) {
+        bindWorkspaceBuffers(ws)
+        runSingleTileRawOnly(ws, slotIndex)
+        check(ws.resampleModelOutputToOutputIfNeeded(slotIndex)) {
+            "Native resampleTilePlanarChw failed (${ws.rawTileOutSize} -> ${ws.tileOutSize})"
+        }
+    }
+
+    override fun executeTileGridFast(
+        ws: NativeTileBridge.Workspace,
+        gridPlan: TilePlan,
+        dirtyMask: BooleanArray?,
+        extractSrcBitmap: Bitmap,
+        srcCoordinateScale: Int,
+        unpremultiplyExtractAlpha: Boolean,
+        blendAlphaSrcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        applyAlphaFromSrc: Boolean,
+        maskBlocks: ByteArray?,
+        maskBw: Int,
+        maskBh: Int,
+        blockOutSize: Int,
+        isCancelled: () -> Boolean,
+        labelPrefix: String,
+    ): OrtQnnUpscaler.GridPipeResult {
+        val handle = nativeHandle
+        if (handle == 0L) {
+            return OrtQnnUpscaler.GridPipeResult.Failed("Direct QNN HTP session is closed")
+        }
+        val stripHandle = ws.ensureStripHandle(dstBitmap.width)
+        val cancelBridge = object : NativeQnnBridge.CancelCheck {
+            override fun isCancelled(): Boolean = isCancelled.invoke()
+        }
+        val stats = NativeQnnBridge.executeTileGrid(
+            handle = handle,
+            extractSrcBitmap = extractSrcBitmap,
+            blendAlphaSrcBitmap = blendAlphaSrcBitmap,
+            dstBitmap = dstBitmap,
+            gridPlan = gridPlan,
+            dirtyMask = dirtyMask,
+            maskBlocks = maskBlocks,
+            maskBw = maskBw,
+            maskBh = maskBh,
+            blockOutSize = blockOutSize,
+            stripHandle = stripHandle,
+            srcCoordinateScale = srcCoordinateScale,
+            unpremultiplyExtractAlpha = unpremultiplyExtractAlpha,
+            applyAlphaFromSrc = applyAlphaFromSrc,
+            effectiveTileOutSize = ws.tileOutSize,
+            overlapOut = gridPlan.overlapOut,
+            burstMode = burstMode,
+            cancelCheck = cancelBridge,
+        )
+        return when (stats.status) {
+            NativeQnnBridge.GRID_STATUS_OK -> OrtQnnUpscaler.GridPipeResult.Ok(
+                inferredTiles = stats.inferredTiles,
+                solidTiles = stats.solidTiles,
+                smoothTiles = stats.smoothTiles,
+            )
+            NativeQnnBridge.GRID_STATUS_CANCELLED -> OrtQnnUpscaler.GridPipeResult.Cancelled
+            else -> OrtQnnUpscaler.GridPipeResult.Failed("Direct QNN $labelPrefix executeTileGrid failed")
+        }
+    }
+
+    override fun clearPinnedTensors() = Unit
+
+    override fun close() {
+        val h = nativeHandle
+        if (h != 0L) {
+            nativeHandle = 0L
+            NativeQnnBridge.closeSession(h)
+        }
+    }
 }
 
 @RequiresApi(Build.VERSION_CODES.N)
@@ -2301,15 +2614,30 @@ private class Api24OrtSessionHolder(
     fallbackNativeScale: Int,
 ) : OrtSessionHolder {
 
+    override val engineTag: String = "ort_ep"
+
     val inputName: String
     val outputName: String
     override val tileSize: Int
     override val nativeScale: Int
-    override val inputFp16: Boolean
-    override val outputFp16: Boolean
+    override val inputBufferFormat: Int
+    override val outputBufferFormat: Int
     val tileOutSize: Int
     val inputShape: LongArray
     val outputShape: LongArray
+
+    private val htpRunOptions: OrtSession.RunOptions? = if (backend == EnhanceBackend.QNN_HTP) {
+        try {
+            OrtSession.RunOptions().apply {
+                addRunConfigEntry("qnn.rpc_control_latency", "100")
+            }
+        } catch (t: Throwable) {
+            EnhanceLog.w("QNN RunOptions rpc_control_latency unavailable; using default RunOptions", t)
+            null
+        }
+    } else {
+        null
+    }
 
     private var boundWorkspace: NativeTileBridge.Workspace? = null
     private val inputTensors = arrayOfNulls<OnnxTensor>(NativeTileBridge.Workspace.SLOT_COUNT)
@@ -2327,20 +2655,24 @@ private class Api24OrtSessionHolder(
         outputName = outEntry.key
 
         val inInfo = inEntry.value.info as? TensorInfo
-        inputFp16 = (inInfo?.onnxType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
-        val shape = inInfo?.shape
-        val resolvedTile = if (shape != null && shape.size == 4 && shape[2] > 0L) {
-            shape[2].toInt()
+        val inRawShape = inInfo?.shape
+        val inIsNhwc = inRawShape != null && inRawShape.size == 4 && inRawShape[3] == 3L && inRawShape[1] != 3L
+        inputBufferFormat = resolveBufferFormat(inInfo?.onnxType, inIsNhwc)
+        val resolvedTile = if (inRawShape != null && inRawShape.size == 4) {
+            val dim = if (inIsNhwc) inRawShape[1] else inRawShape[2]
+            if (dim > 0L) dim.toInt() else fallbackTileSize
         } else {
             fallbackTileSize
         }
         tileSize = resolvedTile
 
         val outInfo = outEntry.value.info as? TensorInfo
-        outputFp16 = (outInfo?.onnxType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
-        val outTensorShape = outInfo?.shape
-        val resolvedOutH = if (outTensorShape != null && outTensorShape.size == 4 && outTensorShape[2] > 0L) {
-            outTensorShape[2].toInt()
+        val outRawShape = outInfo?.shape
+        val outIsNhwc = outRawShape != null && outRawShape.size == 4 && outRawShape[3] == 3L && outRawShape[1] != 3L
+        outputBufferFormat = resolveBufferFormat(outInfo?.onnxType, outIsNhwc)
+        val resolvedOutH = if (outRawShape != null && outRawShape.size == 4) {
+            val dim = if (outIsNhwc) outRawShape[1] else outRawShape[2]
+            if (dim > 0L) dim.toInt() else resolvedTile * fallbackNativeScale
         } else {
             resolvedTile * fallbackNativeScale
         }
@@ -2350,26 +2682,34 @@ private class Api24OrtSessionHolder(
             fallbackNativeScale.coerceIn(2, 4)
         }
         tileOutSize = resolvedTile * nativeScale
-        inputShape = longArrayOf(1L, 3L, tileSize.toLong(), tileSize.toLong())
-        outputShape = longArrayOf(1L, 3L, tileOutSize.toLong(), tileOutSize.toLong())
+        inputShape = if (inIsNhwc) {
+            longArrayOf(1L, tileSize.toLong(), tileSize.toLong(), 3L)
+        } else {
+            longArrayOf(1L, 3L, tileSize.toLong(), tileSize.toLong())
+        }
+        outputShape = if (outIsNhwc) {
+            longArrayOf(1L, tileOutSize.toLong(), tileOutSize.toLong(), 3L)
+        } else {
+            longArrayOf(1L, 3L, tileOutSize.toLong(), tileOutSize.toLong())
+        }
     }
 
     override fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace) {
         check(
             ws.tileSize == tileSize &&
                 ws.rawTileOutSize == tileOutSize &&
-                ws.inputFp16 == inputFp16 &&
-                ws.rawOutputFp16 == outputFp16
+                ws.inputBufferFormat == inputBufferFormat &&
+                ws.rawOutputBufferFormat == outputBufferFormat
         ) {
-            "Workspace geometry/dtype mismatch: ws=${ws.tileSize}(fp16=${ws.inputFp16})->${ws.rawTileOutSize}(fp16=${ws.rawOutputFp16}) " +
-                "vs model=${tileSize}(fp16=$inputFp16)->${tileOutSize}(fp16=$outputFp16)"
+            "Workspace geometry/format mismatch: ws=${ws.tileSize}(fmt=${ws.inputBufferFormat})->${ws.rawTileOutSize}(fmt=${ws.rawOutputBufferFormat}) " +
+                "vs model=${tileSize}(fmt=$inputBufferFormat)->${tileOutSize}(fmt=$outputBufferFormat)"
         }
         if (boundWorkspace === ws && inputTensors[0] != null && outputTensors[0] != null) {
             return
         }
         clearPinnedTensors()
-        val inJavaType = if (inputFp16) OnnxJavaType.FLOAT16 else OnnxJavaType.FLOAT
-        val outJavaType = if (outputFp16) OnnxJavaType.FLOAT16 else OnnxJavaType.FLOAT
+        val inJavaType = toOnnxJavaType(inputBufferFormat)
+        val outJavaType = toOnnxJavaType(outputBufferFormat)
         for (s in 0 until NativeTileBridge.Workspace.SLOT_COUNT) {
             val slot = ws.slots[s]
             slot.inputByteBuffer.clear()
@@ -2381,6 +2721,7 @@ private class Api24OrtSessionHolder(
     }
 
     override fun isBoundToWorkspace(ws: NativeTileBridge.Workspace): Boolean = boundWorkspace === ws
+
     override fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int) {
         val s = slotIndex and 1
         if (boundWorkspace !== ws || inputTensors[s] == null || outputTensors[s] == null) {
@@ -2393,7 +2734,17 @@ private class Api24OrtSessionHolder(
         var wrotePinned = false
         if (pinnedOutputSupported) {
             try {
-                session.run(inputs, Collections.singletonMap(outputName, outT)).use {
+                val result = if (htpRunOptions != null) {
+                    session.run(
+                        inputs,
+                        Collections.emptySet(),
+                        Collections.singletonMap(outputName, outT),
+                        htpRunOptions,
+                    )
+                } else {
+                    session.run(inputs, Collections.singletonMap(outputName, outT))
+                }
+                result.use {
                     // Pinned outputs are owned by caller (`ownedByResult = false`); Result.close() keeps outT alive.
                 }
                 wrotePinned = true
@@ -2404,8 +2755,13 @@ private class Api24OrtSessionHolder(
         }
 
         if (!wrotePinned) {
-            session.run(inputs).use { result ->
-                val rawOut = result.get(0) as? OnnxTensor
+            val result = if (htpRunOptions != null) {
+                session.run(inputs, htpRunOptions)
+            } else {
+                session.run(inputs)
+            }
+            result.use { res ->
+                val rawOut = res.get(0) as? OnnxTensor
                     ?: throw IllegalStateException("Unexpected non-tensor ORT output")
                 val dstBuf = ws.slots[s].modelOutputByteBuffer
                 dstBuf.clear()
@@ -2442,8 +2798,33 @@ private class Api24OrtSessionHolder(
     override fun close() {
         clearPinnedTensors()
         try {
+            htpRunOptions?.close()
+        } catch (_: Throwable) {
+        }
+        try {
             session.close()
         } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        private fun resolveBufferFormat(onnxType: TensorInfo.OnnxTensorType?, isNhwc: Boolean): Int {
+            return when (onnxType) {
+                TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 ->
+                    if (isNhwc) NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8 else NativeTileBridge.BUFFER_FORMAT_NCHW_UINT8
+                TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ->
+                    if (isNhwc) NativeTileBridge.BUFFER_FORMAT_NHWC_FP16 else NativeTileBridge.BUFFER_FORMAT_NCHW_FP16
+                else ->
+                    if (isNhwc) NativeTileBridge.BUFFER_FORMAT_NHWC_FP32 else NativeTileBridge.BUFFER_FORMAT_NCHW_FP32
+            }
+        }
+
+        private fun toOnnxJavaType(bufferFormat: Int): OnnxJavaType = when (bufferFormat) {
+            NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8,
+            NativeTileBridge.BUFFER_FORMAT_NCHW_UINT8 -> OnnxJavaType.UINT8
+            NativeTileBridge.BUFFER_FORMAT_NCHW_FP16,
+            NativeTileBridge.BUFFER_FORMAT_NHWC_FP16 -> OnnxJavaType.FLOAT16
+            else -> OnnxJavaType.FLOAT
         }
     }
 }

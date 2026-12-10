@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.12",
-  "versionCode": 123,
+  "version": "2.0.2.10-enhance.13",
+  "versionCode": 124,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.12/EhViewer-Enhanced-v2.0.2.10-enhance.12-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.12",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.13/EhViewer-Enhanced-v2.0.2.10-enhance.13-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.13",
     "content": [
-      "根治大批量（2000+ 张）长时间离线超分崩溃与内存持续上涨问题：修复 sr_anim.cpp 静/动图 libwebp 编码遗漏 WebPPictureFree 导致的每图 9–40 MiB 原生内存永久泄漏，不透明静图新增零中间缓冲 WebPPictureImportRGBX 直编路径",
-      "重构 OfflineTurboPipeline 与 OrtQnnUpscaler 内存与会话预算：收紧在途 4K Bitmap 与缓冲池上限并改为先占许可再分配，修复 OfflineStaticAnchorCache 切页逐页销毁重建 Bug，动图超分前自动排空释放静态池；Workspace 升级 3-Slot LRU 复用消除 Auto 多倍率切换 DirectByteBuffer 堆积，QNN 会话收敛为 2/3-Slot 并新增 60s 温控迟滞与离线 onTrimMemory 协同降载",
-      "补齐 C++ JNI 全路径 std::bad_alloc 防护与 RAII 像素解锁守卫，修复 Mp4AnimEncoder 的 MediaMuxer 释放与 EGL14 线程清理（不再误销毁全局 EGL_DEFAULT_DISPLAY），超分区列表缩略图改为 8 MiB 有界 LruCache 并随视图销毁回收"
+      "上线原生 C++ QNN HTP 直连推理引擎（Direct QNN + ION/rpcmem 零拷贝 + 整页 C++ Tile 流水线）：直接加载 ORT 在线生成的 QNN Context Binary，消除每块 JNI/ORT 调度与 CPU 内存拷贝；搭配 400ms 防抖 HTP Idle 回落避免连续翻页 DCVS 抖动",
+      "全系 12 款内置模型算子深度重写与 NHWC 化（总模型体积由 36.57 MiB 降至 25.04 MiB）：6 款 SRVGG 尾部/残差全折叠，3 款 RRDB（Anime 6B / APISR）将上采样重写为 4×Conv2x2 + DepthToSpace 并配合 W8A16 QDQ 与 NHWC UINT8 直输直出，3 款 Real-CUGAN 升级 NHWC FP16",
+      "阅读器端到端提速：新增 72 MiB 静态输出 Bitmap 复用池、预加载原生 libwebp 异步落盘与静态图 ≤4096px 单纹理零拷贝直传 GL 上传；骁龙 8 Elite (SM8750) 实测 av3_x4 稳态 43ms（4 页连跑 195ms）、av3_x2 1200×1700 200ms、cugan_x4 147ms、a6b_x4 最快 391ms"
     ]
   }
 }

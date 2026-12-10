@@ -74,8 +74,27 @@ object NativeTileBridge {
         }
     }
 
+    const val BUFFER_FORMAT_NCHW_FP32 = 0
+    const val BUFFER_FORMAT_NCHW_FP16 = 1
+    const val BUFFER_FORMAT_NHWC_FP16 = 2
+    const val BUFFER_FORMAT_NHWC_UINT8 = 3
+    const val BUFFER_FORMAT_NHWC_FP32 = 4
+    const val BUFFER_FORMAT_NCHW_UINT8 = 5
+
+    @JvmStatic
+    fun bytesPerChannel(bufferFormat: Int): Int = when (bufferFormat) {
+        BUFFER_FORMAT_NHWC_UINT8, BUFFER_FORMAT_NCHW_UINT8 -> 1
+        BUFFER_FORMAT_NCHW_FP16, BUFFER_FORMAT_NHWC_FP16 -> 2
+        else -> 4
+    }
+    @JvmStatic
+    fun isNhwcFormat(bufferFormat: Int): Boolean =
+        bufferFormat == BUFFER_FORMAT_NHWC_FP16 ||
+            bufferFormat == BUFFER_FORMAT_NHWC_UINT8 ||
+            bufferFormat == BUFFER_FORMAT_NHWC_FP32
+
     /**
-     * Reusable direct NCHW FP32/FP16 double-buffered slots + C++ dual-strip blending workspace.
+     * Reusable direct NCHW/NHWC FP32/FP16/UINT8 double-buffered slots + C++ dual-strip blending workspace.
      */
     class Workspace @JvmOverloads constructor(
         val tileSize: Int,
@@ -84,8 +103,8 @@ object NativeTileBridge {
         val scale: Int = EnhanceConfig.FIXED_SCALE,
         val rawNativeScale: Int = scale,
         effectiveTileOutSize: Int = tileSize * scale,
-        val inputFp16: Boolean = false,
-        val rawOutputFp16: Boolean = false,
+        val inputBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
+        val rawOutputBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ) : Closeable {
         companion object {
             const val SLOT_COUNT = 2
@@ -108,24 +127,27 @@ object NativeTileBridge {
 
         val tileOutSize: Int = effectiveTileOutSize
         val rawTileOutSize: Int = tileSize * rawNativeScale
-        val outputFp16: Boolean = if (rawTileOutSize == tileOutSize) rawOutputFp16 else false
-        val inputByteCount: Int = tileSize * tileSize * 3 * (if (inputFp16) 2 else 4)
-        val outputByteCount: Int = tileOutSize * tileOutSize * 3 * (if (outputFp16) 2 else 4)
-        val rawOutputByteCount: Int = rawTileOutSize * rawTileOutSize * 3 * (if (rawOutputFp16) 2 else 4)
+        val outputBufferFormat: Int = when {
+            rawTileOutSize == tileOutSize -> rawOutputBufferFormat
+            rawOutputBufferFormat == BUFFER_FORMAT_NHWC_UINT8 -> BUFFER_FORMAT_NHWC_UINT8
+            else -> BUFFER_FORMAT_NCHW_FP32
+        }
+        val inputByteCount: Int = tileSize * tileSize * 3 * bytesPerChannel(inputBufferFormat)
+        val outputByteCount: Int = tileOutSize * tileOutSize * 3 * bytesPerChannel(outputBufferFormat)
+        val rawOutputByteCount: Int = rawTileOutSize * rawTileOutSize * 3 * bytesPerChannel(rawOutputBufferFormat)
 
         val slots: Array<BufferSlot> = Array(SLOT_COUNT) {
             BufferSlot(
                 inputByteCount = inputByteCount,
                 outputByteCount = outputByteCount,
                 rawOutputByteCount = rawOutputByteCount,
-                shareModelOutputWithOutput = (rawTileOutSize == tileOutSize && rawOutputFp16 == outputFp16),
+                shareModelOutputWithOutput = (rawTileOutSize == tileOutSize && rawOutputBufferFormat == outputBufferFormat),
             )
         }
 
         val inputByteBuffer: ByteBuffer get() = slots[0].inputByteBuffer
         val outputByteBuffer: ByteBuffer get() = slots[0].outputByteBuffer
         val modelOutputByteBuffer: ByteBuffer get() = slots[0].modelOutputByteBuffer
-
         @Volatile
         private var stripHandle: Long = 0L
 
@@ -167,7 +189,7 @@ object NativeTileBridge {
                 srcY = srcY,
                 tileSize = tileSize,
                 unpremultiplyAlpha = unpremultiplyAlpha,
-                dstIsFp16 = inputFp16,
+                dstBufferFormat = inputBufferFormat,
             )
         }
 
@@ -190,7 +212,7 @@ object NativeTileBridge {
                 srcY = srcY,
                 tileSize = tileSize,
                 unpremultiplyAlpha = unpremultiplyAlpha,
-                dstIsFp16 = inputFp16,
+                dstBufferFormat = inputBufferFormat,
                 outSolidRgb = outSolidRgb,
             )
         }
@@ -218,7 +240,7 @@ object NativeTileBridge {
                 tileSize = tileSize,
                 tileOutSize = tileOutSize,
                 unpremultiplyAlpha = unpremultiplyAlpha,
-                dstIsFp16 = outputFp16,
+                dstBufferFormat = outputBufferFormat,
                 mode = mode,
                 solidR = solidR,
                 solidG = solidG,
@@ -244,7 +266,7 @@ object NativeTileBridge {
                 patchRects = patchRects,
                 patchCount = patchCount,
                 unpremultiplyAlpha = unpremultiplyAlpha,
-                dstIsFp16 = inputFp16,
+                dstBufferFormat = inputBufferFormat,
             )
         }
 
@@ -258,9 +280,10 @@ object NativeTileBridge {
             return nativeResampleTilePlanarChw(
                 srcByteBuffer = slot.modelOutputByteBuffer,
                 srcTileOutSize = rawTileOutSize,
-                srcIsFp16 = rawOutputFp16,
+                srcBufferFormat = rawOutputBufferFormat,
                 dstByteBuffer = slot.outputByteBuffer,
                 dstTileOutSize = tileOutSize,
+                dstBufferFormat = outputBufferFormat,
             )
         }
 
@@ -302,7 +325,7 @@ object NativeTileBridge {
                 maskBw = maskBw,
                 maskBh = maskBh,
                 blockOutSize = blockOutSize,
-                srcIsFp16 = outputFp16,
+                srcBufferFormat = outputBufferFormat,
             )
         }
 
@@ -341,7 +364,7 @@ object NativeTileBridge {
                 maskBw = maskBw,
                 maskBh = maskBh,
                 blockOutSize = blockOutSize,
-                srcIsFp16 = outputFp16,
+                srcBufferFormat = outputBufferFormat,
             )
         }
 
@@ -396,7 +419,7 @@ object NativeTileBridge {
                 maskBw = maskBw,
                 maskBh = maskBh,
                 blockOutSize = blockOutSize,
-                srcIsFp16 = outputFp16,
+                srcBufferFormat = outputBufferFormat,
             )
         }
 
@@ -441,7 +464,7 @@ object NativeTileBridge {
         srcY: Int,
         tileSize: Int,
         unpremultiplyAlpha: Boolean,
-        dstIsFp16: Boolean = false,
+        dstBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ): Boolean
 
     @JvmStatic
@@ -452,7 +475,7 @@ object NativeTileBridge {
         srcY: Int,
         tileSize: Int,
         unpremultiplyAlpha: Boolean,
-        dstIsFp16: Boolean = false,
+        dstBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
         outSolidRgb: FloatArray,
     ): Int
 
@@ -465,7 +488,7 @@ object NativeTileBridge {
         tileSize: Int,
         tileOutSize: Int,
         unpremultiplyAlpha: Boolean,
-        dstIsFp16: Boolean = false,
+        dstBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
         mode: Int,
         solidR: Float,
         solidG: Float,
@@ -480,7 +503,7 @@ object NativeTileBridge {
         patchRects: IntArray,
         patchCount: Int,
         unpremultiplyAlpha: Boolean,
-        dstIsFp16: Boolean = false,
+        dstBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ): Boolean
 
     @JvmStatic
@@ -506,7 +529,7 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
-        srcIsFp16: Boolean = false,
+        srcBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ): Boolean
 
     @JvmStatic
@@ -531,7 +554,7 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
-        srcIsFp16: Boolean = false,
+        srcBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ): Boolean
 
     @JvmStatic
@@ -569,31 +592,31 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
-        srcIsFp16: Boolean = false,
+        srcBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ): Boolean
 
     @JvmStatic
     external fun nativeResampleTilePlanarChw(
         srcByteBuffer: ByteBuffer,
         srcTileOutSize: Int,
-        srcIsFp16: Boolean = false,
+        srcBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
         dstByteBuffer: ByteBuffer,
         dstTileOutSize: Int,
+        dstBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
     ): Boolean
 
     @JvmStatic
     external fun nativeExtractSubTilePlanarBlurred(
         srcByteBuffer: ByteBuffer,
         srcSize: Int,
-        srcIsFp16: Boolean = false,
+        srcBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
         cropX: Int,
         cropY: Int,
         dstByteBuffer: ByteBuffer,
         dstSize: Int,
-        dstIsFp16: Boolean = false,
+        dstBufferFormat: Int = BUFFER_FORMAT_NCHW_FP32,
         sigma: Float,
     ): Boolean
-
     @JvmStatic
     external fun nativeBlurBitmapRegion(
         bitmap: Bitmap,

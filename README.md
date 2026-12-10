@@ -14,11 +14,11 @@
 ## 核心增强特性 (EhViewer Enhanced)
 
 - **主 NPU 端侧推理，兼容多后端降级**：
-  - 基于 **ONNX Runtime 1.29.0 + QNN Execution Provider (`libQnnHtp.so`)**，针对高通 Hexagon NPU（骁龙 8 Elite `SM8750` / Hexagon v79 实测通过）优先启用 FP16 与 `ep.context_enable=1` 端侧编译缓存，支持 `QNN HTP (NPU) → QNN GPU → ORT CPU` 自动降级。
+  - 基于 **ONNX Runtime 1.29.0 + Qualcomm QNN Hexagon NPU (`libQnnHtp.so`)**，首启经 ORT `ep.context_enable=1` 在线编译缓存（开启 `opt=3` 与 `8 MB VTCM`），随后由原生 C++ **Direct QNN + ION/rpcmem 零拷贝引擎（`sr_qnn.cpp`）** 直连 Hexagon HTP 执行整页乒乓双缓冲推理与 `400ms` 防抖 Idle 省电回落，支持 `Direct QNN HTP → ORT QNN HTP → QNN GPU → ORT CPU` 自动降级。
   - 统一加载标准静态 Shape `.onnx` 模型（无芯片绑定离线 `.dlc/.bin`），保持多机型迁移能力。
 - **阅读无感原地替换 + 向后预超分**：
-  - 采用 **原图先显 + 后台异步超分 + OpenGL 原地无缝热替换纹理**，不阻塞翻页，也不会重置当前的缩放比例与滚动偏移。
-  - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并将产物持久化至磁盘缓存 `EnhanceDiskCache`。
+  - 采用 **原图先显 + 后台异步超分 + OpenGL 零中转单纹理直传（`<=4096px` `TILE_FULL`）原地无缝热替换**，搭配 `72 MiB` 静态输出 Bitmap 复用池，不阻塞翻页，也不会重置当前的缩放比例与滚动偏移。
+  - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并通过原生 `libwebp` 异步线程池落盘至 `EnhanceDiskCache`，NPU 连续推理零阻塞。
 - **静态图 / 动图模型独立选择 + 视频编码级动图时序超分、60fps 智能补帧与硬件 MP4 / OES 零拷贝播放**：
   - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **2-Slot LRU 会话缓存**（离线批处理自动扩至 **3-Slot**，配合 3-Slot Workspace LRU 与 60s 温控迟滞）减少切换与内存开销；全管线内置零边缘守卫的 **纯色/平滑分块复杂度自适应旁路**。
   - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` `mmap` 逐帧流式解码（不限总帧数，透明像素合成至纯白底 `#FFFFFF`），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`16×16` 菱形搜索宏块运动估计与切换式 OBMC Warp、膨胀块双线性写回掩膜（`WriteMask`）、`K≤4` 参考环零重算复用、全局平移补偿（GME）、跨缝单 Tile ROI 与 2–4 小脏簇静态图集拼装（`MultiTileRoiAtlas`）及 `TwoPass2x` 虚拟分块级联精修。
@@ -35,7 +35,7 @@
 
 ## 内置模型矩阵（12 款超分模型 + 1 款 RIFE 光流补帧模型全量打包于 APK）
 
-APK 已内置 7 大超分模型家族共 **12 款拓扑感知混合精度（`SRVGG` `W8A16` QDQ + `UpCunet/RRDB` 原生 `FP16`）静态 Shape `.onnx` 超分模型**（`36.57 MiB`）以及 **1 款内置 `Practical-RIFE v4.25-lite`（`384×384` 原生 `FP16`，`11.35 MiB`）光流补帧模型**（全部外部 `FLOAT16` I/O 且通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape FP32 / FP16 / QDQ `.onnx` 超分模型：
+APK 已内置 7 大超分模型家族共 **12 款深度算子重写 + NHWC 混合精度（`SRVGG/RRDB` `W8A16` QDQ NHWC `UINT8` + `Real-CUGAN` 原生 NHWC `FP16`）静态 Shape `.onnx` 超分模型**（`25.04 MiB`）以及 **1 款内置 `Practical-RIFE v4.25-lite`（`384×384` 原生 `FP16`，`11.35 MiB`）光流补帧模型**（全部通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape NCHW/NHWC FP32 / FP16 / QDQ `.onnx` 超分模型：
 
 | 模型家族 | 档位 / 资产 | 适用场景 | 开源协议 |
 | :--- | :--- | :--- | :--- |
@@ -76,6 +76,11 @@ APK 已内置 7 大超分模型家族共 **12 款拓扑感知混合精度（`SRV
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
 
 ## 2026/12/10
+### EhViewer Enhanced v2.0.2.10-enhance.13
+- **原生 C++ QNN HTP 零拷贝直连引擎（P2）**：`sr_qnn.cpp` 通过 `dlopen` 直连 `libQnnHtp.so` + `rpcmem` ION 零拷贝共享内存直接执行 ORT 在线生成的 Context Binary，整页分块探针、NEON NHWC 提取、双缓冲乒乓推理与融合全部下沉 C++，保持自动降级 ORT/CPU 兜底
+- **全系 12 模型算子深度重写与 NHWC 量化（P0/P1）**：6 款 `SRVGG` 完成尾部重采样与残差代数折叠、3 款 `RRDB`（`Anime 6B / APISR`）将上采样重写为 4×`Conv2×2 + DepthToSpace` 并升级 `W8A16` QDQ NHWC `UINT8` 直输直出、3 款 `Real-CUGAN` 升级 NHWC `FP16`，内置超分模型总体积由 `36.57 MiB` 降至 **`25.04 MiB`**（`-31.5%`）
+- **端到端低延迟与阅读器协同（P3-D）**：新增 `400 ms` 防抖 HTP Idle 省电回落（突发期 0 次 DCVS 抖动）、`72 MiB` 静态输出 `EnhanceBitmapPool` 复用、预加载原生 `libwebp` 异步落盘及 `<=4096px` 静态图零拷贝单纹理 `TILE_FULL` GL 上传；骁龙 8 Elite (`SM8750`) 实测 `av3_x4` 稳态 **`43.0 ms`**（4 页连跑 `195 ms`）、`av3_x2` 1200×1700 **`200.3 ms`**、`cugan_x4` **`147.3 ms`**、`uc_x2` **`30.0 ms`**、`a6b_x4` 最快 **`391 ms`**
+
 ### EhViewer Enhanced v2.0.2.10-enhance.12
 - **根治 2000+ 张大批量长时离线超分内存泄漏与崩溃**：修复 `sr_anim.cpp` 静/动图 `libwebp` 编码遗漏 `WebPPictureFree` 导致的每图 `9–40 MiB` 原生内存永久泄漏，不透明静图新增零中间缓冲 `WebPPictureImportRGBX` 直编路径
 - **离线管线与 NPU 会话内存收敛**：`OfflineTurboPipeline` 改为先申请许可再分配输出 Bitmap（并发上限降至 `2`）、修复 `OfflineStaticAnchorCache` 切页逐页销毁重建 Bug、混有动图前自动排空并释放静态池并接入 `onTrimMemory` 降载；`OrtQnnUpscaler` 新增 `Workspace` LRU 复用消除 `Auto` 倍率切换 `DirectByteBuffer` 堆积，收敛 QNN 会话至 `2/3-Slot` 并加入 `60 s` 温控迟滞与中断安全等待

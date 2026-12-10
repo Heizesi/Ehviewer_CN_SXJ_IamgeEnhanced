@@ -77,13 +77,13 @@ class EnhanceModelRegistryTest {
         val expectedSpecs = mapOf(
             "animevideo_v3_x2" to (2 to 256),
             "realesr_animevideov3_x3" to (3 to 192),
-            "realesr_animevideov3_x4" to (4 to 128),
+            "realesr_animevideov3_x4" to (4 to 192),
             "realcugan_conservative_x2" to (2 to 256),
             "realcugan_conservative_x3" to (3 to 192),
             "realcugan_conservative_x4" to (4 to 192),
             "apisr_rrdb_x2" to (2 to 256),
-            "apisr_rrdb_x4" to (4 to 192),
-            "realesrgan_anime_6b_x4" to (4 to 192),
+            "apisr_rrdb_x4" to (4 to 160),
+            "realesrgan_anime_6b_x4" to (4 to 160),
             "animejanai_compact_x2" to (2 to 256),
             "animejanai_hd_v3_ultracompact_x2" to (2 to 256),
             "animejanai_hd_v3_suc_x2" to (2 to 256),
@@ -94,8 +94,8 @@ class EnhanceModelRegistryTest {
             val (expScale, expTile) = expectedSpecs.getValue(spec.id)
             assertEquals("Unexpected scale for ${spec.id}", expScale, spec.scale)
             assertEquals("Unexpected tileSize for ${spec.id}", expTile, spec.tileSize)
-            if (expScale == 4 && expTile == 192) {
-                assertEquals("Expected overlap=16 on 192-tile 4x model ${spec.id}", 16, spec.overlap)
+            if (expScale == 4 && expTile >= 160) {
+                assertEquals("Expected overlap=16 on 4x model ${spec.id}", 16, spec.overlap)
             }
             assertEquals(ModelSource.BUILTIN, spec.source)
             val unpacked = registry.ensureModelFileReady(spec)
@@ -151,6 +151,39 @@ class EnhanceModelRegistryTest {
         assertTrue(validFp164x is ModelValidationResult.Valid)
         assertEquals(192, (validFp164x as ModelValidationResult.Valid).tileSize)
         assertEquals(4, validFp164x.scale)
+
+        // Valid NHWC UINT8 and NHWC FP16 models
+        val validNhwcU8 = EnhanceModelRegistry.validateTensorContract(
+            ParsedModelHeader(
+                inputCount = 1,
+                outputCount = 1,
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsUint8 = true,
+                outputIsUint8 = true,
+                inputShape = longArrayOf(1L, 160L, 160L, 3L),
+                outputShape = longArrayOf(1L, 640L, 640L, 3L),
+            )
+        )
+        assertTrue(validNhwcU8 is ModelValidationResult.Valid)
+        assertEquals(160, (validNhwcU8 as ModelValidationResult.Valid).tileSize)
+        assertEquals(4, validNhwcU8.scale)
+
+        val validNhwcFp16 = EnhanceModelRegistry.validateTensorContract(
+            ParsedModelHeader(
+                inputCount = 1,
+                outputCount = 1,
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsFloat16 = true,
+                outputIsFloat16 = true,
+                inputShape = longArrayOf(1L, 192L, 192L, 3L),
+                outputShape = longArrayOf(1L, 768L, 768L, 3L),
+            )
+        )
+        assertTrue(validNhwcFp16 is ModelValidationResult.Valid)
+        assertEquals(192, (validNhwcFp16 as ModelValidationResult.Valid).tileSize)
+        assertEquals(4, validNhwcFp16.scale)
 
         // Reject 1x and 5x models
         val r1x = EnhanceModelRegistry.validateTensorContract(

@@ -25,12 +25,13 @@ add_library( # Sets the name of the library.
         fdutils.c
         image.c
         sr_tile.cpp
+        sr_qnn.cpp
         sr_anim.cpp
         gif/native-lib.cpp
         gif/dgif_lib.c
         gif/gifalloc.c)
 
-set_source_files_properties(sr_tile.cpp sr_anim.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(sr_tile.cpp sr_qnn.cpp sr_anim.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 
 # Ensure generated binary aligns segments for 16KB page size devices.
 target_link_options(

@@ -45,6 +45,7 @@ class Image private constructor(
     initialWasDownsampled: Boolean = false,
     animPlayer: NativeAnimBridge.AnimPlayerSession? = null,
     videoPlayer: VideoAnimPlayerSession? = null,
+    private val bitmapRecycler: ((Bitmap) -> Unit)? = null,
 ) {
     @Volatile
     private var mObtainedDrawable: Drawable? = null
@@ -252,6 +253,19 @@ class Image private constructor(
     }
 
     @Synchronized
+    fun canUseDirectFullTextureUpload(): Boolean {
+        if (animated || hardware) {
+            return false
+        }
+        val drawable = mObtainedDrawable
+        if (drawable !is BitmapDrawable) {
+            return false
+        }
+        val bmp = drawable.bitmap ?: return false
+        return !bmp.isRecycled && bmp.config == Bitmap.Config.ARGB_8888
+    }
+
+    @Synchronized
     fun recycle() {
         val videoPlayer = mVideoAnimPlayer
         val player = mNativeAnimPlayer
@@ -275,13 +289,20 @@ class Image private constructor(
         }
         if (drawable != null) {
             (drawable as? Animatable)?.stop()
-            if (drawable is BitmapDrawable) {
-                drawable.bitmap?.recycle()
-            }
             drawable.callback = null
             mObtainedDrawable = null
+            if (drawable is BitmapDrawable) {
+                val bmp = drawable.bitmap
+                if (bmp != null && !bmp.isRecycled) {
+                    val recycler = bitmapRecycler
+                    if (recycler != null) {
+                        recycler.invoke(bmp)
+                    } else {
+                        bmp.recycle()
+                    }
+                }
+            }
         }
-        mCanvas = null
         mBitmap?.recycle()
         mBitmap = null
         onRelease()
@@ -469,6 +490,21 @@ class Image private constructor(
         fun create(bitmap: Bitmap, onRelease: () -> Unit? = {}): Image? {
             try {
                 return Image(null, bitmap.toDrawable(Resources.getSystem()), false, onRelease = onRelease)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                return null
+            }
+        }
+
+        @JvmStatic
+        fun createPooled(bitmap: Bitmap, bitmapRecycler: (Bitmap) -> Unit): Image? {
+            try {
+                return Image(
+                    null,
+                    bitmap.toDrawable(Resources.getSystem()),
+                    false,
+                    bitmapRecycler = bitmapRecycler,
+                )
             } catch (e: Exception) {
                 e.printStackTrace()
                 return null

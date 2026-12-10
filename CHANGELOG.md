@@ -6,6 +6,35 @@
 
 ---
 
+## [v2.0.2.10-enhance.13] - 2026-12-10
+
+> `versionCode: 124` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.13)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.12` 覆盖升级）
+
+### 深度算子重写、直连 QNN HTP 零拷贝引擎与端到端低延迟优化（P0 + P1 + P2 + P3-D）
+- **P0/P1 全系 12 款内置模型算子代数重写与 NHWC 量化升级（模型总体积 `36.57 MiB → 25.04 MiB`，`-31.5%`）**：
+  - **6 款 `SRVGGNetCompact`（`AnimeVideo v3` 2×/3×/4×、`AnimeJaNai Compact / UltraCompact / SUC`）**：将 4×→2×/3× 尾部重采样及 `NearestUpsample + Add` 全局残差代数折叠进末层卷积与 `DepthToSpace`，消除高分辨率 `Resize / AveragePool / Add` 节点与巨额中间特征缓冲，全面升级为 `W8A16` QDQ + NHWC `UINT8` 直输直出（`realesr_animevideov3_x4` 在折叠高分缓冲后升级至 `192` Tile 驻留片上 VTCM）。
+  - **3 款 `RRDBNet`（`Real-ESRGAN Anime 6B` 4×、`APISR RRDB` 2×/4×）**：将 `NearestUpsample(2) + Conv3×3` 代数等价重写为 4 路非对称填充 `Conv2×2 + DepthToSpace(2)`（削减 55.6% 上采样 MAC 并消除 `Resize` 缓冲），4× 型号收紧至 `160` Tile 并升级为 `W8A16` QDQ + NHWC `UINT8` 直输直出；3 款 `Real-CUGAN 保守版` 同步升级为原生 NHWC `FP16`。
+  - **EPContext 与编译配置增强**：`OrtQnnUpscaler` 开启 `htp_graph_finalization_optimization_mode=3` 与 `vtcm_mb=8`，支持 NHWC `UINT8 / FP16 / FP32` 张量动态契约识别，100% 兼容用户通过 SAF 导入的外部 NCHW/NHWC `.onnx` 模型。
+- **P2 原生 C++ QNN HTP 直连推理引擎（`sr_qnn.cpp` + `NativeQnnBridge`）**：
+  - 通过 `dlopen` 直连 APK 内置 `libQnnHtp.so` / `libQnnSystem.so` 与 `/vendor/lib64/libcdsprpc.so`（`rpcmem` ION/DMA-BUF 共享内存 + `QnnMem_register` 零拷贝），直接复读 ORT 在线编译落盘的 QNN Context Binary（无需离线预编译 `.dlc/.bin`），并保持失败自动回退 ORT QNN/CPU 路径。
+  - 将完整静态/局部网格分块循环（`SOLID/SMOOTH` 探针旁路 + ARM64 NEON NHWC `UINT8/FP16` 提取 + 乒乓 ION 双缓冲 `NpuPipeWorker` + 融合写回）整体下沉至 C++，消除每分块跨 JNI 与 ORT 调度开销。
+- **P3-D 阅读器端到端低延迟与资源协同**：
+  - **400ms 防抖 HTP Idle 回落**：`NpuPipeWorker` 以 `condition_variable::wait_until` 实现 `400 ms` 延迟回落，连续翻页/预加载与动图帧间保持热 Burst 零 FastRPC DCVS 抖动，空闲满 `400 ms` 自动降回 `Idle` 省电；在 `trimMemory`、`releaseSession`、`close` 时立即回落 `Idle`。
+  - **静态输出 Bitmap 复用池（`EnhanceBitmapPool`）**：72 MiB / 4 槽精确尺寸 LRU 池搭配独立 `Image.createPooled(bitmap, recycler)` 生命周期回调，消除连续翻页大 Bitmap 分配与 GC 抖动，动图超分前及 `onTrimMemory` 时自动清池。
+  - **异步预加载原生 `libwebp` 落盘**：`EnhanceDiskCache.putBitmap` 接入 `nativeEncodeStaticWebp(q=92, m=1)`，`GalleryProvider.executePreloadEnhanceJob` 将预加载落盘异步移交至 3 线程 `diskIoExecutor`（`Semaphore(2)` 限流 + 去重），释放 NPU 线程背靠背连跑。
+  - **静态图零中转直传单纹理 GL 上传（`TILE_FULL`）**：`image.c` 新增 `uploadBitmapTexImage` 直接由 `AndroidBitmap_lockPixels` 零拷贝提交 `glTexImage2D`，对未裁切且宽高 `<= min(GL_MAX_TEXTURE_SIZE, 4096)` 的静态 `ARGB_8888` 图单次上传（超长条漫与裁切双页自动回落多 Tile）。
+
+### 验证结果
+- **JVM 单元测试与构建校验**：新增 `NativeQnnBridgeTest` 并扩展 `EnhanceModelRegistryTest`、`ImageLifecycleTest`，全套增强/阅读器/版本单测全部通过；签名 Release APK 全部 `18 / 18` 个 AArch64 `arm64-v8a` `.so` 通过 `0x4000`（16KB）ELF 页对齐与签名校验。
+- **实机量化验证（骁龙 8 Elite `HONOR PTP-AN70 / SM8750`，`direct_qnn_ion`，4 页连续突发 `preloadCount=3`）**：
+  - **`AnimeVideo v3 4×`（`480×704 → 1920×2816`，15t）**：稳态 **`43.0 ms`**（4 页端到端连跑+落盘仅 `195 ms`）。
+  - **`AnimeVideo v3 2×`（`1200×1700 → 2400×3400`，48t）**：稳态 **`200.3 ms`**（最快 `200 ms`，4 页连跑 `886 ms`）。
+  - **`AnimeVideo v3 3×`（`480×704 → 1440×2112`，15t）**：稳态 **`46.0 ms`**（最快 `45 ms`，4 页连跑 `206 ms`）。
+  - **`AnimeJaNai UltraCompact 2×`（`480×704 → 960×1408`，12t）**：稳态 **`30.0 ms`**（4 页连跑 `143 ms`）。
+  - **`Real-CUGAN Conservative 4×`（`480×704 → 1920×2816`，15t）**：稳态 **`147.3 ms`**（最快 `146 ms`）。
+  - **`APISR RRDB 2×` / `4×` & `Real-ESRGAN Anime 6B 4×`（`480×704`）**：`APISR 2×` 稳态 **`116.3 ms`**，`Anime 6B 4×` 最快 **`391 ms`**（稳态 `402.7 ms`），`APISR 4×` 最快 **`404 ms`**。
+  - **防抖与渲染**：8/8 模型突发期 `Idle` 回落严格 `0` 次、末页结束后 `401–404 ms` 精确回落 `Idle`；静态 `TILE_FULL` 实时渲染与缓存画质正常，`glErr=0`。
+
 ## [v2.0.2.10-enhance.12] - 2026-12-10
 
 > `versionCode: 123` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.12)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.11` 覆盖升级）

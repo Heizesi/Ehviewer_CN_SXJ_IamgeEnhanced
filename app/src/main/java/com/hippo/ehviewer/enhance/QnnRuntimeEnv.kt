@@ -32,6 +32,7 @@ object QnnRuntimeEnv {
 
     private const val LIB_QNN_HTP = "libQnnHtp.so"
     private const val LIB_QNN_GPU = "libQnnGpu.so"
+    private const val LIB_QNN_SYSTEM = "libQnnSystem.so"
     private const val ADSP_DEFAULT_SUFFIX = "/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/vendor/dsp/cdsp"
 
     @Volatile
@@ -129,6 +130,9 @@ object QnnRuntimeEnv {
     fun hasQnnGpuLibrary(context: Context): Boolean = hasNativeLib(context, LIB_QNN_GPU)
 
     @JvmStatic
+    fun hasQnnSystemLibrary(context: Context): Boolean = hasNativeLib(context, LIB_QNN_SYSTEM)
+
+    @JvmStatic
     fun resolveQnnLibraryPath(context: Context, fileName: String): String {
         val dir = context.applicationInfo?.nativeLibraryDir
         if (!dir.isNullOrBlank()) {
@@ -145,6 +149,9 @@ object QnnRuntimeEnv {
 
     @JvmStatic
     fun resolveQnnGpuPath(context: Context): String = resolveQnnLibraryPath(context, LIB_QNN_GPU)
+
+    @JvmStatic
+    fun resolveQnnSystemPath(context: Context): String = resolveQnnLibraryPath(context, LIB_QNN_SYSTEM)
 
     @JvmStatic
     @Synchronized

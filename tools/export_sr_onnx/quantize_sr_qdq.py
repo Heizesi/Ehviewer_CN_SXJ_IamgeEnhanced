@@ -36,8 +36,8 @@ from export_sr_2x import (
     compute_sha256,
     export_pth_to_onnx,
     verify_onnx_contract,
+    wrap_io_nhwc_qdq_uint8,
 )
-
 
 @dataclass(frozen=True)
 class QdqExportReport:
@@ -158,11 +158,14 @@ def build_anime_modality_tiles(tile_size: int, count: int = 48, seed: int = 2026
 def select_sensitive_nodes_to_exclude(
     model_proto: onnx.ModelProto,
     trunk_w8a8: bool = False,
+    collapsed_srvgg: bool = False,
+    zero_barrier: bool = False,
 ) -> list[str]:
-    """Identify quantization-sensitive layers (SE attention, global skip Add, pixel shuffle, head/tail)."""
+    """Identify quantization-sensitive layers (SE attention, skip-folded tail Conv, pixel shuffle)."""
+    if zero_barrier:
+        return []
     graph = model_proto.graph
     excluded: set[str] = set()
-
     producers: dict[str, onnx.NodeProto] = {}
     consumers: dict[str, list[onnx.NodeProto]] = {}
     for node in graph.node:
@@ -201,6 +204,16 @@ def select_sensitive_nodes_to_exclude(
                         if c.op_type == "Mul" and c.name:
                             excluded.add(c.name)
 
+    if collapsed_srvgg:
+        # Keep the skip-folded final Conv(C+3 -> 3*s^2), its input Concat, and DepthToSpace in FP16
+        # so the 1.0 identity skip weights never crush QInt8 feature weight precision (0 extra Q/DQ barriers).
+        for n in graph.node:
+            if n.op_type in ("DepthToSpace", "Concat") and n.name:
+                excluded.add(n.name)
+        if convs and convs[-1].name:
+            excluded.add(convs[-1].name)
+        return sorted(excluded)
+
     # Protect final output-stage Add/Clip nodes directly feeding graph output
     graph_outputs = {o.name for o in graph.output}
     for node in graph.node:
@@ -213,8 +226,6 @@ def select_sensitive_nodes_to_exclude(
                     excluded.add(p.name)
 
     if trunk_w8a8:
-        # In 8-bit activation trunk mode, keep head & tail feature extractors/reconstructors in FP16
-        # while keeping middle Conv+PRelu pairs contiguous for Hexagon HMX fusion.
         for n in convs[:1] + convs[-1:] + prelus[:1]:
             if n.name:
                 excluded.add(n.name)
@@ -223,7 +234,6 @@ def select_sensitive_nodes_to_exclude(
                 excluded.add(n.name)
 
     return sorted(excluded)
-
 
 def wrap_qdq_io_as_float16(
     model_proto: onnx.ModelProto,
@@ -298,14 +308,30 @@ def evaluate_psnr_against_fp32(
     in_qdq_meta = sess_qdq.get_inputs()[0]
     in_qdq = in_qdq_meta.name
     qdq_fp16 = in_qdq_meta.type == "tensor(float16)"
+    qdq_uint8 = in_qdq_meta.type == "tensor(uint8)"
+    qdq_nhwc = len(in_qdq_meta.shape) == 4 and in_qdq_meta.shape[3] == 3 and in_qdq_meta.shape[1] != 3
 
     psnrs: list[float] = []
     max_diff = 0.0
     sum_mean_diff = 0.0
     for sample in val_tiles:
-        ref = np.clip(sess_fp32.run(None, {in_fp32: sample})[0].astype(np.float32), 0.0, 1.0)
-        qin = sample.astype(np.float16) if qdq_fp16 else sample
-        got = np.clip(sess_qdq.run(None, {in_qdq: qin})[0].astype(np.float32), 0.0, 1.0)
+        if qdq_uint8:
+            u8_sample = np.clip(np.round(sample * 255.0), 0, 255).astype(np.uint8)
+            ref_in = u8_sample.astype(np.float32) / 255.0
+            ref = np.clip(sess_fp32.run(None, {in_fp32: ref_in})[0].astype(np.float32), 0.0, 1.0)
+            qin = u8_sample.transpose(0, 2, 3, 1) if qdq_nhwc else u8_sample
+            got_raw = sess_qdq.run(None, {in_qdq: qin})[0]
+            if qdq_nhwc:
+                got_raw = got_raw.transpose(0, 3, 1, 2)
+            got = got_raw.astype(np.float32) / 255.0
+        else:
+            ref = np.clip(sess_fp32.run(None, {in_fp32: sample})[0].astype(np.float32), 0.0, 1.0)
+            s_in = sample.transpose(0, 2, 3, 1) if qdq_nhwc else sample
+            qin = s_in.astype(np.float16) if qdq_fp16 else s_in
+            got_raw = sess_qdq.run(None, {in_qdq: qin})[0]
+            if qdq_nhwc:
+                got_raw = got_raw.transpose(0, 3, 1, 2)
+            got = np.clip(got_raw.astype(np.float32), 0.0, 1.0)
         diff = np.abs(ref - got)
         max_diff = max(max_diff, float(np.max(diff)))
         sum_mean_diff += float(np.mean(diff))
@@ -320,7 +346,6 @@ def evaluate_psnr_against_fp32(
         sum_mean_diff / max(1, len(val_tiles)),
     )
 
-
 def export_pth_to_qdq_onnx(
     pth_path: Path,
     output_path: Path,
@@ -332,8 +357,12 @@ def export_pth_to_qdq_onnx(
     min_tile_psnr_db: float = 31.0,
     calib_samples: int = 24,
     seed: int = 20261204,
+    collapse_srvgg: bool = False,
+    rrdb_diag_cle: bool = False,
+    zero_barrier: bool = False,
+    nhwc_uint8_io: bool = True,
 ) -> QdqExportReport:
-    """Export a PyTorch SR checkpoint to a verified static-shape FP16-IO QNN QDQ `.onnx` model."""
+    """Export a PyTorch SR checkpoint to a verified static-shape QNN QDQ `.onnx` model."""
     calib_tiles = build_anime_modality_tiles(tile_size=tile_size, count=calib_samples, seed=seed)
     val_tiles = build_anime_modality_tiles(tile_size=tile_size, count=12, seed=seed + 1009)
 
@@ -350,6 +379,8 @@ def export_pth_to_qdq_onnx(
             allow_4x_downsample=allow_4x_downsample,
             target_scale=target_scale,
             fp16=False,
+            collapse_srvgg=collapse_srvgg,
+            rrdb_diag_cle=rrdb_diag_cle,
         )
         eff_scale = base_rep.effective_scale
 
@@ -376,7 +407,12 @@ def export_pth_to_qdq_onnx(
         in_name = prep_proto.graph.input[0].name
 
         def run_attempt(use_w8a8: bool, extra_excludes: Sequence[str]) -> tuple[Path, str, int, float, float, float, float]:
-            base_excl = select_sensitive_nodes_to_exclude(prep_proto, trunk_w8a8=use_w8a8)
+            base_excl = select_sensitive_nodes_to_exclude(
+                prep_proto,
+                trunk_w8a8=use_w8a8,
+                collapsed_srvgg=collapse_srvgg,
+                zero_barrier=zero_barrier,
+            )
             excl = sorted(set(base_excl) | set(extra_excludes))
             act_type = QuantType.QUInt8 if use_w8a8 else QuantType.QUInt16
             cal_method = CalibrationMethod.Percentile if use_w8a8 else CalibrationMethod.MinMax
@@ -398,15 +434,19 @@ def export_pth_to_qdq_onnx(
             )
 
             q_proto = onnx.load(str(q_raw_path))
-            wrapped = wrap_qdq_io_as_float16(q_proto, tile_size=tile_size, scale=eff_scale)
-            q_fp16_io_path = tmp_dir / f"qdq_io16_{'w8a8' if use_w8a8 else 'w8a16'}_{len(excl)}.onnx"
-            onnx.save_model(wrapped, str(q_fp16_io_path), save_as_external_data=False)
+            if nhwc_uint8_io:
+                wrapped = wrap_io_nhwc_qdq_uint8(q_proto, tile_size=tile_size, scale=eff_scale, internal_fp16=False)
+            else:
+                wrapped = wrap_qdq_io_as_float16(q_proto, tile_size=tile_size, scale=eff_scale)
+            q_io_path = tmp_dir / f"qdq_io_{'w8a8' if use_w8a8 else 'w8a16'}_{len(excl)}.onnx"
+            onnx.save_model(wrapped, str(q_io_path), save_as_external_data=False)
 
             mean_p, min_p, max_d, mean_d = evaluate_psnr_against_fp32(
-                fp32_op17_path, q_fp16_io_path, val_tiles
+                fp32_op17_path, q_io_path, val_tiles
             )
-            mode_tag = "qdq_mixed_w8a8_fp16io" if use_w8a8 else "qdq_w8a16_fp16io"
-            return q_fp16_io_path, mode_tag, len(excl), mean_p, min_p, max_d, mean_d
+            io_suffix = "nhwc_u8" if nhwc_uint8_io else "fp16io"
+            mode_tag = f"qdq_mixed_w8a8_{io_suffix}" if use_w8a8 else f"qdq_w8a16_{io_suffix}"
+            return q_io_path, mode_tag, len(excl), mean_p, min_p, max_d, mean_d
 
         chosen: tuple[Path, str, int, float, float, float, float] | None = None
         if trunk_w8a8:
@@ -418,8 +458,7 @@ def export_pth_to_qdq_onnx(
             cand = run_attempt(use_w8a8=False, extra_excludes=[])
             if cand[3] >= min_mean_psnr_db and cand[4] >= min_tile_psnr_db:
                 chosen = cand
-            else:
-                # Progressive head/tail Conv+PRelu protection fallback if a deep RRDB/UNet needs extra headroom
+            elif not zero_barrier:
                 conv_like = [
                     n.name for n in prep_proto.graph.node
                     if n.op_type in ("Conv", "ConvTranspose", "PRelu", "LeakyRelu", "Add") and n.name
@@ -432,6 +471,8 @@ def export_pth_to_qdq_onnx(
                         break
                 if chosen is None:
                     chosen = cand
+            else:
+                chosen = cand
 
         best_path, mode_tag, excl_count, mean_psnr, min_psnr, max_diff, mean_diff = chosen
         if mean_psnr < min_mean_psnr_db:
@@ -445,7 +486,9 @@ def export_pth_to_qdq_onnx(
             final_proto,
             tile_size=tile_size,
             expected_scale=eff_scale,
-            fp16=True,
+            fp16=not nhwc_uint8_io,
+            nhwc=nhwc_uint8_io,
+            uint8_io=nhwc_uint8_io,
         )
         output_path.parent.mkdir(parents=True, exist_ok=True)
         onnx.save_model(final_proto, str(output_path), save_as_external_data=False)

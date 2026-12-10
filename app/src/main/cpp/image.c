@@ -103,15 +103,69 @@ bool copyPixels(const void *src, int src_w, int src_h, int src_x, int src_y,
     return true;
 }
 
-JNIEXPORT void JNICALL
-Java_com_hippo_lib_image_ImageKt_nativeTexImage(JNIEnv *env, jclass clazz, jobject bitmap, jboolean init,
-                                          jint offset_x, jint offset_y, jint width, jint height) {
-    if (width * height > IMAGE_TILE_MAX_SIZE)
+static void uploadBitmapTexImage(JNIEnv *env, jobject bitmap, jboolean init,
+                                 jint offset_x, jint offset_y, jint width, jint height) {
+    if (bitmap == NULL || width <= 0 || height <= 0) {
         return;
+    }
     AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.width == 0 || info.height == 0) {
+        return;
+    }
+
+    // Fast zero-staging-copy path for full-image single-texture static uploads (TILE_FULL):
+    // skips 35-64x tile_buffer CPU copies and uploads directly from locked RGBA_8888 pixels.
+    if (offset_x == 0 && offset_y == 0 &&
+        width == (jint) info.width && height == (jint) info.height &&
+        info.format == ANDROID_BITMAP_FORMAT_RGBA_8888) {
+        void *pixels = NULL;
+        if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            pixels == NULL) {
+            return;
+        }
+        const size_t rowBytes = (size_t) width * 4U;
+        if (info.stride == rowBytes) {
+            if (init) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                             pixels);
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                                pixels);
+            }
+            AndroidBitmap_unlockPixels(env, bitmap);
+            return;
+        }
+        // Rare stride-padded RGBA_8888 bitmap: tightly pack rows once rather than dropping upload.
+        unsigned char *packed = (unsigned char *) malloc(rowBytes * (size_t) height);
+        if (packed != NULL) {
+            const unsigned char *src = (const unsigned char *) pixels;
+            for (int y = 0; y < height; ++y) {
+                memcpy(packed + (size_t) y * rowBytes, src + (size_t) y * info.stride, rowBytes);
+            }
+            AndroidBitmap_unlockPixels(env, bitmap);
+            if (init) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                             packed);
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                                packed);
+            }
+            free(packed);
+            return;
+        }
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return;
+    }
+
+    if (width * height > IMAGE_TILE_MAX_SIZE) {
+        return;
+    }
     void *pixels = NULL;
-    AndroidBitmap_lockPixels(env, bitmap, &pixels);
-    AndroidBitmap_getInfo(env, bitmap, &info);
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        pixels == NULL) {
+        return;
+    }
     copyPixels(pixels, info.width, info.height, offset_x, offset_y, tile_buffer, width, height, 0, 0, width, height);
     AndroidBitmap_unlockPixels(env, bitmap);
     if (init) {
@@ -123,6 +177,11 @@ Java_com_hippo_lib_image_ImageKt_nativeTexImage(JNIEnv *env, jclass clazz, jobje
     }
 }
 
+JNIEXPORT void JNICALL
+Java_com_hippo_lib_image_ImageKt_nativeTexImage(JNIEnv *env, jclass clazz, jobject bitmap, jboolean init,
+                                          jint offset_x, jint offset_y, jint width, jint height) {
+    uploadBitmapTexImage(env, bitmap, init, offset_x, offset_y, width, height);
+}
 JNIEXPORT void JNICALL
 Java_com_hippo_lib_image_Image_nativeRender(JNIEnv *env, jclass clazz, jobject srcBitmap, jint src_x,
                                             jint src_y, jobject dst, jint dst_x, jint dst_y, jint width,
@@ -149,19 +208,5 @@ Java_com_hippo_lib_image_Image_nativeRender(JNIEnv *env, jclass clazz, jobject s
 JNIEXPORT void JNICALL
 Java_com_hippo_lib_image_Image_nativeTexImage(JNIEnv *env, jclass clazz, jobject bitmap, jboolean init,
                                               jint offset_x, jint offset_y, jint width, jint height) {
-    if (width * height > IMAGE_TILE_MAX_SIZE)
-        return;
-    AndroidBitmapInfo info;
-    void *pixels = NULL;
-    AndroidBitmap_lockPixels(env, bitmap, &pixels);
-    AndroidBitmap_getInfo(env, bitmap, &info);
-    copyPixels(pixels, info.width, info.height, offset_x, offset_y, tile_buffer, width, height, 0, 0, width, height);
-    AndroidBitmap_unlockPixels(env, bitmap);
-    if (init) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                     tile_buffer);
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
-                        tile_buffer);
-    }
+    uploadBitmapTexImage(env, bitmap, init, offset_x, offset_y, width, height);
 }

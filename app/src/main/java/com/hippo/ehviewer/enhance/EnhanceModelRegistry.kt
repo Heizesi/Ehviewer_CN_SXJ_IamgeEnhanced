@@ -46,6 +46,8 @@ data class ParsedModelHeader @JvmOverloads constructor(
     val outputShape: LongArray,
     val inputIsFloat16: Boolean = false,
     val outputIsFloat16: Boolean = false,
+    val inputIsUint8: Boolean = false,
+    val outputIsUint8: Boolean = false,
 )
 
 sealed class ModelValidationResult {
@@ -687,8 +689,8 @@ class EnhanceModelRegistry internal constructor(
 
         /**
          * Enforces the unified ONNX contract for NPU super-resolution models:
-         * single NCHW FP32/FP16 static square input `[1, 3, H, H]` (`64 <= H <= 1024`) ->
-         * single NCHW FP32/FP16 output `[1, 3, s*H, s*H]` (`s in 2..4`).
+         * single 4D static square RGB input in NCHW `[1, 3, H, H]` or NHWC `[1, H, H, 3]`
+         * (`64 <= H <= 1024`, FP32 / FP16 / UINT8) -> single 4D output at `s*H` (`s in 2..4`).
          */
         @JvmStatic
         fun validateTensorContract(header: ParsedModelHeader): ModelValidationResult {
@@ -697,18 +699,18 @@ class EnhanceModelRegistry internal constructor(
                     "Model must have 1 input and 1 output (found ${header.inputCount} in / ${header.outputCount} out)"
                 )
             }
-            val validInType = header.inputIsFloat || header.inputIsFloat16
-            val validOutType = header.outputIsFloat || header.outputIsFloat16
+            val validInType = header.inputIsFloat || header.inputIsFloat16 || header.inputIsUint8
+            val validOutType = header.outputIsFloat || header.outputIsFloat16 || header.outputIsUint8
             if (!validInType || !validOutType) {
                 return ModelValidationResult.Invalid(
-                    "Model input and output tensors must be FP32 FLOAT or FP16 FLOAT16"
+                    "Model input and output tensors must be FP32 FLOAT, FP16 FLOAT16, or UINT8"
                 )
             }
             val inShape = header.inputShape
             val outShape = header.outputShape
             if (inShape.size != 4 || outShape.size != 4) {
                 return ModelValidationResult.Invalid(
-                    "Model input/output must be 4D NCHW tensors (got ${inShape.size}D -> ${outShape.size}D)"
+                    "Model input/output must be 4D NCHW/NHWC tensors (got ${inShape.size}D -> ${outShape.size}D)"
                 )
             }
             if (inShape.any { it <= 0L } || outShape.any { it <= 0L }) {
@@ -716,13 +718,17 @@ class EnhanceModelRegistry internal constructor(
                     "Dynamic tensor dimensions are not supported (${inShape.contentToString()}); please export a static shape such as [1, 3, 256, 256]"
                 )
             }
-            if (inShape[0] != 1L || inShape[1] != 3L || outShape[0] != 1L || outShape[1] != 3L) {
+            val inIsNchw = inShape[0] == 1L && inShape[1] == 3L
+            val inIsNhwc = inShape[0] == 1L && inShape[3] == 3L && !inIsNchw
+            val outIsNchw = outShape[0] == 1L && outShape[1] == 3L
+            val outIsNhwc = outShape[0] == 1L && outShape[3] == 3L && !outIsNchw
+            if ((!inIsNchw && !inIsNhwc) || (!outIsNchw && !outIsNhwc)) {
                 return ModelValidationResult.Invalid(
-                    "Expected NCHW [1, 3, H, W] RGB tensors, got ${inShape.contentToString()} -> ${outShape.contentToString()}"
+                    "Expected NCHW [1, 3, H, W] or NHWC [1, H, W, 3] RGB tensors, got ${inShape.contentToString()} -> ${outShape.contentToString()}"
                 )
             }
-            val inH = inShape[2]
-            val inW = inShape[3]
+            val inH = if (inIsNhwc) inShape[1] else inShape[2]
+            val inW = if (inIsNhwc) inShape[2] else inShape[3]
             if (inH != inW) {
                 return ModelValidationResult.Invalid(
                     "Static tile input must be square (H == W), got ${inH}x${inW}"
@@ -733,8 +739,8 @@ class EnhanceModelRegistry internal constructor(
                     "Input tile size $inH is out of supported range [$MIN_TILE_SIZE, $MAX_TILE_SIZE]"
                 )
             }
-            val outH = outShape[2]
-            val outW = outShape[3]
+            val outH = if (outIsNhwc) outShape[1] else outShape[2]
+            val outW = if (outIsNhwc) outShape[2] else outShape[3]
             val scaleLong = if (inH > 0L) outH / inH else 0L
             if (outH != outW || outH % inH != 0L || scaleLong !in 2L..4L) {
                 val ratioDesc = if (outH % inH == 0L) "${outH / inH}x" else "${outH.toFloat() / inH.toFloat()}x"
@@ -755,9 +761,8 @@ class EnhanceModelRegistry internal constructor(
             val shaPrefix = spec.sha256.take(8).ifBlank { "nosha" }.lowercase(Locale.US)
             val socToken = QnnRuntimeEnv.sanitizeToken(socIdentifier)
             val ortToken = QnnRuntimeEnv.sanitizeToken(ortVersion)
-            return "${idToken}_${shaPrefix}_${socToken}_${ortToken}_htp_v2"
+            return "${idToken}_${shaPrefix}_${socToken}_${ortToken}_htp_v3"
         }
-
         @JvmStatic
         fun computeSha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -817,6 +822,8 @@ private object Api24OrtModelHeaderInspector {
                     outputShape = outTensorInfo?.shape ?: LongArray(0),
                     inputIsFloat16 = inType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
                     outputIsFloat16 = outType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    inputIsUint8 = inType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                    outputIsUint8 = outType == TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
                 )
             }
         }

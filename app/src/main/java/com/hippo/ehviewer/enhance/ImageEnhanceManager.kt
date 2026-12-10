@@ -74,7 +74,7 @@ class ImageEnhanceManager internal constructor(
     private val vfiEngine: FrameInterpolator = vfiEngineOverride ?: RifeVfiEngine(appContext, modelRegistry)
     private val diskIoSeq = AtomicInteger(0)
     private val diskIoExecutor: ExecutorService = Executors.newFixedThreadPool(
-        2,
+        3,
         ThreadFactory { runnable ->
             Thread(
                 {
@@ -373,6 +373,14 @@ class ImageEnhanceManager internal constructor(
     }
 
     /**
+     * Returns a finished static enhanced [Bitmap] to the bounded output pool (or recycles it if
+     * ineligible/over budget). Must only be called after all Image/GL/disk references are released.
+     */
+    fun recycleOrPoolStaticBitmap(bitmap: Bitmap) {
+        upscaler.recycleOrPoolOutputBitmap(bitmap)
+    }
+
+    /**
      * Synchronously upscales an animated GIF or WebP container frame-by-frame into an Enhanced Animated
      * WebP byte payload on the caller thread (intended for the [EnhanceScheduler] worker).
      */
@@ -394,6 +402,7 @@ class ImageEnhanceManager internal constructor(
         if (!cfg.enabled) {
             return AnimatedUpscaleOutcome.Cancelled
         }
+        upscaler.clearOutputBitmapPool()
         val targetModelOrFamily = modelIdOverride?.takeIf { it.isNotBlank() } ?: cfg.animatedModelId
         val fallbackPlan = resolveExecutionPlan(targetModelOrFamily, targetScale.takeIf { it in 2..4 } ?: 2, animated = true)
             ?: return AnimatedUpscaleOutcome.Failed("No enhance model available")
@@ -777,6 +786,7 @@ class ImageEnhanceManager internal constructor(
         isCancelled: () -> Boolean = { false },
         frameInterpolation: Boolean = EnhanceConfig.DEFAULT_FRAME_INTERPOLATION,
     ): AnimatedUpscaleOutcome {
+        upscaler.clearOutputBitmapPool()
         val offlineCfg = config.copy(
             enabled = true,
             animatedModelId = animModelId,
@@ -886,6 +896,8 @@ class ImageEnhanceManager internal constructor(
         val remaining = activeProviderCount.decrementAndGet().coerceAtLeast(0)
         if (remaining == 0) {
             activeProviderCount.set(0)
+            upscaler.clearOutputBitmapPool()
+            upscaler.relaxHardwarePerfToIdle()
             mainHandler.removeCallbacks(idleReleaseRunnable)
             mainHandler.postDelayed(idleReleaseRunnable, IDLE_RELEASE_DELAY_MS)
         }
@@ -904,6 +916,9 @@ class ImageEnhanceManager internal constructor(
                 } catch (_: Throwable) {
                 }
             }
+        }
+        if (shouldTrimOfflinePools) {
+            upscaler.clearOutputBitmapPool()
         }
 
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
