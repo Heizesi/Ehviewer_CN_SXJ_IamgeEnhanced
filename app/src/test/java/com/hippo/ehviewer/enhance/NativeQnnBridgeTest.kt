@@ -185,4 +185,22 @@ class NativeQnnBridgeTest {
             assertEquals(step.keepBottomOverlap, (flags and 8) != 0)
         }
     }
+
+    @Test
+    fun perfModeToProfileInt_mapsAllThreeProfilesAndExtendedGridStatsDefaultZero() {
+        assertEquals(NativeQnnBridge.PERF_PROFILE_BALANCED, NativeQnnBridge.perfModeToProfileInt(EnhanceConfig.PERF_MODE_BALANCED))
+        assertEquals(NativeQnnBridge.PERF_PROFILE_BURST, NativeQnnBridge.perfModeToProfileInt(EnhanceConfig.PERF_MODE_BURST))
+        assertEquals(NativeQnnBridge.PERF_PROFILE_SUSTAINED_HIGH, NativeQnnBridge.perfModeToProfileInt(EnhanceConfig.PERF_MODE_SUSTAINED_HIGH))
+
+        val stats = NativeQnnBridge.TileGridStats(
+            status = NativeQnnBridge.GRID_STATUS_OK,
+            inferredTiles = 14,
+            solidTiles = 2,
+            smoothTiles = 3,
+            fastRoutedTiles = 6,
+            mildEdgeTiles = 1,
+        )
+        assertEquals(6, stats.fastRoutedTiles)
+        assertEquals(1, stats.mildEdgeTiles)
+    }
 }

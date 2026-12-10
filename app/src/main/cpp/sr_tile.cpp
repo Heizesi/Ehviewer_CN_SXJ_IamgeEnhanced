@@ -46,6 +46,8 @@ using sr_tile::kBufFmtNhwcFp16;
 using sr_tile::kBufFmtNhwcUint8;
 using sr_tile::kBufFmtNhwcFp32;
 using sr_tile::kBufFmtNchwUint8;
+using sr_tile::kBufFmtNhwcUint8Luma;
+using sr_tile::bufferFormatChannels;
 using sr_tile::bufferFormatElemBytes;
 using sr_tile::isValidBufferFormat;
 
@@ -307,6 +309,37 @@ inline void loadTileRowFp32(
         *outB = bufB;
         return;
     }
+    if (srcFormat == kBufFmtNhwcUint8Luma) {
+        const auto *src = static_cast<const uint8_t *>(srcRaw) + rowOffset;
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 16 <= count; i += 16) {
+            const uint8x16_t y = vld1q_u8(src + i);
+            const uint16x8_t yLo16 = vmovl_u8(vget_low_u8(y));
+            const uint16x8_t yHi16 = vmovl_u8(vget_high_u8(y));
+            const float32x4_t f0 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(yLo16))), kInv255);
+            const float32x4_t f1 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(yLo16))), kInv255);
+            const float32x4_t f2 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(yHi16))), kInv255);
+            const float32x4_t f3 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(yHi16))), kInv255);
+            vst1q_f32(bufR + i + 0, f0); vst1q_f32(bufR + i + 4, f1);
+            vst1q_f32(bufR + i + 8, f2); vst1q_f32(bufR + i + 12, f3);
+            vst1q_f32(bufG + i + 0, f0); vst1q_f32(bufG + i + 4, f1);
+            vst1q_f32(bufG + i + 8, f2); vst1q_f32(bufG + i + 12, f3);
+            vst1q_f32(bufB + i + 0, f0); vst1q_f32(bufB + i + 4, f1);
+            vst1q_f32(bufB + i + 8, f2); vst1q_f32(bufB + i + 12, f3);
+        }
+#endif
+        for (; i < count; ++i) {
+            const float fy = static_cast<float>(src[i]) * kInv255;
+            bufR[i] = fy;
+            bufG[i] = fy;
+            bufB[i] = fy;
+        }
+        *outR = bufR;
+        *outG = bufG;
+        *outB = bufB;
+        return;
+    }
     if (srcFormat == kBufFmtNhwcFp16) {
         const auto *src = static_cast<const uint16_t *>(srcRaw) + rowOffset * 3U;
         int i = 0;
@@ -415,6 +448,13 @@ inline void storeTileRowFromFp32(
             dst8[static_cast<size_t>(i) * 3U + 0U] = floatToUint8(inR[i]);
             dst8[static_cast<size_t>(i) * 3U + 1U] = floatToUint8(inG[i]);
             dst8[static_cast<size_t>(i) * 3U + 2U] = floatToUint8(inB[i]);
+        }
+        return;
+    }
+    if (dstFormat == kBufFmtNhwcUint8Luma) {
+        auto *dst8 = static_cast<uint8_t *>(dstRaw) + rowOffset;
+        for (int i = 0; i < count; ++i) {
+            dst8[i] = floatToUint8(0.25f * inR[i] + 0.50f * inG[i] + 0.25f * inB[i]);
         }
         return;
     }
@@ -530,6 +570,32 @@ inline void writeOpaqueRgbaFromNhwcUint8Row(
         d[0] = s[0];
         d[1] = s[1];
         d[2] = s[2];
+        d[3] = 255U;
+    }
+}
+inline void writeOpaqueRgbaFromNhwcUint8LumaRow(
+        uint8_t *dstRgba,
+        const uint8_t *srcLuma,
+        int count) {
+    int i = 0;
+#if SR_USE_NEON
+    const uint8x16_t vAlpha = vdupq_n_u8(255U);
+    for (; i + 16 <= count; i += 16) {
+        const uint8x16_t y = vld1q_u8(srcLuma + i);
+        uint8x16x4_t rgba;
+        rgba.val[0] = y;
+        rgba.val[1] = y;
+        rgba.val[2] = y;
+        rgba.val[3] = vAlpha;
+        vst4q_u8(dstRgba + static_cast<size_t>(i) * 4U, rgba);
+    }
+#endif
+    for (; i < count; ++i) {
+        const uint8_t y = srcLuma[i];
+        uint8_t *d = dstRgba + static_cast<size_t>(i) * 4U;
+        d[0] = y;
+        d[1] = y;
+        d[2] = y;
         d[3] = 255U;
     }
 }
@@ -863,6 +929,43 @@ void extractLockedRectToSlot(
         }
         return;
     }
+    // Fast direct integer path: RGBA_8888 -> NHWC UINT8 1-Channel Luma (exact identity on R==G==B!)
+    if (!unpremultiply && dstFormat == kBufFmtNhwcUint8Luma) {
+        auto *dstBase8 = static_cast<uint8_t *>(dstRaw);
+        for (int ly = 0; ly < slotH; ++ly) {
+            const int sy = clampInt(cropSrcY + ly, 0, srcH - 1);
+            const uint8_t *row = srcBase + static_cast<size_t>(sy) * srcStride;
+            const size_t rowOffset =
+                    static_cast<size_t>(slotY + ly) * static_cast<size_t>(canvasSize) +
+                    static_cast<size_t>(slotX);
+            uint8_t *outY = dstBase8 + rowOffset;
+            if (contiguousX) {
+                const uint8_t *srcPtr = row + static_cast<size_t>(cropSrcX) * 4U;
+                int lx = 0;
+#if SR_USE_NEON
+                for (; lx + 16 <= slotW; lx += 16) {
+                    const uint8x16x4_t rgba = vld4q_u8(srcPtr + static_cast<size_t>(lx) * 4U);
+                    const uint8x16_t y = vrhaddq_u8(vrhaddq_u8(rgba.val[0], rgba.val[2]), rgba.val[1]);
+                    vst1q_u8(outY + lx, y);
+                }
+#endif
+                for (; lx < slotW; ++lx) {
+                    const uint8_t *px = srcPtr + static_cast<size_t>(lx) * 4U;
+                    outY[lx] = static_cast<uint8_t>((static_cast<uint32_t>(px[0]) +
+                                                     static_cast<uint32_t>(px[1]) * 2U +
+                                                     static_cast<uint32_t>(px[2]) + 2U) >> 2U);
+                }
+            } else {
+                for (int lx = 0; lx < slotW; ++lx) {
+                    const uint8_t *px = row + static_cast<size_t>(clampedX[static_cast<size_t>(lx)]) * 4U;
+                    outY[lx] = static_cast<uint8_t>((static_cast<uint32_t>(px[0]) +
+                                                     static_cast<uint32_t>(px[1]) * 2U +
+                                                     static_cast<uint32_t>(px[2]) + 2U) >> 2U);
+                }
+            }
+        }
+        return;
+    }
 
     std::vector<float> tmpRowBuf;
     const bool needTmpRow = (dstFormat != kBufFmtNchwFp32);
@@ -1032,6 +1135,11 @@ void fillConstantColor(
         }
         return;
     }
+    if (dstFormat == kBufFmtNhwcUint8Luma) {
+        auto *dst8 = static_cast<uint8_t *>(dstRaw);
+        std::memset(dst8, floatToUint8(0.25f * r + 0.50f * g + 0.25f * b), planePixels);
+        return;
+    }
     if (dstFormat == kBufFmtNhwcFp16) {
         auto *dst16 = static_cast<uint16_t *>(dstRaw);
         const uint16_t hR = fp32ToFp16(r);
@@ -1136,7 +1244,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractTileToNchwFloat(
     void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
     const jlong requiredBytes =
-            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) * 3LL * elemBytes;
+            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) *
+            static_cast<jlong>(bufferFormatChannels(dstBufferFormat)) * elemBytes;
     if (dstRaw == nullptr || dstCapacity < requiredBytes) {
         LOGE("extractTile: invalid DirectByteBuffer addr=%p cap=%lld need=%lld",
              dstRaw, static_cast<long long>(dstCapacity), static_cast<long long>(requiredBytes));
@@ -1185,17 +1294,22 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractTileToNchwFloat(
 
 namespace sr_tile {
 
-int probeAndExtractLocked(
+int probeAndExtractRoutedLocked(
         const LockedBitmap &src,
-        void *dstRaw,
+        void *heavyDstRaw,
+        void *fastDstRaw,
         int srcX,
         int srcY,
         int tileSize,
         bool unpremul,
-        int dstBufferFormat,
+        int heavyDstBufferFormat,
+        int fastDstBufferFormat,
+        bool enableTier15,
+        int enafEdgePermilleThreshold,
         float outSolidRgb[3]) {
-    if (src.pixels == nullptr || dstRaw == nullptr || src.width <= 0 || src.height <= 0 ||
-        tileSize < 8 || !isValidBufferFormat(dstBufferFormat)) {
+    if (src.pixels == nullptr || heavyDstRaw == nullptr || src.width <= 0 || src.height <= 0 ||
+        tileSize < 8 || !isValidBufferFormat(heavyDstBufferFormat) ||
+        (fastDstRaw != nullptr && !isValidBufferFormat(fastDstBufferFormat))) {
         return kTileError;
     }
     try {
@@ -1204,6 +1318,8 @@ int probeAndExtractLocked(
         const uint32_t srcStride = src.stride;
         const uint8_t *srcBase = src.pixels;
         const bool contiguousX = (srcX >= 0 && srcX + tileSize <= srcW);
+        const bool canRouteFast = (fastDstRaw != nullptr && enafEdgePermilleThreshold > 0 && !unpremul);
+        const bool needFullComplexityScan = enableTier15 || canRouteFast;
 
         std::vector<int> clampedX;
         if (!contiguousX) {
@@ -1219,9 +1335,16 @@ int probeAndExtractLocked(
         uint8_t minA = 255U, maxA = 0U;
         uint64_t sumR = 0ULL, sumG = 0ULL, sumB = 0ULL;
         uint64_t lapSum = 0ULL;
+        uint64_t mildGradPx = 0ULL;      // grad > 12 (for Tier 1.5 gate)
+        uint64_t complexEdgePx = 0ULL;   // grad > 24 (for ENAF Tier 2 vs Tier 3)
+        uint64_t highFreqLapPx = 0ULL;   // |lap| > 24 (halftone / fine text / hair detector)
+        int maxGradSeen = 0;
+        int maxSpanSeen = 0;
 
         std::vector<uint8_t> lumaRows(static_cast<size_t>(tileSize) * 3U, 0U);
         bool earlyNeural = false;
+        bool smoothBroken = false;
+        bool tier15Broken = !enableTier15 || unpremul;
 
         for (int ty = 0; ty < tileSize && !earlyNeural; ++ty) {
             const int sy = clampInt(srcY + ty, 0, srcH - 1);
@@ -1299,6 +1422,11 @@ int probeAndExtractLocked(
 #if defined(__aarch64__)
                 const uint8x16_t vTen = vdupq_n_u8(10U);
                 const uint8x16_t vSix = vdupq_n_u8(6U);
+                const uint8x16_t vTwelve = vdupq_n_u8(12U);
+                const uint8x16_t vTwentyFour = vdupq_n_u8(24U);
+                const uint8x16_t vOne = vdupq_n_u8(1U);
+                const uint16x8_t vLap24 = vdupq_n_u16(24U);
+                const uint16x8_t vOne16 = vdupq_n_u16(1U);
                 for (; x + 16 <= tileSize - 1; x += 16) {
                     const uint8x16_t c = vld1q_u8(yCur + x);
                     const uint8x16_t l = vld1q_u8(yCur + x - 1);
@@ -1306,19 +1434,44 @@ int probeAndExtractLocked(
                     const uint8x16_t u = vld1q_u8(yPrev + x);
                     const uint8x16_t d = vld1q_u8(yNext + x);
                     const uint8x16_t grad = vqaddq_u8(vabdq_u8(r, l), vabdq_u8(d, u));
-                    if (vmaxvq_u8(vcgtq_u8(grad, vTen)) != 0U) {
-                        earlyNeural = true;
-                        break;
+                    const int gMax = static_cast<int>(vmaxvq_u8(grad));
+                    if (gMax > maxGradSeen) maxGradSeen = gMax;
+                    if (gMax > 10) {
+                        smoothBroken = true;
+                        if (!needFullComplexityScan) {
+                            earlyNeural = true;
+                            break;
+                        }
                     }
-                    const uint8x16_t ul = vld1q_u8(yPrev + x - 1);
-                    const uint8x16_t ur = vld1q_u8(yPrev + x + 1);
-                    const uint8x16_t dl = vld1q_u8(yNext + x - 1);
-                    const uint8x16_t dr = vld1q_u8(yNext + x + 1);
-                    const uint8x16_t mn = vminq_u8(vminq_u8(vminq_u8(c, l), vminq_u8(r, u)), vminq_u8(vminq_u8(d, ul), vminq_u8(ur, vminq_u8(dl, dr))));
-                    const uint8x16_t mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(c, l), vmaxq_u8(r, u)), vmaxq_u8(vmaxq_u8(d, ul), vmaxq_u8(ur, vmaxq_u8(dl, dr))));
-                    if (vmaxvq_u8(vcgtq_u8(vsubq_u8(mx, mn), vSix)) != 0U) {
-                        earlyNeural = true;
-                        break;
+                    if (!smoothBroken || !tier15Broken) {
+                        const uint8x16_t ul = vld1q_u8(yPrev + x - 1);
+                        const uint8x16_t ur = vld1q_u8(yPrev + x + 1);
+                        const uint8x16_t dl = vld1q_u8(yNext + x - 1);
+                        const uint8x16_t dr = vld1q_u8(yNext + x + 1);
+                        const uint8x16_t mn = vminq_u8(vminq_u8(vminq_u8(c, l), vminq_u8(r, u)), vminq_u8(vminq_u8(d, ul), vminq_u8(ur, vminq_u8(dl, dr))));
+                        const uint8x16_t mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(c, l), vmaxq_u8(r, u)), vmaxq_u8(vmaxq_u8(d, ul), vmaxq_u8(ur, vmaxq_u8(dl, dr))));
+                        const int spMax = static_cast<int>(vmaxvq_u8(vsubq_u8(mx, mn)));
+                        if (spMax > maxSpanSeen) maxSpanSeen = spMax;
+                        if (spMax > 6) {
+                            smoothBroken = true;
+                            if (!needFullComplexityScan) {
+                                earlyNeural = true;
+                                break;
+                            }
+                        }
+                        if (gMax > 28 || spMax > 18) {
+                            tier15Broken = true;
+                            if (!canRouteFast) {
+                                earlyNeural = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!tier15Broken) {
+                        mildGradPx += static_cast<uint64_t>(vaddlvq_u8(vandq_u8(vcgtq_u8(grad, vTwelve), vOne)));
+                    }
+                    if (canRouteFast) {
+                        complexEdgePx += static_cast<uint64_t>(vaddlvq_u8(vandq_u8(vcgtq_u8(grad, vTwentyFour), vOne)));
                     }
                     const int16x8_t cLo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(c)));
                     const int16x8_t cHi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(c)));
@@ -1327,7 +1480,13 @@ int probeAndExtractLocked(
                     const uint16x8_t lapLo = vreinterpretq_u16_s16(vabdq_s16(vshlq_n_s16(cLo, 2), nLo));
                     const uint16x8_t lapHi = vreinterpretq_u16_s16(vabdq_s16(vshlq_n_s16(cHi, 2), nHi));
                     lapSum += static_cast<uint64_t>(vaddlvq_u16(lapLo)) + static_cast<uint64_t>(vaddlvq_u16(lapHi));
+                    if (canRouteFast) {
+                        highFreqLapPx += static_cast<uint64_t>(vaddlvq_u16(vandq_u16(vcgtq_u16(lapLo, vLap24), vOne16))) +
+                                         static_cast<uint64_t>(vaddlvq_u16(vandq_u16(vcgtq_u16(lapHi, vLap24), vOne16)));
+                    }
                 }
+                (void)vTen;
+                (void)vSix;
 #endif
                 for (; !earlyNeural && x < tileSize - 1; ++x) {
                     const int c = static_cast<int>(yCur[x]);
@@ -1336,29 +1495,54 @@ int probeAndExtractLocked(
                     const int u = static_cast<int>(yPrev[x]);
                     const int d = static_cast<int>(yNext[x]);
                     const int grad = std::abs(r - l) + std::abs(d - u);
+                    if (grad > maxGradSeen) maxGradSeen = grad;
                     if (grad > 10) {
-                        earlyNeural = true;
-                        break;
+                        smoothBroken = true;
+                        if (!needFullComplexityScan) {
+                            earlyNeural = true;
+                            break;
+                        }
                     }
-                    int mn = c;
-                    int mx = c;
-                    const int n8[8] = {
-                        static_cast<int>(yPrev[x - 1]), u, static_cast<int>(yPrev[x + 1]),
-                        l, r,
-                        static_cast<int>(yNext[x - 1]), d, static_cast<int>(yNext[x + 1])
-                    };
-                    for (int k = 0; k < 8; ++k) {
-                        if (n8[k] < mn) mn = n8[k];
-                        if (n8[k] > mx) mx = n8[k];
+                    if (!smoothBroken || !tier15Broken) {
+                        int mn = c;
+                        int mx = c;
+                        const int n8[8] = {
+                            static_cast<int>(yPrev[x - 1]), u, static_cast<int>(yPrev[x + 1]),
+                            l, r,
+                            static_cast<int>(yNext[x - 1]), d, static_cast<int>(yNext[x + 1])
+                        };
+                        for (int k = 0; k < 8; ++k) {
+                            if (n8[k] < mn) mn = n8[k];
+                            if (n8[k] > mx) mx = n8[k];
+                        }
+                        const int sp = mx - mn;
+                        if (sp > maxSpanSeen) maxSpanSeen = sp;
+                        if (sp > 6) {
+                            smoothBroken = true;
+                            if (!needFullComplexityScan) {
+                                earlyNeural = true;
+                                break;
+                            }
+                        }
+                        if (grad > 28 || sp > 18) {
+                            tier15Broken = true;
+                            if (!canRouteFast) {
+                                earlyNeural = true;
+                                break;
+                            }
+                        }
                     }
-                    if (mx - mn > 6) {
-                        earlyNeural = true;
-                        break;
-                    }
-                    lapSum += static_cast<uint64_t>(std::abs(4 * c - l - r - u - d));
+                    if (!tier15Broken && grad > 12) mildGradPx++;
+                    if (canRouteFast && grad > 24) complexEdgePx++;
+                    const int lap = std::abs(4 * c - l - r - u - d);
+                    lapSum += static_cast<uint64_t>(lap);
+                    if (canRouteFast && lap > 24) highFreqLapPx++;
                 }
             }
         }
+
+        const uint64_t interiorCount =
+                static_cast<uint64_t>(tileSize - 2) * static_cast<uint64_t>(tileSize - 2);
 
         if (!earlyNeural) {
             if (unpremul && maxA == 0U) {
@@ -1382,24 +1566,58 @@ int probeAndExtractLocked(
                 return kTileSolid;
             }
 
-            const uint64_t interiorCount =
-                    static_cast<uint64_t>(tileSize - 2) * static_cast<uint64_t>(tileSize - 2);
-            if ((!unpremul || minA == 255U) && lapSum * 5ULL <= interiorCount * 6ULL) {
+            if (!smoothBroken && (!unpremul || minA == 255U) && lapSum * 5ULL <= interiorCount * 6ULL) {
                 return kTileSmooth;
+            }
+
+            // Tier 1.5: strict low-contrast mild cel-gradient / soft-shadow gate (zero ink lines, zero halftone, zero text)
+            if (enableTier15 && !tier15Broken && (!unpremul || minA == 255U) &&
+                maxGradSeen <= 28 && maxSpanSeen <= 18 &&
+                mildGradPx * 1000ULL <= interiorCount * 25ULL &&
+                lapSum * 10ULL <= interiorCount * 22ULL) {
+                return kTileMildEdge;
+            }
+
+            // Tier 2 (ENAF): clean low-complexity region -> route directly into fast compact NPU companion session!
+            if (canRouteFast) {
+                const uint64_t thr = static_cast<uint64_t>(enafEdgePermilleThreshold);
+                const uint64_t hfThr = std::max<uint64_t>(10ULL, thr / 2ULL);
+                if (complexEdgePx * 1000ULL <= interiorCount * thr &&
+                    highFreqLapPx * 1000ULL <= interiorCount * hfThr) {
+                    extractLockedRectToSlot(
+                            srcBase, srcStride, srcW, srcH, srcX, srcY,
+                            fastDstRaw, tileSize, 0, 0, tileSize, tileSize,
+                            unpremul, fastDstBufferFormat);
+                    return kTileFastNeural;
+                }
             }
         }
 
         extractLockedRectToSlot(
                 srcBase, srcStride, srcW, srcH, srcX, srcY,
-                dstRaw, tileSize, 0, 0, tileSize, tileSize,
-                unpremul, dstBufferFormat);
+                heavyDstRaw, tileSize, 0, 0, tileSize, tileSize,
+                unpremul, heavyDstBufferFormat);
         return kTileNeural;
     } catch (const std::bad_alloc &) {
-        LOGE("probeAndExtractLocked: bad_alloc");
+        LOGE("probeAndExtractRoutedLocked: bad_alloc");
         return kTileError;
     }
 }
 
+int probeAndExtractLocked(
+        const LockedBitmap &src,
+        void *dstRaw,
+        int srcX,
+        int srcY,
+        int tileSize,
+        bool unpremul,
+        int dstBufferFormat,
+        float outSolidRgb[3]) {
+    return probeAndExtractRoutedLocked(
+            src, dstRaw, /*fastDstRaw=*/nullptr, srcX, srcY, tileSize,
+            unpremul, dstBufferFormat, dstBufferFormat, /*enableTier15=*/false,
+            /*enafEdgePermilleThreshold=*/0, outSolidRgb);
+}
 bool synthesizeBypassLocked(
         const LockedBitmap *src,
         void *dstRaw,
@@ -1420,9 +1638,11 @@ bool synthesizeBypassLocked(
         fillConstantColor(dstRaw, tileOutSize, dstBufferFormat, solidR, solidG, solidB);
         return true;
     }
-    if (mode != kTileSmooth || src == nullptr || src->pixels == nullptr || src->width <= 0 || src->height <= 0) {
+    if ((mode != kTileSmooth && mode != kTileMildEdge) ||
+        src == nullptr || src->pixels == nullptr || src->width <= 0 || src->height <= 0) {
         return false;
     }
+    const bool applyEdgeSharpen = (mode == kTileMildEdge);
     try {
         const int srcW = src->width;
         const int srcH = src->height;
@@ -1542,7 +1762,24 @@ bool synthesizeBypassLocked(
                     dstC[u] = clamp01(wy[0] * r0[u] + wy[1] * r1[u] + wy[2] * r2[u] + wy[3] * r3[u]);
                 }
             }
-
+            if (applyEdgeSharpen && tileOutSize >= 4) {
+                // Tier 1.5 AutoLUT-inspired overshoot-clamped directional unsharp edge crispness
+                // on mild cel-shadow / soft-gradient boundaries (ringing mathematically impossible).
+                for (int c = 0; c < 3; ++c) {
+                    float *dstC = (c == 0) ? outR : ((c == 1) ? outG : outB);
+                    float prevVal = dstC[0];
+                    for (int u = 1; u < tileOutSize - 1; ++u) {
+                        const float curVal = dstC[u];
+                        const float nextVal = dstC[u + 1];
+                        const float avg = 0.5f * (prevVal + nextVal);
+                        const float lo = std::min(curVal, std::min(prevVal, nextVal));
+                        const float hi = std::max(curVal, std::max(prevVal, nextVal));
+                        prevVal = curVal;
+                        const float sharpened = curVal + 0.22f * (curVal - avg);
+                        dstC[u] = clamp01(std::min(hi, std::max(lo, sharpened)));
+                    }
+                }
+            }
             if (needTmpRow) {
                 storeTileRowFromFp32(dstRaw, planePixels, outOff, tileOutSize, dstBufferFormat, outR, outG, outB);
             }
@@ -1577,7 +1814,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
     void *dstRaw = env->GetDirectBufferAddress(dstInputByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstInputByteBuffer);
     const jlong requiredBytes =
-            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) * 3LL * elemBytes;
+            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) *
+            static_cast<jlong>(bufferFormatChannels(dstBufferFormat)) * elemBytes;
     if (dstRaw == nullptr || dstCapacity < requiredBytes) {
         return kTileError;
     }
@@ -1632,7 +1870,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeSynthesizeBypassTile(
     void *dstRaw = env->GetDirectBufferAddress(dstOutputByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstOutputByteBuffer);
     const jlong requiredBytes =
-            static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) * 3LL * elemBytes;
+            static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) *
+            static_cast<jlong>(bufferFormatChannels(dstBufferFormat)) * elemBytes;
     if (dstRaw == nullptr || dstCapacity < requiredBytes) {
         return JNI_FALSE;
     }
@@ -1702,7 +1941,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
     void *dstRaw = env->GetDirectBufferAddress(dstByteBuffer);
     const jlong dstCapacity = env->GetDirectBufferCapacity(dstByteBuffer);
     const jlong requiredBytes =
-            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) * 3LL * elemBytes;
+            static_cast<jlong>(tileSize) * static_cast<jlong>(tileSize) *
+            static_cast<jlong>(bufferFormatChannels(dstBufferFormat)) * elemBytes;
     if (dstRaw == nullptr || dstCapacity < requiredBytes) {
         return JNI_FALSE;
     }
@@ -1917,6 +2157,48 @@ bool blendTileRowStripLocked(
                 }
                 continue;
             }
+            if (srcBufferFormat == kBufFmtNhwcUint8Luma && writingToDst && !blendTopRow && opaqueUnmasked &&
+                !(keepRightOverlap && emitW < overlapOut)) {
+                const size_t srcRowOffset =
+                        static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
+                        static_cast<size_t>(validX0);
+                const auto *srcLumaRow = static_cast<const uint8_t *>(srcRaw) + srcRowOffset;
+                int xStart = 0;
+                if (hasLeftOverlap) {
+                    const int leftEnd = std::min(emitW, overlapOut);
+                    const float *leftColRow = ctx->colOverlap.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U;
+                    for (int xLocal = 0; xLocal < leftEnd; ++xLocal) {
+                        const float wx = weights[xLocal];
+                        const float oneMinusWx = 1.0f - wx;
+                        const size_t cIdx = static_cast<size_t>(xLocal) * 3U;
+                        const float fy = static_cast<float>(srcLumaRow[xLocal]) * kInv255;
+                        uint8_t *outPx = dstRow + static_cast<size_t>(xLocal) * 4U;
+                        outPx[0] = floatToUint8(leftColRow[cIdx + 0U] * oneMinusWx + fy * wx);
+                        outPx[1] = floatToUint8(leftColRow[cIdx + 1U] * oneMinusWx + fy * wx);
+                        outPx[2] = floatToUint8(leftColRow[cIdx + 2U] * oneMinusWx + fy * wx);
+                        outPx[3] = 255U;
+                    }
+                    xStart = leftEnd;
+                }
+                if (xStart < emitW) {
+                    writeOpaqueRgbaFromNhwcUint8LumaRow(
+                            dstRow + static_cast<size_t>(xStart) * 4U,
+                            srcLumaRow + xStart,
+                            emitW - xStart);
+                }
+                if (keepRightOverlap) {
+                    float *dstColRow = ctx->colOverlap.data() + static_cast<size_t>(r) * static_cast<size_t>(overlapOut) * 3U;
+                    const uint8_t *rightSrc = srcLumaRow + emitW;
+                    for (int k = 0; k < overlapOut; ++k) {
+                        const size_t idx3 = static_cast<size_t>(k) * 3U;
+                        const float fy = static_cast<float>(rightSrc[k]) * kInv255;
+                        dstColRow[idx3 + 0U] = fy;
+                        dstColRow[idx3 + 1U] = fy;
+                        dstColRow[idx3 + 2U] = fy;
+                    }
+                }
+                continue;
+            }
 
             const float *rowR = nullptr;
             const float *rowG = nullptr;
@@ -2110,7 +2392,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
         const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
         const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
         const jlong requiredBytes =
-                static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) * 3LL * elemBytes;
+                static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) *
+                static_cast<jlong>(bufferFormatChannels(srcBufferFormat)) * elemBytes;
         if (srcRaw == nullptr || srcCapacity < requiredBytes) {
             return JNI_FALSE;
         }
@@ -2206,7 +2489,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
     const void *srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
     const jlong srcCapacity = env->GetDirectBufferCapacity(srcByteBuffer);
     const jlong requiredBytes =
-            static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) * 3LL * elemBytes;
+            static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) *
+            static_cast<jlong>(bufferFormatChannels(srcBufferFormat)) * elemBytes;
     if (srcRaw == nullptr || srcCapacity < requiredBytes) {
         return JNI_FALSE;
     }
@@ -2664,7 +2948,7 @@ bool resampleTileLocked(
     const size_t dstPlane = static_cast<size_t>(dstTileOutSize) * static_cast<size_t>(dstTileOutSize);
     if (srcTileOutSize == dstTileOutSize && srcBufferFormat == dstBufferFormat) {
         if (srcRaw != dstRaw) {
-            const size_t bytes = srcPlane * 3U * bufferFormatElemBytes(srcBufferFormat);
+            const size_t bytes = srcPlane * bufferFormatChannels(srcBufferFormat) * bufferFormatElemBytes(srcBufferFormat);
             std::memcpy(dstRaw, srcRaw, bytes);
         }
         return true;
@@ -2909,7 +3193,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
             srcRaw = env->GetDirectBufferAddress(srcByteBuffer);
             const jlong cap = env->GetDirectBufferCapacity(srcByteBuffer);
             const jlong req = static_cast<jlong>(tileOutSize) * static_cast<jlong>(tileOutSize) *
-                              3LL * static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
+                              static_cast<jlong>(bufferFormatChannels(srcBufferFormat)) *
+                              static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
             if (srcRaw == nullptr || cap < req) return JNI_FALSE;
         }
         AndroidBitmapInfo dstInfo{};
@@ -2982,9 +3267,11 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResampleTilePlanarChw(
     const jlong srcCap = env->GetDirectBufferCapacity(srcByteBuffer);
     const jlong dstCap = env->GetDirectBufferCapacity(dstByteBuffer);
     const jlong srcBytes = static_cast<jlong>(srcTileOutSize) * static_cast<jlong>(srcTileOutSize) *
-                           3LL * static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
+                           static_cast<jlong>(bufferFormatChannels(srcBufferFormat)) *
+                           static_cast<jlong>(bufferFormatElemBytes(srcBufferFormat));
     const jlong dstBytes = static_cast<jlong>(dstTileOutSize) * static_cast<jlong>(dstTileOutSize) *
-                           3LL * static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
+                           static_cast<jlong>(bufferFormatChannels(dstBufferFormat)) *
+                           static_cast<jlong>(bufferFormatElemBytes(dstBufferFormat));
     if (srcRaw == nullptr || dstRaw == nullptr || srcCap < srcBytes || dstCap < dstBytes) {
         return JNI_FALSE;
     }
@@ -3106,9 +3393,11 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractSubTilePlanarBlurr
     const jlong srcCap = env->GetDirectBufferCapacity(srcByteBuffer);
     const jlong dstCap = env->GetDirectBufferCapacity(dstByteBuffer);
     const jlong srcBytes =
-            static_cast<jlong>(srcSize) * static_cast<jlong>(srcSize) * 3LL * srcElemBytes;
+            static_cast<jlong>(srcSize) * static_cast<jlong>(srcSize) *
+            static_cast<jlong>(bufferFormatChannels(srcBufferFormat)) * srcElemBytes;
     const jlong dstBytes =
-            static_cast<jlong>(dstSize) * static_cast<jlong>(dstSize) * 3LL * dstElemBytes;
+            static_cast<jlong>(dstSize) * static_cast<jlong>(dstSize) *
+            static_cast<jlong>(bufferFormatChannels(dstBufferFormat)) * dstElemBytes;
     if (srcRaw == nullptr || dstRaw == nullptr || srcCap < srcBytes || dstCap < dstBytes || srcRaw == dstRaw) {
         return JNI_FALSE;
     }
@@ -3905,5 +4194,436 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
         return JNI_FALSE;
     }
 }
-
 } // extern "C"
+
+namespace sr_tile {
+
+static inline bool rowMatchesBgSolid(
+        const uint8_t *row,
+        int xStart,
+        int xEnd,
+        uint8_t bgR,
+        uint8_t bgG,
+        uint8_t bgB,
+        uint8_t bgA,
+        uint64_t &sumR,
+        uint64_t &sumG,
+        uint64_t &sumB,
+        uint64_t &sumA) {
+    int x = xStart;
+    uint64_t locR = 0ULL, locG = 0ULL, locB = 0ULL, locA = 0ULL;
+#if defined(__aarch64__)
+    const uint8x16_t vBgR = vdupq_n_u8(bgR);
+    const uint8x16_t vBgG = vdupq_n_u8(bgG);
+    const uint8x16_t vBgB = vdupq_n_u8(bgB);
+    const uint8x16_t vBgA = vdupq_n_u8(bgA);
+    const uint8x16_t vTolRgb = vdupq_n_u8(2U);
+    const uint8x16_t vTolA = vdupq_n_u8(1U);
+    for (; x + 16 <= xEnd; x += 16) {
+        const uint8x16x4_t px = vld4q_u8(row + static_cast<size_t>(x) * 4U);
+        const uint8x16_t dR = vabdq_u8(px.val[0], vBgR);
+        const uint8x16_t dG = vabdq_u8(px.val[1], vBgG);
+        const uint8x16_t dB = vabdq_u8(px.val[2], vBgB);
+        const uint8x16_t dA = vabdq_u8(px.val[3], vBgA);
+        const uint8x16_t maxRgb = vmaxq_u8(vmaxq_u8(dR, dG), dB);
+        if (vmaxvq_u8(vcgtq_u8(maxRgb, vTolRgb)) != 0U ||
+            vmaxvq_u8(vcgtq_u8(dA, vTolA)) != 0U) {
+            return false;
+        }
+        locR += static_cast<uint64_t>(vaddlvq_u8(px.val[0]));
+        locG += static_cast<uint64_t>(vaddlvq_u8(px.val[1]));
+        locB += static_cast<uint64_t>(vaddlvq_u8(px.val[2]));
+        locA += static_cast<uint64_t>(vaddlvq_u8(px.val[3]));
+    }
+#endif
+    for (; x < xEnd; ++x) {
+        const uint8_t *p = row + static_cast<size_t>(x) * 4U;
+        if (std::abs(static_cast<int>(p[0]) - static_cast<int>(bgR)) > 2 ||
+            std::abs(static_cast<int>(p[1]) - static_cast<int>(bgG)) > 2 ||
+            std::abs(static_cast<int>(p[2]) - static_cast<int>(bgB)) > 2 ||
+            std::abs(static_cast<int>(p[3]) - static_cast<int>(bgA)) > 1) {
+            return false;
+        }
+        locR += p[0];
+        locG += p[1];
+        locB += p[2];
+        locA += p[3];
+    }
+    sumR += locR;
+    sumG += locG;
+    sumB += locB;
+    sumA += locA;
+    return true;
+}
+
+static inline bool colMatchesBgSolid(
+        const uint8_t *base,
+        uint32_t stride,
+        int x,
+        int yStart,
+        int yEnd,
+        uint8_t bgR,
+        uint8_t bgG,
+        uint8_t bgB,
+        uint8_t bgA,
+        uint64_t &sumR,
+        uint64_t &sumG,
+        uint64_t &sumB,
+        uint64_t &sumA) {
+    uint64_t locR = 0ULL, locG = 0ULL, locB = 0ULL, locA = 0ULL;
+    const size_t xOff = static_cast<size_t>(x) * 4U;
+    for (int y = yStart; y < yEnd; ++y) {
+        const uint8_t *p = base + static_cast<size_t>(y) * stride + xOff;
+        if (std::abs(static_cast<int>(p[0]) - static_cast<int>(bgR)) > 2 ||
+            std::abs(static_cast<int>(p[1]) - static_cast<int>(bgG)) > 2 ||
+            std::abs(static_cast<int>(p[2]) - static_cast<int>(bgB)) > 2 ||
+            std::abs(static_cast<int>(p[3]) - static_cast<int>(bgA)) > 1) {
+            return false;
+        }
+        locR += p[0];
+        locG += p[1];
+        locB += p[2];
+        locA += p[3];
+    }
+    sumR += locR;
+    sumG += locG;
+    sumB += locB;
+    sumA += locA;
+    return true;
+}
+
+int detectTightContentRoiLocked(
+        const LockedBitmap &src,
+        int minMarginPx,
+        int outRect[4],
+        uint8_t outBgRgba[4]) {
+    if (src.pixels == nullptr || src.width <= 0 || src.height <= 0 ||
+        outRect == nullptr || outBgRgba == nullptr) {
+        return 0;
+    }
+    const int w = src.width;
+    const int h = src.height;
+    const uint32_t stride = src.stride;
+    const uint8_t *base = src.pixels;
+    const uint8_t bgR = base[0];
+    const uint8_t bgG = base[1];
+    const uint8_t bgB = base[2];
+    const uint8_t bgA = base[3];
+
+    uint64_t sumR = 0ULL, sumG = 0ULL, sumB = 0ULL, sumA = 0ULL;
+    uint64_t bgPixels = 0ULL;
+
+    int top = 0;
+    while (top < h) {
+        const uint8_t *row = base + static_cast<size_t>(top) * stride;
+        if (!rowMatchesBgSolid(row, 0, w, bgR, bgG, bgB, bgA, sumR, sumG, sumB, sumA)) {
+            break;
+        }
+        bgPixels += static_cast<uint64_t>(w);
+        top++;
+    }
+    if (top >= h) {
+        const uint64_t denom = std::max<uint64_t>(1ULL, bgPixels);
+        outRect[0] = 0;
+        outRect[1] = 0;
+        outRect[2] = 0;
+        outRect[3] = 0;
+        outBgRgba[0] = static_cast<uint8_t>((sumR + denom / 2ULL) / denom);
+        outBgRgba[1] = static_cast<uint8_t>((sumG + denom / 2ULL) / denom);
+        outBgRgba[2] = static_cast<uint8_t>((sumB + denom / 2ULL) / denom);
+        outBgRgba[3] = static_cast<uint8_t>((sumA + denom / 2ULL) / denom);
+        return 2;
+    }
+
+    int bottom = h;
+    while (bottom > top) {
+        const uint8_t *row = base + static_cast<size_t>(bottom - 1) * stride;
+        if (!rowMatchesBgSolid(row, 0, w, bgR, bgG, bgB, bgA, sumR, sumG, sumB, sumA)) {
+            break;
+        }
+        bgPixels += static_cast<uint64_t>(w);
+        bottom--;
+    }
+
+    int left = 0;
+    while (left < w) {
+        if (!colMatchesBgSolid(base, stride, left, top, bottom, bgR, bgG, bgB, bgA, sumR, sumG, sumB, sumA)) {
+            break;
+        }
+        bgPixels += static_cast<uint64_t>(bottom - top);
+        left++;
+    }
+
+    int right = w;
+    while (right > left) {
+        if (!colMatchesBgSolid(base, stride, right - 1, top, bottom, bgR, bgG, bgB, bgA, sumR, sumG, sumB, sumA)) {
+            break;
+        }
+        bgPixels += static_cast<uint64_t>(bottom - top);
+        right--;
+    }
+
+    const int trimmedTop = top;
+    const int trimmedBottom = h - bottom;
+    const int trimmedLeft = left;
+    const int trimmedRight = w - right;
+    const int safeMin = std::max(8, minMarginPx);
+    if (trimmedTop < safeMin && trimmedBottom < safeMin &&
+        trimmedLeft < safeMin && trimmedRight < safeMin) {
+        return 0;
+    }
+
+    // Retain an 8px safety halo around content so anti-aliased edges and deep RF halos stay inside ROI.
+    constexpr int kSafetyPad = 8;
+    const int rx0 = (trimmedLeft >= safeMin) ? std::max(0, left - kSafetyPad) : 0;
+    const int ry0 = (trimmedTop >= safeMin) ? std::max(0, top - kSafetyPad) : 0;
+    const int rx1 = (trimmedRight >= safeMin) ? std::min(w, right + kSafetyPad) : w;
+    const int ry1 = (trimmedBottom >= safeMin) ? std::min(h, bottom + kSafetyPad) : h;
+    if (rx0 <= 0 && ry0 <= 0 && rx1 >= w && ry1 >= h) {
+        return 0;
+    }
+    if (rx1 <= rx0 || ry1 <= ry0) {
+        return 0;
+    }
+
+    const uint64_t denom = std::max<uint64_t>(1ULL, bgPixels);
+    outRect[0] = rx0;
+    outRect[1] = ry0;
+    outRect[2] = rx1;
+    outRect[3] = ry1;
+    outBgRgba[0] = static_cast<uint8_t>((sumR + denom / 2ULL) / denom);
+    outBgRgba[1] = static_cast<uint8_t>((sumG + denom / 2ULL) / denom);
+    outBgRgba[2] = static_cast<uint8_t>((sumB + denom / 2ULL) / denom);
+    outBgRgba[3] = static_cast<uint8_t>((sumA + denom / 2ULL) / denom);
+    return 1;
+}
+
+static inline void fillRgbaSpanFast(uint8_t *dst, int count, uint32_t packedRgba) {
+    if (count <= 0) return;
+    int i = 0;
+#if defined(__aarch64__)
+    const uint32x4_t vPx = vdupq_n_u32(packedRgba);
+    for (; i + 4 <= count; i += 4) {
+        vst1q_u32(reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(i) * 4U), vPx);
+    }
+#endif
+    for (; i < count; ++i) {
+        std::memcpy(dst + static_cast<size_t>(i) * 4U, &packedRgba, sizeof(uint32_t));
+    }
+}
+
+bool fillSolidMarginsLocked(
+        const LockedMutableBitmap &dst,
+        int roiOutX0,
+        int roiOutY0,
+        int roiOutX1,
+        int roiOutY1,
+        const uint8_t bgRgba[4]) {
+    if (dst.pixels == nullptr || dst.width <= 0 || dst.height <= 0 || bgRgba == nullptr) {
+        return false;
+    }
+    const int w = dst.width;
+    const int h = dst.height;
+    const uint32_t stride = dst.stride;
+    uint32_t packed = 0U;
+    std::memcpy(&packed, bgRgba, sizeof(uint32_t));
+
+    if (roiOutX0 >= roiOutX1 || roiOutY0 >= roiOutY1) {
+        for (int y = 0; y < h; ++y) {
+            fillRgbaSpanFast(dst.pixels + static_cast<size_t>(y) * stride, w, packed);
+        }
+        return true;
+    }
+    const int x0 = clampInt(roiOutX0, 0, w);
+    const int y0 = clampInt(roiOutY0, 0, h);
+    const int x1 = clampInt(roiOutX1, x0, w);
+    const int y1 = clampInt(roiOutY1, y0, h);
+
+    // Top band [0, y0)
+    for (int y = 0; y < y0; ++y) {
+        fillRgbaSpanFast(dst.pixels + static_cast<size_t>(y) * stride, w, packed);
+    }
+    // Bottom band [y1, h)
+    for (int y = y1; y < h; ++y) {
+        fillRgbaSpanFast(dst.pixels + static_cast<size_t>(y) * stride, w, packed);
+    }
+    // Left & right bands in [y0, y1)
+    const int rightW = w - x1;
+    if (x0 > 0 || rightW > 0) {
+        for (int y = y0; y < y1; ++y) {
+            uint8_t *row = dst.pixels + static_cast<size_t>(y) * stride;
+            if (x0 > 0) {
+                fillRgbaSpanFast(row, x0, packed);
+            }
+            if (rightW > 0) {
+                fillRgbaSpanFast(row + static_cast<size_t>(x1) * 4U, rightW, packed);
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace sr_tile
+
+extern "C" {
+
+JNIEXPORT jint JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeDetectTightContentRoi(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jint minMarginPx,
+        jintArray outRectAndBg) {
+    if (!srcBitmap || !outRectAndBg || env->GetArrayLength(outRectAndBg) < 8) {
+        return 0;
+    }
+    AndroidBitmapInfo srcInfo{};
+    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        srcInfo.width == 0 || srcInfo.height == 0 || srcInfo.stride < srcInfo.width * 4U) {
+        return 0;
+    }
+    void *srcPixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        srcPixels == nullptr) {
+        return 0;
+    }
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
+    const sr_tile::LockedBitmap srcLocked{
+            static_cast<const uint8_t *>(srcPixels),
+            static_cast<int>(srcInfo.width),
+            static_cast<int>(srcInfo.height),
+            srcInfo.stride};
+    int rect[4] = {0, 0, 0, 0};
+    uint8_t bg[4] = {0, 0, 0, 255};
+    const int res = sr_tile::detectTightContentRoiLocked(srcLocked, minMarginPx, rect, bg);
+    srcGuard.unlock();
+    if (res > 0) {
+        const jint packed[8] = {
+                rect[0], rect[1], rect[2], rect[3],
+                static_cast<jint>(bg[0]), static_cast<jint>(bg[1]),
+                static_cast<jint>(bg[2]), static_cast<jint>(bg[3])};
+        env->SetIntArrayRegion(outRectAndBg, 0, 8, packed);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 0;
+        }
+    }
+    return res;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeFillSolidMargins(
+        JNIEnv *env,
+        jclass,
+        jobject dstBitmap,
+        jint roiOutX0,
+        jint roiOutY0,
+        jint roiOutX1,
+        jint roiOutY1,
+        jint bgR,
+        jint bgG,
+        jint bgB,
+        jint bgA) {
+    if (!dstBitmap) {
+        return JNI_FALSE;
+    }
+    AndroidBitmapInfo dstInfo{};
+    if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        dstInfo.width == 0 || dstInfo.height == 0 || dstInfo.stride < dstInfo.width * 4U) {
+        return JNI_FALSE;
+    }
+    void *dstPixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        dstPixels == nullptr) {
+        return JNI_FALSE;
+    }
+    ScopedBitmapUnlock dstGuard(env, dstBitmap);
+    const sr_tile::LockedMutableBitmap dstLocked{
+            static_cast<uint8_t *>(dstPixels),
+            static_cast<int>(dstInfo.width),
+            static_cast<int>(dstInfo.height),
+            dstInfo.stride};
+    const uint8_t bg[4] = {
+            static_cast<uint8_t>(clampInt(bgR, 0, 255)),
+            static_cast<uint8_t>(clampInt(bgG, 0, 255)),
+            static_cast<uint8_t>(clampInt(bgB, 0, 255)),
+            static_cast<uint8_t>(clampInt(bgA, 0, 255))};
+    const bool ok = sr_tile::fillSolidMarginsLocked(
+            dstLocked, roiOutX0, roiOutY0, roiOutX1, roiOutY1, bg);
+    dstGuard.unlock();
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeIsBitmapMonochrome(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jint maxChromaDiff) {
+    if (!srcBitmap) {
+        return JNI_FALSE;
+    }
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, srcBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width == 0 || info.height == 0 || info.stride < info.width * 4U) {
+        return JNI_FALSE;
+    }
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return JNI_FALSE;
+    }
+    ScopedBitmapUnlock guard(env, srcBitmap);
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    const uint32_t stride = info.stride;
+    const auto *base = static_cast<const uint8_t *>(pixels);
+    const int thr = clampInt(maxChromaDiff, 0, 255);
+    const int64_t totalPx = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+    const int64_t maxOutliers = std::max<int64_t>(0, totalPx / 2000LL);
+    int64_t outliers = 0;
+#if SR_USE_NEON
+    const uint8x16_t vThr = vdupq_n_u8(static_cast<uint8_t>(thr));
+#endif
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *row = base + static_cast<size_t>(y) * stride;
+        int x = 0;
+#if SR_USE_NEON
+        for (; x + 16 <= w; x += 16) {
+            const uint8x16x4_t rgba = vld4q_u8(row + static_cast<size_t>(x) * 4U);
+            const uint8x16_t dRG = vabdq_u8(rgba.val[0], rgba.val[1]);
+            const uint8x16_t dGB = vabdq_u8(rgba.val[1], rgba.val[2]);
+            const uint8x16_t dRB = vabdq_u8(rgba.val[0], rgba.val[2]);
+            const uint8x16_t dMax = vmaxq_u8(vmaxq_u8(dRG, dGB), dRB);
+            const uint8x16_t gt = vcgtq_u8(dMax, vThr);
+            if (vmaxvq_u8(gt) != 0U) {
+                const uint8x16_t ones = vandq_u8(gt, vdupq_n_u8(1U));
+                outliers += static_cast<int64_t>(vaddvq_u8(ones));
+                if (outliers > maxOutliers) {
+                    guard.unlock();
+                    return JNI_FALSE;
+                }
+            }
+        }
+#endif
+        for (; x < w; ++x) {
+            const uint8_t *p = row + static_cast<size_t>(x) * 4U;
+            const int drg = std::abs(static_cast<int>(p[0]) - static_cast<int>(p[1]));
+            const int dgb = std::abs(static_cast<int>(p[1]) - static_cast<int>(p[2]));
+            const int drb = std::abs(static_cast<int>(p[0]) - static_cast<int>(p[2]));
+            if (drg > thr || dgb > thr || drb > thr) {
+                ++outliers;
+                if (outliers > maxOutliers) {
+                    guard.unlock();
+                    return JNI_FALSE;
+                }
+            }
+        }
+    }
+    guard.unlock();
+    return JNI_TRUE;
+}
+
+}  // extern "C"

@@ -58,9 +58,9 @@ class EnhanceModelRegistryTest {
         )
 
         val models = registry.getAllModels()
-        assertEquals(12, models.size)
+        assertEquals(18, models.size)
         val families = registry.getModelFamilies()
-        assertEquals(7, families.size)
+        assertEquals(8, families.size)
         assertEquals(
             listOf(
                 "animevideo_v3",
@@ -70,6 +70,7 @@ class EnhanceModelRegistryTest {
                 "animejanai_compact",
                 "animejanai_ultracompact",
                 "animejanai_suc",
+                "ehsr_v4",
             ),
             families.map { it.id },
         )
@@ -87,6 +88,12 @@ class EnhanceModelRegistryTest {
             "animejanai_compact_x2" to (2 to 256),
             "animejanai_hd_v3_ultracompact_x2" to (2 to 256),
             "animejanai_hd_v3_suc_x2" to (2 to 256),
+            "ehsr_v4_rgb_x2" to (2 to 384),
+            "ehsr_v4_rgb_x3" to (3 to 256),
+            "ehsr_v4_rgb_x4" to (4 to 256),
+            "ehsr_v4_luma_x2" to (2 to 384),
+            "ehsr_v4_luma_x3" to (3 to 256),
+            "ehsr_v4_luma_x4" to (4 to 256),
         )
         assertEquals(expectedSpecs.keys, models.map { it.id }.toSet())
 
@@ -102,6 +109,13 @@ class EnhanceModelRegistryTest {
             assertTrue(unpacked.isFile)
             assertEquals(spec.sizeBytes, unpacked.length())
             assertEquals(spec.sha256.lowercase(), EnhanceModelRegistry.computeSha256(unpacked).lowercase())
+        }
+        for (sc in 2..4) {
+            val rgb = registry.findModel("ehsr_v4_rgb_x$sc")
+            assertNotNull(rgb)
+            val luma = registry.findMonochromeCompanion(rgb!!)
+            assertNotNull(luma)
+            assertEquals("ehsr_v4_luma_x$sc", luma!!.id)
         }
     }
 
@@ -412,6 +426,115 @@ class EnhanceModelRegistryTest {
         assertFalse(File(cacheDir, "${k1}_ctx.onnx").exists())
         assertFalse(File(cacheDir, "${k1}_ctx_qnn.bin").exists())
         assertTrue(File(cacheDir, "${k2}_ctx.onnx").isFile)
+    }
+
+    @Test
+    fun tensorContractAccepts1ChannelNhwcUint8LumaAndRejectsMismatchedChannels() {
+        val validLuma2x = EnhanceModelRegistry.validateTensorContract(
+            ParsedModelHeader(
+                inputCount = 1,
+                outputCount = 1,
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsUint8 = true,
+                outputIsUint8 = true,
+                inputShape = longArrayOf(1L, 384L, 384L, 1L),
+                outputShape = longArrayOf(1L, 768L, 768L, 1L),
+            )
+        )
+        assertTrue(validLuma2x is ModelValidationResult.Valid)
+        assertEquals(384, (validLuma2x as ModelValidationResult.Valid).tileSize)
+        assertEquals(2, validLuma2x.scale)
+
+        val validLuma4x = EnhanceModelRegistry.validateTensorContract(
+            ParsedModelHeader(
+                inputCount = 1,
+                outputCount = 1,
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsUint8 = true,
+                outputIsUint8 = true,
+                inputShape = longArrayOf(1L, 256L, 256L, 1L),
+                outputShape = longArrayOf(1L, 1024L, 1024L, 1L),
+            )
+        )
+        assertTrue(validLuma4x is ModelValidationResult.Valid)
+        assertEquals(256, (validLuma4x as ModelValidationResult.Valid).tileSize)
+        assertEquals(4, validLuma4x.scale)
+
+        val mismatchedCh = EnhanceModelRegistry.validateTensorContract(
+            ParsedModelHeader(
+                inputCount = 1,
+                outputCount = 1,
+                inputIsFloat = false,
+                outputIsFloat = false,
+                inputIsUint8 = true,
+                outputIsUint8 = true,
+                inputShape = longArrayOf(1L, 384L, 384L, 1L),
+                outputShape = longArrayOf(1L, 768L, 768L, 3L),
+            )
+        )
+        assertTrue(mismatchedCh is ModelValidationResult.Invalid)
+
+        assertEquals(1, NativeTileBridge.channelsPerPixel(NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8_LUMA))
+        assertEquals(1, NativeTileBridge.bytesPerChannel(NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8_LUMA))
+        assertTrue(NativeTileBridge.isNhwcFormat(NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8_LUMA))
+        assertEquals(3, NativeTileBridge.channelsPerPixel(NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8))
+    }
+
+    @Test
+    fun internalMonochromeCompanionsAreHiddenFromUserFamiliesButResolvedByRgbSpec() {
+        val manifestJson = """
+            {
+              "schemaVersion": 2,
+              "models": [
+                {
+                  "id": "ehsr_v4_rgb_x2",
+                  "familyId": "ehsr_v4",
+                  "familyName": "EhSR Turbo v4",
+                  "familyNameZh": "EhSR 极速 v4",
+                  "recommendedFor": "both",
+                  "displayName": "EhSR Turbo v4 (2x)",
+                  "displayNameZh": "EhSR 极速 v4 (2×)",
+                  "assetPath": "enhance_models/ehsr_v4_rgb_x2.onnx",
+                  "scale": 2,
+                  "tileSize": 384,
+                  "overlap": 16
+                },
+                {
+                  "id": "ehsr_v4_luma_x2",
+                  "familyId": "ehsr_v4_luma",
+                  "familyName": "EhSR Turbo v4 Luma",
+                  "familyNameZh": "EhSR 极速 v4 灰度",
+                  "recommendedFor": "internal_luma",
+                  "displayName": "EhSR Turbo v4 Luma (2x)",
+                  "displayNameZh": "EhSR 极速 v4 灰度 (2×)",
+                  "assetPath": "enhance_models/ehsr_v4_luma_x2.onnx",
+                  "scale": 2,
+                  "tileSize": 384,
+                  "overlap": 16
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val sandbox = tempFolder.newFolder("registry_luma_companion")
+        val registry = EnhanceModelRegistry(
+            builtinDir = File(sandbox, "builtin"),
+            customDir = File(sandbox, "custom"),
+            epCacheDir = File(sandbox, "cache"),
+            assetOpener = { ByteArrayInputStream(manifestJson.toByteArray()) },
+            headerInspector = { valid2xHeader() },
+        )
+        val families = registry.getModelFamilies()
+        assertEquals(listOf("ehsr_v4"), families.map { it.id })
+        val rgbSpec = registry.findModel("ehsr_v4_rgb_x2")
+        assertNotNull(rgbSpec)
+        val lumaSpec = registry.findMonochromeCompanion(rgbSpec!!)
+        assertNotNull(lumaSpec)
+        assertEquals("ehsr_v4_luma_x2", lumaSpec!!.id)
+        assertTrue(lumaSpec.isInternalMonochromeCompanion)
+        assertEquals(null, registry.findMonochromeCompanion(lumaSpec))
     }
 
     private fun valid2xHeader(tileSize: Int = 256): ParsedModelHeader = validHeader(tileSize, 2)

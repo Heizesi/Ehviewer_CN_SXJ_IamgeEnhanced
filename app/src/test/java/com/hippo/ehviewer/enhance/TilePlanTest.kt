@@ -105,6 +105,62 @@ class TilePlanTest {
         }
     }
 
+    @Test
+    fun outerBordersAlignAtZeroWithoutOuterPaddingWasteAndRoiPlanCoversExactSubRect() {
+        // Border-aligned 480x480 with T=256, O=16, S=224 now fits in 2x2=4 tiles (vs 3x3=9 prior!)
+        val p480 = TilePlan.create(480, 480, tileSize = 256, overlapIn = 16, scale = 2)
+        assertEquals(4, p480.tileCount)
+        assertEquals(0, p480.tiles[0].srcX)
+        assertEquals(0, p480.tiles[0].srcY)
+        assertEquals(0, p480.tiles[0].validX0)
+        assertEquals(0, p480.tiles[0].validY0)
+        verifyPlanGeometryAndDualStripBlend(p480)
+
+        // Tight Content-ROI plan on bordered 1200x1700 manga page with 120px margins -> ROI 960x1460
+        val fullPlan = TilePlan.create(1200, 1700, tileSize = 256, overlapIn = 16, scale = 2)
+        val roiPlan = TilePlan.createForRoi(
+            inputWidth = 1200,
+            inputHeight = 1700,
+            roiX = 120,
+            roiY = 120,
+            roiW = 960,
+            roiH = 1460,
+            tileSize = 256,
+            overlapIn = 16,
+            scale = 2,
+        )
+        assertTrue(
+            "ROI plan (${roiPlan.tileCount}) must strictly reduce tiles vs full (${fullPlan.tileCount})",
+            roiPlan.tileCount < fullPlan.tileCount,
+        )
+        // Verify every pixel inside [240..2160) x [240..3160) is written exactly once with sum-to-1 weight
+        val outW = roiPlan.outputWidth
+        val outH = roiPlan.outputHeight
+        val rx0 = 120 * 2
+        val ry0 = 120 * 2
+        val rx1 = (120 + 960) * 2
+        val ry1 = (120 + 1460) * 2
+        val writeCounts = IntArray(outW * outH)
+        for (step in roiPlan.tiles) {
+            val emitW = if (step.keepRightOverlap) step.validW - roiPlan.overlapOut else step.validW
+            val emitH = if (step.keepBottomOverlap) step.validH - roiPlan.overlapOut else step.validH
+            for (r in 0 until emitH) {
+                val gy = step.dstY + r
+                for (xLocal in 0 until emitW) {
+                    val gx = step.dstX + xLocal
+                    writeCounts[gy * outW + gx]++
+                }
+            }
+        }
+        for (y in 0 until outH) {
+            for (x in 0 until outW) {
+                val inside = x in rx0 until rx1 && y in ry0 until ry1
+                val expected = if (inside) 1 else 0
+                assertEquals("Unexpected write count at ($x,$y)", expected, writeCounts[y * outW + x])
+            }
+        }
+    }
+
     /**
      * Simulates the exact C++ dual-strip FP32 blending algorithm (`colOverlap` + `rowStrip`)
      * on two signals:

@@ -103,6 +103,15 @@ class ImageEnhanceManager internal constructor(
     private var thermalThrottleUntilMs: Long = 0L
 
     @Volatile
+    private var lastThermalPollMs: Long = 0L
+
+    @Volatile
+    private var cachedThermalStatus: Int = PowerManager.THERMAL_STATUS_NONE
+
+    @Volatile
+    private var cachedThermalHeadroom: Float = Float.NaN
+
+    @Volatile
     private var config: EnhanceConfig = EnhanceConfig().normalized()
     private val idleReleaseRunnable = Runnable {
         if (activeProviderCount.get() <= 0) {
@@ -654,20 +663,10 @@ class ImageEnhanceManager internal constructor(
         }
     }
 
-    fun resolveOfflinePerfMode(): String {
+    fun resolveOfflinePerfMode(remainingPagesHint: Int = 0): String {
         val configured = config.perfMode
         if (configured == EnhanceConfig.PERF_MODE_BALANCED) {
             return EnhanceConfig.PERF_MODE_BALANCED
-        }
-        val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
-            } catch (_: Throwable) {
-                PowerManager.THERMAL_STATUS_NONE
-            }
-        } else {
-            PowerManager.THERMAL_STATUS_NONE
         }
         val nowMs = try {
             val v = SystemClock.elapsedRealtime()
@@ -675,10 +674,35 @@ class ImageEnhanceManager internal constructor(
         } catch (_: Throwable) {
             System.currentTimeMillis()
         }
-        return resolveOfflinePerfModeForThermal(thermalStatus, nowMs)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            (lastThermalPollMs == 0L || nowMs - lastThermalPollMs >= THERMAL_POLL_INTERVAL_MS)
+        ) {
+            try {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    cachedThermalStatus = pm.currentThermalStatus
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        cachedThermalHeadroom = pm.getThermalHeadroom(10)
+                    }
+                    lastThermalPollMs = nowMs
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return resolveOfflinePerfModeForThermal(
+            thermalStatus = cachedThermalStatus,
+            nowMs = nowMs,
+            thermalHeadroom = cachedThermalHeadroom,
+            remainingPagesHint = remainingPagesHint,
+        )
     }
 
-    internal fun resolveOfflinePerfModeForThermal(thermalStatus: Int, nowMs: Long): String {
+    internal fun resolveOfflinePerfModeForThermal(
+        thermalStatus: Int,
+        nowMs: Long,
+        thermalHeadroom: Float = Float.NaN,
+        remainingPagesHint: Int = 0,
+    ): String {
         if (config.perfMode == EnhanceConfig.PERF_MODE_BALANCED) {
             return EnhanceConfig.PERF_MODE_BALANCED
         }
@@ -694,13 +718,22 @@ class ImageEnhanceManager internal constructor(
                 return EnhanceConfig.PERF_MODE_BALANCED
             }
         }
-        return if (hasActiveReader()) {
-            EnhanceConfig.PERF_MODE_BALANCED
-        } else {
-            EnhanceConfig.PERF_MODE_BURST
+        if (hasActiveReader()) {
+            return EnhanceConfig.PERF_MODE_BALANCED
         }
+        // Keep full Burst throughput while the SoC is genuinely cool; proactively transition to
+        // SustainedHigh (TURBO corner + zero CPU RPC spin) as soon as real skin thermals warm up
+        // (LIGHT or headroom >= 0.78), or on long batches when headroom sensors are unavailable.
+        val hasHeadroom = !thermalHeadroom.isNaN()
+        val headroomWarm = hasHeadroom && thermalHeadroom >= 0.78f
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT ||
+            headroomWarm ||
+            (!hasHeadroom && remainingPagesHint > SUSTAINED_BATCH_PAGE_THRESHOLD)
+        ) {
+            return EnhanceConfig.PERF_MODE_SUSTAINED_HIGH
+        }
+        return EnhanceConfig.PERF_MODE_BURST
     }
-
     /**
      * Offline animated upscale that ignores the global `enabled` toggle.
      */
@@ -949,9 +982,9 @@ class ImageEnhanceManager internal constructor(
 
     companion object {
         private const val THERMAL_RECOVERY_COOLDOWN_MS = 60_000L
+        private const val THERMAL_POLL_INTERVAL_MS = 2_000L
         private const val IDLE_RELEASE_DELAY_MS = 60_000L
-
-        @Volatile
+        internal const val SUSTAINED_BATCH_PAGE_THRESHOLD = 64
         private var instance: ImageEnhanceManager? = null
 
         @JvmStatic

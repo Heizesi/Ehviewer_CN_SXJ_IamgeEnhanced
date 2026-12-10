@@ -72,13 +72,18 @@ constexpr uint32_t kQnnTensorMemHandle = 1U;
 constexpr uint32_t kQnnMemTypeIon = 1U;
 constexpr uint32_t kQnnMemTypeDmaBuf = 3U;
 
+constexpr uint32_t kQnnCtxCfgCustom = 0U;
 constexpr uint32_t kQnnCtxCfgPriority = 1U;
+constexpr uint32_t kQnnCtxCfgAsyncQueueDepth = 4U;
+constexpr uint32_t kQnnCtxCfgPersistentBinary = 7U;
 constexpr uint32_t kQnnPriorityHigh = 200U;
+
+constexpr uint32_t kQnnHtpCtxCfgInitAcceleration = 8U;
+constexpr uint32_t kQnnHtpCtxCfgUseExtendedUdma = 11U;
 
 // rpcmem constants (libcdsprpc.so)
 constexpr int kRpcmemHeapIdSystem = 25;
 constexpr uint32_t kRpcmemFlagCached = 1U;
-
 struct QnnVersion {
     uint32_t major;
     uint32_t minor;
@@ -186,14 +191,40 @@ struct QnnMemDescriptor {
     };
 };
 
+struct QnnContextAsyncExecutionQueueDepth {
+    uint32_t type;   // 0 = QNN_CONTEXT_ASYNC_EXECUTION_QUEUE_DEPTH_TYPE_NUMERIC
+    uint32_t depth;
+};
+
 struct QnnContextConfig {
     uint32_t option;
     union {
         void *customConfig;
         uint32_t priority;
+        QnnContextAsyncExecutionQueueDepth asyncExeQueueDepth;
         uint64_t u64;
+        uint8_t isPersistentBinary;
+        alignas(8) uint8_t raw[32];
     };
 };
+static_assert(alignof(QnnContextConfig) == 8, "QnnContextConfig alignment mismatch");
+static_assert(offsetof(QnnContextConfig, customConfig) == 8, "QnnContextConfig union offset mismatch");
+
+struct QnnHtpContextCustomConfig {
+    uint32_t option;
+    union {
+        bool initAcceleration;
+        bool useExtendedUdma;
+        uint64_t u64;
+        alignas(8) uint8_t raw[32];
+    };
+};
+static_assert(offsetof(QnnHtpContextCustomConfig, u64) == 8, "QnnHtpContextCustomConfig union offset mismatch");
+
+struct QnnNotifyStatus {
+    QnnErrorHandle error;
+};
+using QnnNotifyFn = void (*)(void *notifyParam, QnnNotifyStatus notifyStatus);
 
 struct QnnInterfaceVtable {
     void *propertyHasCapability;
@@ -234,8 +265,16 @@ struct QnnInterfaceVtable {
             uint32_t,
             QnnProfileHandle,
             QnnSignalHandle);
-    void *graphExecuteAsync;
-
+    QnnErrorHandle (*graphExecuteAsync)(
+            QnnGraphHandle,
+            const QnnTensor *,
+            uint32_t,
+            QnnTensor *,
+            uint32_t,
+            QnnProfileHandle,
+            QnnSignalHandle,
+            QnnNotifyFn,
+            void *);
     void *tensorCreateContextTensor;
     void *tensorCreateGraphTensor;
 
@@ -460,8 +499,15 @@ using RpcmemFreeFn = void (*)(void *po);
 enum class HtpPerfProfile : int {
     Idle = 0,
     Balanced = 1,
-    Burst = 2,
+    SustainedHigh = 2,
+    Burst = 3,
 };
+
+static inline HtpPerfProfile decodeJniPerfProfile(jint profileInt) {
+    if (profileInt == 0) return HtpPerfProfile::Balanced;
+    if (profileInt == 2) return HtpPerfProfile::SustainedHigh;
+    return HtpPerfProfile::Burst;
+}
 
 class NpuPipeWorker {
 public:
@@ -481,7 +527,6 @@ public:
         void *perfCtx = nullptr;
         HtpPerfProfile perfProfile = HtpPerfProfile::Idle;
     };
-
     NpuPipeWorker() {
         worker_ = std::thread([this]() { runLoop(); });
     }
@@ -825,6 +870,23 @@ private:
             rpcLat.u32 = 100U;
             rpcPol.u32 = 9999U;
             hmxTo.u32 = 100000U;
+        } else if (profile == HtpPerfProfile::SustainedHigh) {
+            // Offline long-batch thermal sweet-spot: TURBO corner (0x80) with zero CPU busy-spin
+            // polling (rpcPol=0 saves ~30% SoC energy per POMACS'26 / MLSys'26 CORE) so 100-1000+
+            // page batches sustain high throughput without tripping THERMAL_STATUS_MODERATE.
+            dcvs.dcvsV3.dcvsEnable = 0U;
+            dcvs.dcvsV3.powerMode = 0x10U;  // PERFORMANCE_MODE
+            dcvs.dcvsV3.sleepLatency = 100U;
+            dcvs.dcvsV3.sleepDisable = 1U;
+            dcvs.dcvsV3.busMin = 0x80U;     // TURBO
+            dcvs.dcvsV3.busTarget = 0x80U;
+            dcvs.dcvsV3.busMax = 0x90U;     // TURBO_PLUS headroom
+            dcvs.dcvsV3.coreMin = 0x80U;    // TURBO
+            dcvs.dcvsV3.coreTarget = 0x80U;
+            dcvs.dcvsV3.coreMax = 0x90U;
+            rpcLat.u32 = 100U;
+            rpcPol.u32 = 0U;
+            hmxTo.u32 = 50000U;
         } else if (profile == HtpPerfProfile::Balanced) {
             dcvs.dcvsV3.dcvsEnable = 1U;
             dcvs.dcvsV3.powerMode = 0x1U;   // ADJUST_UP_DOWN
@@ -862,7 +924,7 @@ private:
             perfInfra_.setPowerConfig(powerConfigId_, minCfgs);
         }
 
-        // Vote HMX_V2 max corner on Burst, and ALWAYS restore hmxPickDefault=1 on Balanced/Idle!
+        // Vote HMX_V2 max corner on Burst, and restore hmxPickDefault=1 on SustainedHigh/Balanced/Idle.
         if (hmxV2Supported_) {
             HtpPowerConfig hmxV2{};
             hmxV2.option = 5U;  // HMX_V2
@@ -911,26 +973,29 @@ struct ScopedHtpPerfExecution {
     QnnHtpRuntime &rt;
     std::unique_lock<std::mutex> execLock;
 
-    ScopedHtpPerfExecution(QnnHtpRuntime &runtime, bool burst)
+    ScopedHtpPerfExecution(QnnHtpRuntime &runtime, HtpPerfProfile profile)
             : rt(runtime), execLock(runtime.execMutex()) {
-        rt.applyPerfProfileOnWorker(burst ? HtpPerfProfile::Burst : HtpPerfProfile::Balanced);
+        rt.applyPerfProfileOnWorker(profile);
     }
 
     ~ScopedHtpPerfExecution() {
-        // Defer Burst->Idle drop by 400ms so consecutive pages/preloads/animated frames avoid
+        // Defer active->Idle drop by 400ms so consecutive pages/preloads/animated frames avoid
         // per-page FastRPC DCVS thrashing while idle reading still drops cleanly to Idle DCVS.
         rt.scheduleDebouncedIdleLocked();
     }
 };
 
 // ---------------------------------------------------------------------------
-// Per-model Direct QNN HTP Session with double-buffered ION shared memory
+// Per-model Direct QNN HTP Session with 2-slot rpcmem ION zero-copy ring,
+// persistent binary mapping, and HTP init acceleration.
 // ---------------------------------------------------------------------------
 struct NativeQnnSession {
     static constexpr int kSlotCount = 2;
 
     QnnContextHandle context = nullptr;
     QnnGraphHandle graph = nullptr;
+    // Retained when QNN_CONTEXT_CONFIG_PERSISTENT_BINARY succeeds (freed AFTER contextFree).
+    std::vector<uint8_t> persistentBinData;
 
     std::string graphName;
     std::string inName;
@@ -948,6 +1013,9 @@ struct NativeQnnSession {
     size_t outBytes = 0U;
 
     bool ionZeroCopy = false;
+    bool persistentBinaryUsed = false;
+    bool initAccelUsed = false;
+
     void *inPtr[kSlotCount] = {nullptr, nullptr};
     void *outPtr[kSlotCount] = {nullptr, nullptr};
     QnnMemHandle inMemHandle[kSlotCount] = {nullptr, nullptr};
@@ -992,6 +1060,7 @@ struct NativeQnnSession {
                 }
             }
         }
+        // persistentBinData released automatically AFTER contextFree above.
     }
 };
 
@@ -1030,9 +1099,14 @@ static bool mapQnnTensorToBufferFormat(const TensorMetaView &meta, bool &outIsNh
     if (meta.rank != 4U || meta.dims == nullptr || meta.dims[0] != 1U) {
         return false;
     }
+    bool isLuma = false;
     if (meta.dims[3] == 3U && meta.dims[1] == meta.dims[2] && meta.dims[1] >= 32U) {
         outIsNhwc = true;
         outSpatial = static_cast<int>(meta.dims[1]);
+    } else if (meta.dims[3] == 1U && meta.dims[1] == meta.dims[2] && meta.dims[1] >= 32U) {
+        outIsNhwc = true;
+        outSpatial = static_cast<int>(meta.dims[1]);
+        isLuma = true;
     } else if (meta.dims[1] == 3U && meta.dims[2] == meta.dims[3] && meta.dims[2] >= 32U) {
         outIsNhwc = false;
         outSpatial = static_cast<int>(meta.dims[2]);
@@ -1052,12 +1126,23 @@ static bool mapQnnTensorToBufferFormat(const TensorMetaView &meta, bool &outIsNh
                  meta.qp.scaleOffsetEncoding.offset);
             return false;
         }
-        outFmt = outIsNhwc ? sr_tile::kBufFmtNhwcUint8 : sr_tile::kBufFmtNchwUint8;
+        if (isLuma) {
+            outFmt = sr_tile::kBufFmtNhwcUint8Luma;
+        } else {
+            outFmt = outIsNhwc ? sr_tile::kBufFmtNhwcUint8 : sr_tile::kBufFmtNchwUint8;
+        }
         return true;
     }
     if (meta.dataType == kQnnDtUint8) {
-        outFmt = outIsNhwc ? sr_tile::kBufFmtNhwcUint8 : sr_tile::kBufFmtNchwUint8;
+        if (isLuma) {
+            outFmt = sr_tile::kBufFmtNhwcUint8Luma;
+        } else {
+            outFmt = outIsNhwc ? sr_tile::kBufFmtNhwcUint8 : sr_tile::kBufFmtNchwUint8;
+        }
         return true;
+    }
+    if (isLuma) {
+        return false;
     }
     if (meta.dataType == kQnnDtFloat16) {
         outFmt = outIsNhwc ? sr_tile::kBufFmtNhwcFp16 : sr_tile::kBufFmtNchwFp16;
@@ -1216,9 +1301,10 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeOpenSession(
         jstring htpPathObj,
         jstring sysPathObj,
         jstring ctxBinPathObj,
-        jboolean burstMode,
+        jint perfProfileInt,
         jintArray outMeta) {
-    if (!htpPathObj || !sysPathObj || !ctxBinPathObj || !outMeta || env->GetArrayLength(outMeta) < 5) {
+    (void)perfProfileInt;
+    if (!htpPathObj || !sysPathObj || !ctxBinPathObj || !outMeta || env->GetArrayLength(outMeta) < 6) {
         return 0;
     }
     const std::string htpPath = jstringToStdString(env, htpPathObj);
@@ -1367,9 +1453,11 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeOpenSession(
     sess->rawTileOutSize = tileOutSize;
     sess->inputBufferFormat = inFmt;
     sess->outputBufferFormat = outFmt;
-    sess->inBytes = static_cast<size_t>(tileSize) * static_cast<size_t>(tileSize) * 3U *
+    sess->inBytes = static_cast<size_t>(tileSize) * static_cast<size_t>(tileSize) *
+                    sr_tile::bufferFormatChannels(inFmt) *
                     sr_tile::bufferFormatElemBytes(inFmt);
-    sess->outBytes = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize) * 3U *
+    sess->outBytes = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize) *
+                     sr_tile::bufferFormatChannels(outFmt) *
                      sr_tile::bufferFormatElemBytes(outFmt);
 
     for (int s = 0; s < NativeQnnSession::kSlotCount; ++s) {
@@ -1377,26 +1465,61 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeOpenSession(
         initOwnedTensorCopy(sess->outTensor[s], gOuts[0], sess->outName, sess->outDims);
     }
 
-    // Create QNN context from binary with HIGH priority
+    // Create QNN context from binary with graceful fallback ladder:
+    //   Priority=HIGH + PersistentBinary + InitAcceleration (cuts warm open to ~10-21ms on SM8750).
     const QnnInterface *qi = rt.qi();
     QnnContextConfig cfgPrio{};
     cfgPrio.option = kQnnCtxCfgPriority;
     cfgPrio.priority = kQnnPriorityHigh;
-    const QnnContextConfig *ctxCfgs[] = {&cfgPrio, nullptr};
 
-    QnnErrorHandle err = qi->v.contextCreateFromBinary(
-            rt.backend(), rt.device(), ctxCfgs, binData.data(), binData.size(), &sess->context, nullptr);
-    if (err != kQnnSuccess || !sess->context) {
-        // Retry without custom priority config in case driver restricts priority option
+    QnnContextConfig cfgPersist{};
+    cfgPersist.option = kQnnCtxCfgPersistentBinary;
+    cfgPersist.isPersistentBinary = 1U;
+
+    QnnHtpContextCustomConfig htpInitAccel{};
+    htpInitAccel.option = kQnnHtpCtxCfgInitAcceleration;
+    htpInitAccel.initAcceleration = true;
+    QnnContextConfig cfgInitAccel{};
+    cfgInitAccel.option = kQnnCtxCfgCustom;
+    cfgInitAccel.customConfig = &htpInitAccel;
+
+    // Pin binData in session BEFORE passing persistentBinary pointer so pointer stays valid.
+    sess->persistentBinData = std::move(binData);
+    const void *binPtr = sess->persistentBinData.data();
+    const size_t binSize = sess->persistentBinData.size();
+
+    QnnErrorHandle err = kQnnErrCommonNotSupported;
+    const QnnContextConfig *cfgsFull[] = {&cfgPrio, &cfgPersist, &cfgInitAccel, nullptr};
+    err = qi->v.contextCreateFromBinary(
+            rt.backend(), rt.device(), cfgsFull, binPtr, binSize, &sess->context, nullptr);
+    if (err == kQnnSuccess && sess->context) {
+        sess->persistentBinaryUsed = true;
+        sess->initAccelUsed = true;
+    } else {
+        const QnnContextConfig *cfgsPersist[] = {&cfgPrio, &cfgPersist, nullptr};
         err = qi->v.contextCreateFromBinary(
-                rt.backend(), rt.device(), nullptr, binData.data(), binData.size(), &sess->context, nullptr);
+                rt.backend(), rt.device(), cfgsPersist, binPtr, binSize, &sess->context, nullptr);
+        if (err == kQnnSuccess && sess->context) {
+            sess->persistentBinaryUsed = true;
+        }
+    }
+    if (err != kQnnSuccess || !sess->context) {
+        const QnnContextConfig *cfgsPrioOnly[] = {&cfgPrio, nullptr};
+        err = qi->v.contextCreateFromBinary(
+                rt.backend(), rt.device(), cfgsPrioOnly, binPtr, binSize, &sess->context, nullptr);
+    }
+    if (err != kQnnSuccess || !sess->context) {
+        err = qi->v.contextCreateFromBinary(
+                rt.backend(), rt.device(), nullptr, binPtr, binSize, &sess->context, nullptr);
     }
     if (err != kQnnSuccess || !sess->context) {
         LOGW("nativeOpenSession: contextCreateFromBinary failed err=%llu",
              static_cast<unsigned long long>(err));
         return 0;
     }
-
+    if (!sess->persistentBinaryUsed) {
+        std::vector<uint8_t>().swap(sess->persistentBinData);
+    }
     err = qi->v.graphRetrieve(sess->context, sess->graphName.c_str(), &sess->graph);
     if (err != kQnnSuccess || !sess->graph) {
         LOGW("nativeOpenSession: graphRetrieve('%s') failed err=%llu",
@@ -1465,21 +1588,22 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeOpenSession(
             return 0;
         }
     }
-    const jint metaOut[5] = {
+    const jint metaOut[6] = {
             sess->tileSize,
             sess->nativeScale,
             sess->inputBufferFormat,
             sess->outputBufferFormat,
-            sess->ionZeroCopy ? 1 : 0};
-    env->SetIntArrayRegion(outMeta, 0, 5, metaOut);
+            sess->ionZeroCopy ? 1 : 0,
+            0};
+    env->SetIntArrayRegion(outMeta, 0, 6, metaOut);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         return 0;
     }
 
-    LOGI("Opened direct QNN HTP session: tile=%d scale=%dx inFmt=%d outFmt=%d ionZeroCopy=%d",
+    LOGI("Opened direct QNN HTP session: tile=%d scale=%dx inFmt=%d outFmt=%d ionZeroCopy=%d persistBin=%d initAccel=%d",
          sess->tileSize, sess->nativeScale, sess->inputBufferFormat, sess->outputBufferFormat,
-         sess->ionZeroCopy ? 1 : 0);
+         sess->ionZeroCopy ? 1 : 0, sess->persistentBinaryUsed ? 1 : 0, sess->initAccelUsed ? 1 : 0);
     return reinterpret_cast<jlong>(sess.release());
 }
 
@@ -1512,12 +1636,12 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteSingleSlotBuffers(
         jobject inByteBuffer,
         jobject outByteBuffer,
         jint slotIndex,
-        jboolean burstMode) {
+        jint perfProfileInt) {
     if (handle == 0 || !inByteBuffer || !outByteBuffer) {
         return JNI_FALSE;
     }
     auto *sess = reinterpret_cast<NativeQnnSession *>(handle);
-    const int s = slotIndex & 1;
+    const int s = static_cast<int>(static_cast<unsigned>(slotIndex) % static_cast<unsigned>(NativeQnnSession::kSlotCount));
     const void *srcIn = env->GetDirectBufferAddress(inByteBuffer);
     void *dstOut = env->GetDirectBufferAddress(outByteBuffer);
     const jlong inCap = env->GetDirectBufferCapacity(inByteBuffer);
@@ -1529,7 +1653,7 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteSingleSlotBuffers(
     }
 
     auto &rt = QnnHtpRuntime::instance();
-    ScopedHtpPerfExecution perfGuard(rt, burstMode == JNI_TRUE);
+    ScopedHtpPerfExecution perfGuard(rt, decodeJniPerfProfile(perfProfileInt));
     if (srcIn != sess->inPtr[s]) {
         std::memcpy(sess->inPtr[s], srcIn, sess->inBytes);
     }
@@ -1552,7 +1676,6 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteSingleSlotBuffers(
     }
     return JNI_TRUE;
 }
-
 JNIEXPORT jboolean JNICALL
 Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
         JNIEnv *env,
@@ -1575,7 +1698,10 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
         jboolean applyAlphaFromSrc,
         jint effectiveTileOutSize,
         jint overlapOut,
-        jboolean burstMode,
+        jint perfProfileInt,
+        jlong fastHandle,
+        jint enafEdgePermille,
+        jboolean enableTier15,
         jobject cancelCheckObj,
         jintArray outStatsArr) {
     if (handle == 0 || !extractSrcBitmap || !dstBitmap || !packedTilesArr ||
@@ -1588,18 +1714,29 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
     }
 
     auto *sess = reinterpret_cast<NativeQnnSession *>(handle);
+    NativeQnnSession *fastSess = nullptr;
+    if (fastHandle != 0 && fastHandle != handle && enafEdgePermille > 0) {
+        auto *cand = reinterpret_cast<NativeQnnSession *>(fastHandle);
+        if (cand->tileSize == sess->tileSize &&
+            cand->nativeScale == sess->nativeScale) {
+            fastSess = cand;
+        }
+    }
+    const bool tier15Enabled = (enableTier15 == JNI_TRUE);
+    const int statsLen = env->GetArrayLength(outStatsArr);
     auto &rt = QnnHtpRuntime::instance();
-
     // Determine effective post-resample output format (matches NativeTileBridge.Workspace)
     const bool needResample = (sess->rawTileOutSize != effectiveTileOutSize);
     const int effOutFmt = !needResample
             ? sess->outputBufferFormat
-            : (sess->outputBufferFormat == sr_tile::kBufFmtNhwcUint8
-                    ? sr_tile::kBufFmtNhwcUint8
+            : ((sess->outputBufferFormat == sr_tile::kBufFmtNhwcUint8 ||
+                sess->outputBufferFormat == sr_tile::kBufFmtNhwcUint8Luma)
+                    ? sess->outputBufferFormat
                     : sr_tile::kBufFmtNchwFp32);
     const size_t effOutBytes =
             static_cast<size_t>(effectiveTileOutSize) *
-            static_cast<size_t>(effectiveTileOutSize) * 3U *
+            static_cast<size_t>(effectiveTileOutSize) *
+            sr_tile::bufferFormatChannels(effOutFmt) *
             sr_tile::bufferFormatElemBytes(effOutFmt);
 
     try {
@@ -1733,11 +1870,12 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
             }
         }
 
+        int fastRoutedCount = 0;
+        int mildEdgeCount = 0;
         auto writeStats = [&](int status, int inferred, int solid, int smooth) {
-            const jint stats[4] = {status, inferred, solid, smooth};
-            env->SetIntArrayRegion(outStatsArr, 0, 4, stats);
+            const jint stats6[6] = {status, inferred, solid, smooth, fastRoutedCount, mildEdgeCount};
+            env->SetIntArrayRegion(outStatsArr, 0, (statsLen >= 6) ? 6 : 4, stats6);
         };
-
         auto flushNonDirtyRange = [&](int fromIncl, int toExcl) -> bool {
             if (!hasDirtyMask) return true;
             for (int idx = fromIncl; idx < toExcl; ++idx) {
@@ -1758,20 +1896,34 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
         };
 
         auto slotEffectiveOutPtr = [&](int slotIdx) -> void * {
-            const int s = slotIdx & 1;
+            const int s = static_cast<int>(static_cast<unsigned>(slotIdx) % static_cast<unsigned>(NativeQnnSession::kSlotCount));
             return needResample ? static_cast<void *>(sess->resampleBuf[s].data()) : sess->outPtr[s];
         };
 
-        auto blendDirtyTile = [&](int tileIdx, int slotIdx, bool doResample) -> bool {
-            const int s = slotIdx & 1;
+        auto blendDirtyTilePtr = [&](int tileIdx, const void *rawOutPtr, int rawOutFmt, int scratchSlot, bool doResample) -> bool {
+            const int s = static_cast<int>(static_cast<unsigned>(scratchSlot) % static_cast<unsigned>(NativeQnnSession::kSlotCount));
+            const void *tileOutPtr = rawOutPtr;
+            int blendFmt = rawOutFmt;
             if (doResample && needResample) {
+                const int resampFmt = (rawOutFmt == sr_tile::kBufFmtNhwcUint8 ||
+                                       rawOutFmt == sr_tile::kBufFmtNhwcUint8Luma)
+                        ? rawOutFmt
+                        : sr_tile::kBufFmtNchwFp32;
+                const size_t needBytes = static_cast<size_t>(effectiveTileOutSize) *
+                        static_cast<size_t>(effectiveTileOutSize) *
+                        sr_tile::bufferFormatChannels(resampFmt) *
+                        sr_tile::bufferFormatElemBytes(resampFmt);
+                if (sess->resampleBuf[s].size() < needBytes) {
+                    sess->resampleBuf[s].resize(needBytes);
+                }
                 if (!sr_tile::resampleTileLocked(
-                            sess->outPtr[s], sess->rawTileOutSize, sess->outputBufferFormat,
-                            sess->resampleBuf[s].data(), effectiveTileOutSize, effOutFmt)) {
+                            rawOutPtr, sess->rawTileOutSize, rawOutFmt,
+                            sess->resampleBuf[s].data(), effectiveTileOutSize, resampFmt)) {
                     return false;
                 }
+                tileOutPtr = sess->resampleBuf[s].data();
+                blendFmt = resampFmt;
             }
-            const void *tileOutPtr = slotEffectiveOutPtr(s);
             const PackedTileStep step = unpackTileStep(packed.data() + tileIdx * kTilePackStride);
             if (!hasDirtyMask) {
                 return sr_tile::blendTileRowStripLocked(
@@ -1780,7 +1932,7 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
                         step.dstX, step.dstY,
                         step.validX0, step.validY0, step.validW, step.validH,
                         step.hasLeft(), step.hasTop(), step.keepRight(), step.keepBottom(),
-                        applyAlpha, stripHandle, maskView, effOutFmt);
+                        applyAlpha, stripHandle, maskView, blendFmt);
             } else {
                 const bool isLastInRow = (step.tx == gridCols - 1);
                 return sr_tile::blendPartialGridTileLocked(
@@ -1790,8 +1942,13 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
                         step.validX0, step.validY0, step.validW, step.validH,
                         step.hasLeft(), step.hasTop(), step.keepRight(), step.keepBottom(),
                         /*isDirty=*/true, isLastInRow, applyAlpha,
-                        stripHandle, maskView, effOutFmt);
+                        stripHandle, maskView, blendFmt);
             }
+        };
+
+        auto blendDirtyTile = [&](int tileIdx, int slotIdx, bool doResample) -> bool {
+            const int s = static_cast<int>(static_cast<unsigned>(slotIdx) % static_cast<unsigned>(NativeQnnSession::kSlotCount));
+            return blendDirtyTilePtr(tileIdx, slotEffectiveOutPtr(s), effOutFmt, s, doResample);
         };
 
         const int dirtyCount = static_cast<int>(dirtyIndices.size());
@@ -1809,21 +1966,26 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
         int solidCount = 0;
         int smoothCount = 0;
         const bool unpremul = (unpremultiplyExtractAlpha == JNI_TRUE);
+        bool slotIsFast[NativeQnnSession::kSlotCount] = {false, false};
 
         auto scanToNextNeural = [&](int startDirtyPos, int extractSlot) -> int {
-            const int s = extractSlot & 1;
+            const int s = static_cast<int>(static_cast<unsigned>(extractSlot) % static_cast<unsigned>(NativeQnnSession::kSlotCount));
             float rgbScratch[3] = {0.0f, 0.0f, 0.0f};
             for (int p = startDirtyPos; p < dirtyCount; ++p) {
                 const int tileIdx = dirtyIndices[static_cast<size_t>(p)];
                 const PackedTileStep step = unpackTileStep(packed.data() + tileIdx * kTilePackStride);
-                const int mode = sr_tile::probeAndExtractLocked(
+                const int mode = sr_tile::probeAndExtractRoutedLocked(
                         srcLocked,
                         sess->inPtr[s],
+                        fastSess ? fastSess->inPtr[s] : nullptr,
                         srcCoordinateScale * step.srcX,
                         srcCoordinateScale * step.srcY,
                         sess->tileSize,
                         unpremul,
                         sess->inputBufferFormat,
+                        fastSess ? fastSess->inputBufferFormat : sess->inputBufferFormat,
+                        tier15Enabled,
+                        fastSess ? static_cast<int>(enafEdgePermille) : 0,
                         rgbScratch);
                 if (mode == sr_tile::kTileError) {
                     return -2;
@@ -1836,13 +1998,20 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
                     solidCount++;
                 } else if (mode == sr_tile::kTileSmooth) {
                     smoothCount++;
+                } else if (mode == sr_tile::kTileMildEdge) {
+                    smoothCount++;
+                    mildEdgeCount++;
+                } else if (mode == sr_tile::kTileFastNeural) {
+                    slotIsFast[s] = true;
+                    fastRoutedCount++;
+                    return p;
                 } else {
+                    slotIsFast[s] = false;
                     return p;
                 }
             }
             return dirtyCount;
         };
-
         auto blendBypassAndGapRange = [&](int fromPos, int toPosExcl, int prevBlendedTileIdx, int scratchSlot) -> bool {
             int cursorTileIdx = prevBlendedTileIdx + 1;
             void *scratchOut = slotEffectiveOutPtr(scratchSlot);
@@ -1901,26 +2070,29 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
             return JNI_FALSE;
         }
 
-        // Serialize runtime worker access, vote HTP Burst + rpcPolling=9999 + HMX_V2 on
-        // NpuPipeWorker's own FastRPC thread, and RAII-relax to Idle DCVS on every exit path.
-        ScopedHtpPerfExecution perfGuard(rt, burstMode == JNI_TRUE);
+        // Serialize runtime worker access, vote HTP PerfProfile (Burst / SustainedHigh / Balanced)
+        // on NpuPipeWorker's FastRPC thread, and RAII-schedule debounced Idle relaxation.
+        ScopedHtpPerfExecution perfGuard(rt, decodeJniPerfProfile(perfProfileInt));
+        NpuPipeWorker &worker = rt.npuWorker();
 
         int neuralCount = 0;
         int prevNeuralPos = -1;
         int curNeuralPos = firstNeuralPos;
-        NpuPipeWorker &worker = rt.npuWorker();
 
+        // Synchronous double-buffered 2-slot ION pipeline with per-tile ENAF dual-session
+        // routing (heavySess vs fastSess) overlapping NPU tile k with NEON blend of k-1 & probe of k+1.
         while (curNeuralPos < dirtyCount) {
             const int curSlot = neuralCount & 1;
             const int altSlot = (neuralCount + 1) & 1;
             neuralCount++;
 
+            NativeQnnSession *curSess = (fastSess && slotIsFast[curSlot]) ? fastSess : sess;
             NpuPipeWorker::Job job{};
             job.kind = NpuPipeWorker::Job::Kind::ExecuteGraph;
             job.qi = rt.qi();
-            job.graph = sess->graph;
-            job.inTensor = &sess->inTensor[curSlot];
-            job.outTensor = &sess->outTensor[curSlot];
+            job.graph = curSess->graph;
+            job.inTensor = &curSess->inTensor[curSlot];
+            job.outTensor = &curSess->outTensor[curSlot];
             worker.submit(job);
             bool cpuOk = true;
             bool cpuCancelled = false;
@@ -1928,7 +2100,8 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
 
             if (prevNeuralPos >= 0) {
                 const int prevTileIdx = dirtyIndices[static_cast<size_t>(prevNeuralPos)];
-                cpuOk = blendDirtyTile(prevTileIdx, altSlot, /*doResample=*/true);
+                NativeQnnSession *prevSess = (fastSess && slotIsFast[altSlot]) ? fastSess : sess;
+                cpuOk = blendDirtyTilePtr(prevTileIdx, prevSess->outPtr[altSlot], prevSess->outputBufferFormat, altSlot, /*doResample=*/true);
                 if (cpuOk) {
                     cpuOk = blendBypassAndGapRange(
                             prevNeuralPos + 1, curNeuralPos, prevTileIdx, altSlot);
@@ -1944,7 +2117,6 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
                 }
             }
 
-            // Always wait for in-flight NPU job before returning or modifying session!
             const QnnErrorHandle npuErr = worker.wait();
             if (npuErr != kQnnSuccess) {
                 LOGE("nativeExecuteTileGrid: QnnGraph_execute failed err=%llu at tile %d",
@@ -1967,12 +2139,12 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
 
         const int lastSlot = (neuralCount - 1) & 1;
         const int lastNeuralTileIdx = dirtyIndices[static_cast<size_t>(prevNeuralPos)];
-        if (!blendDirtyTile(lastNeuralTileIdx, lastSlot, /*doResample=*/true) ||
+        NativeQnnSession *lastSess = (fastSess && slotIsFast[lastSlot]) ? fastSess : sess;
+        if (!blendDirtyTilePtr(lastNeuralTileIdx, lastSess->outPtr[lastSlot], lastSess->outputBufferFormat, lastSlot, /*doResample=*/true) ||
             !blendBypassAndGapRange(prevNeuralPos + 1, dirtyCount, lastNeuralTileIdx, lastSlot)) {
             writeStats(-1, neuralCount, solidCount, smoothCount);
             return JNI_FALSE;
         }
-
         writeStats(0, neuralCount, solidCount, smoothCount);
         return JNI_TRUE;
     } catch (const std::bad_alloc &) {

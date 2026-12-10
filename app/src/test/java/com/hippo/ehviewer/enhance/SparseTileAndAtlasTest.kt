@@ -387,4 +387,45 @@ class SparseTileAndAtlasTest {
         modBmp.recycle()
         fullRefOut.recycle()
     }
+
+    @Test
+    fun tightContentRoiDetectsNoisyMangaMarginsSolidPagesAndFillsOuterBands() {
+        // 1. Bordered 400x500 manga page with 60px noisy white margin (253..255) around ink panel
+        val bordered = Bitmap.createBitmap(400, 500, Bitmap.Config.ARGB_8888)
+        for (y in 0 until 500) {
+            for (x in 0 until 400) {
+                val v = 254 + ((x + y) % 2) // 254..255 within +-2 tolerance
+                bordered.setPixel(x, y, Color.rgb(v, v, v))
+            }
+        }
+        for (y in 80 until 420) {
+            for (x in 70 until 330) {
+                bordered.setPixel(x, y, Color.rgb(20, 20, 20))
+            }
+        }
+        val roi = NativeTileBridge.detectTightContentRoi(bordered, minMarginPx = 16)
+        assertTrue("Expected partial ROI hit on bordered manga page", roi != null && roi.status == 1)
+        assertEquals(62, roi!!.roiX0) // 70 - 8 safety pad
+        assertEquals(72, roi.roiY0)   // 80 - 8 safety pad
+        assertEquals(338, roi.roiX1)  // 330 + 8 safety pad
+        assertEquals(428, roi.roiY1)  // 420 + 8 safety pad
+        assertTrue(roi.bgR >= 253)
+        bordered.recycle()
+
+        // Verify fillSolidMargins paints exact outer bands and leaves interior untouched
+        val dst = Bitmap.createBitmap(800, 1000, Bitmap.Config.ARGB_8888)
+        dst.eraseColor(Color.rgb(10, 20, 30))
+        assertTrue(NativeTileBridge.fillSolidMargins(dst, 124, 144, 676, 856, 255, 255, 255, 255))
+        assertEquals(Color.rgb(255, 255, 255), dst.getPixel(0, 0))
+        assertEquals(Color.rgb(255, 255, 255), dst.getPixel(799, 999))
+        assertEquals(Color.rgb(10, 20, 30), dst.getPixel(400, 500))
+        dst.recycle()
+
+        // 2. 100% solid white blank separator page -> status 2 (zero NPU tiles!)
+        val blank = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+        blank.eraseColor(Color.rgb(255, 255, 255))
+        val blankRoi = NativeTileBridge.detectTightContentRoi(blank, minMarginPx = 16)
+        assertTrue("Expected solid page status=2", blankRoi != null && blankRoi.status == 2)
+        blank.recycle()
+    }
 }

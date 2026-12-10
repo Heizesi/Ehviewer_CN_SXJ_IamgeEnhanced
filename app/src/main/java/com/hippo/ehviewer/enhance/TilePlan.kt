@@ -17,13 +17,15 @@
 package com.hippo.ehviewer.enhance
 
 /**
- * Computes mathematically closed 1D & 2D tile extraction/blending geometry for fixed 2x models.
+ * Computes mathematically closed 1D & 2D tile extraction/blending geometry for fixed 2x-4x models.
  *
  * For multi-tile axes (`inputLen > tileSize`):
- * - Effective input overlap per side is `O` (default `16`), yielding output overlap width `2*O` (`32 px`),
- *   input stride `S = T - 2*O` (`224`), and output stride `2*S` (`448`).
- * - Adjacent interior tiles discard outer `O` (`16 px`) receptive-field border on shared seams and overlap
- *   over exact width `2*O` (`32 px`) with symmetric linear weights summing strictly to `1.0`.
+ * - Effective input overlap per side is `O` (default `16`), yielding output overlap width `scale*O`,
+ *   input stride `S = T - 2*O`, and output stride `scale*S`.
+ * - Outer physical image borders (`k = 0` left/top and final slice right/bottom) start directly at
+ *   the image edge (zero wasted outer padding, matching single-tile fast path), while every shared
+ *   interior seam overlaps over exact width `scale*O` with symmetric linear weights summing strictly
+ *   to `1.0`.
  * - Single-tile fast path applies on any axis where `inputLen <= tileSize`.
  */
 data class AxisSlice(
@@ -99,8 +101,46 @@ data class TilePlan(
             overlapIn: Int = EnhanceModelSpec.DEFAULT_OVERLAP,
             scale: Int = EnhanceConfig.FIXED_SCALE,
         ): TilePlan {
+            return createForRoi(
+                inputWidth = inputWidth,
+                inputHeight = inputHeight,
+                roiX = 0,
+                roiY = 0,
+                roiW = inputWidth,
+                roiH = inputHeight,
+                tileSize = tileSize,
+                overlapIn = overlapIn,
+                scale = scale,
+            )
+        }
+
+        /**
+         * Builds a mathematically closed [TilePlan] covering a tight content sub-rectangle
+         * `[roiX, roiX + roiW) x [roiY, roiY + roiH)` inside an `inputWidth x inputHeight` image.
+         *
+         * Tile `srcX/srcY` and `dstX/dstY` are shifted directly into full-image coordinates so
+         * callers execute into the full destination Bitmap with zero intermediate crop allocation.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun createForRoi(
+            inputWidth: Int,
+            inputHeight: Int,
+            roiX: Int,
+            roiY: Int,
+            roiW: Int,
+            roiH: Int,
+            tileSize: Int = EnhanceModelSpec.DEFAULT_TILE_SIZE,
+            overlapIn: Int = EnhanceModelSpec.DEFAULT_OVERLAP,
+            scale: Int = EnhanceConfig.FIXED_SCALE,
+        ): TilePlan {
             require(inputWidth > 0 && inputHeight > 0) {
                 "Invalid image dimensions ${inputWidth}x${inputHeight}"
+            }
+            require(roiX >= 0 && roiY >= 0 && roiW > 0 && roiH > 0 &&
+                roiX + roiW <= inputWidth && roiY + roiH <= inputHeight
+            ) {
+                "Invalid ROI ($roiX,$roiY,${roiW}x$roiH) for image ${inputWidth}x${inputHeight}"
             }
             require(tileSize >= 32) {
                 "tileSize must be >= 32, got $tileSize"
@@ -118,18 +158,22 @@ data class TilePlan(
             val outH = scale * inputHeight
 
             val xSlices = buildAxisSlices(
-                inputLen = inputWidth,
+                inputLen = roiW,
                 tileSize = tileSize,
                 effOverlapIn = effOverlapIn,
                 tileOutSize = tileOutSize,
                 scale = scale,
+                srcOffset = roiX,
+                dstOffset = scale * roiX,
             )
             val ySlices = buildAxisSlices(
-                inputLen = inputHeight,
+                inputLen = roiH,
                 tileSize = tileSize,
                 effOverlapIn = effOverlapIn,
                 tileOutSize = tileOutSize,
                 scale = scale,
+                srcOffset = roiY,
+                dstOffset = scale * roiY,
             )
 
             // Row-major order `(ty, tx)` is required by C++ dual-strip FP32 blending.
@@ -172,21 +216,22 @@ data class TilePlan(
                 scale = scale,
             )
         }
-
         private fun buildAxisSlices(
             inputLen: Int,
             tileSize: Int,
             effOverlapIn: Int,
             tileOutSize: Int,
             scale: Int,
+            srcOffset: Int = 0,
+            dstOffset: Int = 0,
         ): List<AxisSlice> {
             val outLen = scale * inputLen
             if (inputLen <= tileSize) {
                 return listOf(
                     AxisSlice(
                         index = 0,
-                        srcStart = 0,
-                        dstStart = 0,
+                        srcStart = srcOffset,
+                        dstStart = dstOffset,
                         validStart = 0,
                         validLen = outLen,
                         hasPrevOverlap = false,
@@ -203,25 +248,26 @@ data class TilePlan(
 
             var k = 0
             while (true) {
-                val srcStart = k * strideIn - effOverlapIn
-                val maxCoveredOut = k * strideOut + tileOutSize - overlapOut - marginOut
+                val srcStart = srcOffset + k * strideIn
+                val maxCoveredOut = k * strideOut + tileOutSize
                 val isLast = maxCoveredOut >= outLen
                 if (k == 0) {
-                    // Since inputLen > tileSize -> outLen > tileOutSize > tileOutSize - overlapOut - marginOut, k=0 is never last.
-                    val validLen = tileOutSize - overlapOut - marginOut
+                    // Outer left/top edge aligns directly at srcOffset (validStart = 0), keeping
+                    // full [0, tileOutSize - marginOut) valid width and emitting [0, strideOut + marginOut).
+                    val validLen = tileOutSize - marginOut
                     slices.add(
                         AxisSlice(
                             index = 0,
                             srcStart = srcStart,
-                            dstStart = 0,
-                            validStart = overlapOut, // Discard outer scale*O output border on left edge.
+                            dstStart = dstOffset,
+                            validStart = 0,
                             validLen = validLen,
                             hasPrevOverlap = false,
                             keepNextOverlap = true,
                         )
                     )
                 } else if (!isLast) {
-                    val dstStart = k * strideOut - marginOut
+                    val dstStart = dstOffset + k * strideOut + marginOut
                     val validLen = tileOutSize - 2 * marginOut
                     slices.add(
                         AxisSlice(
@@ -235,8 +281,10 @@ data class TilePlan(
                         )
                     )
                 } else {
-                    val dstStart = k * strideOut - marginOut
-                    val validLen = outLen - dstStart
+                    // Outer right/bottom edge uses full remaining output up to outLen without
+                    // wasting outer margin; guaranteed validLen > 1.5 * overlapOut > overlapOut.
+                    val localDstStart = k * strideOut + marginOut
+                    val validLen = outLen - localDstStart
                     check(validLen > overlapOut) {
                         "Invariant violated: final slice validLen=$validLen <= overlapOut=$overlapOut"
                     }
@@ -244,7 +292,7 @@ data class TilePlan(
                         AxisSlice(
                             index = k,
                             srcStart = srcStart,
-                            dstStart = dstStart,
+                            dstStart = dstOffset + localDstStart,
                             validStart = marginOut,
                             validLen = validLen,
                             hasPrevOverlap = true,

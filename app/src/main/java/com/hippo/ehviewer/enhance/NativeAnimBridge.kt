@@ -905,6 +905,23 @@ object NativeAnimBridge {
     ): ByteArray?
 
     @JvmStatic
+    fun isBitmapOpaque(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return false
+        if (!bitmap.hasAlpha()) return true
+        if (isAvailable()) {
+            return try {
+                nativeIsBitmapOpaque(bitmap)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        return false
+    }
+
+    @JvmStatic
+    external fun nativeIsBitmapOpaque(bitmap: Bitmap): Boolean
+
+    @JvmStatic
     external fun nativeRgbaBitmapToYuv420(
         bitmap: Bitmap,
         encWidth: Int,

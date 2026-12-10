@@ -27,20 +27,26 @@ constexpr int kBufFmtNhwcFp16 = 2;
 constexpr int kBufFmtNhwcUint8 = 3;
 constexpr int kBufFmtNhwcFp32 = 4;
 constexpr int kBufFmtNchwUint8 = 5;
+constexpr int kBufFmtNhwcUint8Luma = 6;
 
 constexpr int kTileError = -1;
 constexpr int kTileNeural = 0;
 constexpr int kTileSolid = 1;
 constexpr int kTileSmooth = 2;
-
+constexpr int kTileMildEdge = 3;
+constexpr int kTileFastNeural = 4;
 inline size_t bufferFormatElemBytes(int fmt) {
-    if (fmt == kBufFmtNhwcUint8 || fmt == kBufFmtNchwUint8) return sizeof(uint8_t);
+    if (fmt == kBufFmtNhwcUint8 || fmt == kBufFmtNchwUint8 || fmt == kBufFmtNhwcUint8Luma) return sizeof(uint8_t);
     if (fmt == kBufFmtNchwFp16 || fmt == kBufFmtNhwcFp16) return sizeof(uint16_t);
     return sizeof(float);
 }
 
+inline size_t bufferFormatChannels(int fmt) {
+    return (fmt == kBufFmtNhwcUint8Luma) ? 1U : 3U;
+}
+
 inline bool isValidBufferFormat(int fmt) {
-    return fmt >= kBufFmtNchwFp32 && fmt <= kBufFmtNchwUint8;
+    return fmt >= kBufFmtNchwFp32 && fmt <= kBufFmtNhwcUint8Luma;
 }
 
 struct LockedBitmap {
@@ -72,6 +78,20 @@ int probeAndExtractLocked(
         int tileSize,
         bool unpremultiplyAlpha,
         int dstBufferFormat,
+        float outSolidRgb[3]);
+
+int probeAndExtractRoutedLocked(
+        const LockedBitmap &src,
+        void *heavyDstRaw,
+        void *fastDstRaw,
+        int srcX,
+        int srcY,
+        int tileSize,
+        bool unpremultiplyAlpha,
+        int heavyDstBufferFormat,
+        int fastDstBufferFormat,
+        bool enableTier15,
+        int enafEdgePermilleThreshold,
         float outSolidRgb[3]);
 
 bool synthesizeBypassLocked(
@@ -145,5 +165,24 @@ bool blendPartialGridTileLocked(
         int64_t stripHandle,
         const BlockMaskView &maskView,
         int srcBufferFormat);
+
+// Tight content ROI margin detector for bordered manga/illustration pages.
+// Returns: 0 = no trimmable solid margin, 1 = partial ROI [x0,y0,x1,y1] in outRect,
+//          2 = entire image is solid color (outBgRgba holds fill RGBA).
+int detectTightContentRoiLocked(
+        const LockedBitmap &src,
+        int minMarginPx,
+        int outRect[4],
+        uint8_t outBgRgba[4]);
+
+// Fills the four outer margin bands outside [roiOutX0, roiOutY0, roiOutX1, roiOutY1)
+// (or the entire bitmap when roiOutX0 >= roiOutX1 || roiOutY0 >= roiOutY1) with bgRgba.
+bool fillSolidMarginsLocked(
+        const LockedMutableBitmap &dst,
+        int roiOutX0,
+        int roiOutY0,
+        int roiOutX1,
+        int roiOutY1,
+        const uint8_t bgRgba[4]);
 
 }  // namespace sr_tile

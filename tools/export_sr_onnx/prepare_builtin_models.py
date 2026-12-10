@@ -11,8 +11,8 @@ import urllib.request
 import zipfile
 
 from export_sr_2x import ExportReport, compute_sha256, export_pth_to_onnx
+from qat_w8a8_sr import export_pth_to_w8a8_qat_onnx
 from quantize_sr_qdq import export_pth_to_qdq_onnx
-
 ANIMEJANAI_ZIP_URL = (
     "https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/"
     "3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip"
@@ -49,12 +49,13 @@ class ModelSpec:
     homepage: str
     is_default: bool = False
     quantize_qdq: bool = False
+    qat_w8a8: bool = False
+    qat_steps: int = 400
     collapse_srvgg: bool = False
     rrdb_diag_cle: bool = False
     zero_barrier_rrdb: bool = False
     nhwc_io: bool = True
     calib_samples: int = 24
-
 BUILTIN_SPECS: tuple[ModelSpec, ...] = (
     # --- 1. Real-ESRGAN AnimeVideo v3 (2x / 3x / 4x) ---
     ModelSpec(
@@ -298,6 +299,8 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
         quantize_qdq=True,
+        qat_w8a8=True,
+        qat_steps=400,
         collapse_srvgg=True,
     ),
     # --- 6. AnimeJaNai V3 UltraCompact (2x native; recommended animated default) ---
@@ -323,6 +326,8 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
         quantize_qdq=True,
+        qat_w8a8=True,
+        qat_steps=450,
         collapse_srvgg=True,
     ),
     # --- 7. AnimeJaNai V3 SuperUltraCompact (2x native; ultra-lightweight) ---
@@ -348,6 +353,8 @@ BUILTIN_SPECS: tuple[ModelSpec, ...] = (
         author="the-database (mpv-AnimeJaNai)",
         homepage="https://github.com/the-database/mpv-upscale-2x_animejanai",
         quantize_qdq=True,
+        qat_w8a8=True,
+        qat_steps=300,
         collapse_srvgg=True,
     ),
 )
@@ -479,7 +486,26 @@ def main() -> int:
             pth_path = cached
 
         onnx_out = assets_dir / spec.onnx_filename
-        if spec.quantize_qdq:
+        if spec.qat_w8a8:
+            qdq_report = export_pth_to_w8a8_qat_onnx(
+                pth_path=pth_path,
+                output_path=onnx_out,
+                tile_size=spec.tile_size,
+                target_scale=spec.target_scale,
+                collapse_srvgg=spec.collapse_srvgg,
+                rrdb_diag_cle=spec.rrdb_diag_cle,
+                qat_steps=spec.qat_steps,
+                calib_samples=spec.calib_samples,
+            )
+            report = qdq_report.export_report
+            print(
+                f"[OK] {onnx_out.name} ({spec.model_id}): mode={qdq_report.quant_mode}, "
+                f"scale={report.effective_scale}x, tile={spec.tile_size}, overlap={spec.overlap}, "
+                f"size={report.size_bytes} B, meanPSNR={qdq_report.mean_psnr_db:.2f}dB, "
+                f"minPSNR={qdq_report.min_psnr_db:.2f}dB, excl={qdq_report.excluded_nodes}",
+                flush=True,
+            )
+        elif spec.quantize_qdq:
             qdq_report = export_pth_to_qdq_onnx(
                 pth_path=pth_path,
                 output_path=onnx_out,

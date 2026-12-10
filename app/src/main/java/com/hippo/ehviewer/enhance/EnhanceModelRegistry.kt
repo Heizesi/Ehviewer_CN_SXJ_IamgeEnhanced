@@ -153,6 +153,7 @@ class EnhanceModelRegistry internal constructor(
         ensureLoaded()
         val grouped = LinkedHashMap<String, MutableList<EnhanceModelSpec>>()
         for (spec in models.values) {
+            if (spec.isInternalMonochromeCompanion) continue
             grouped.getOrPut(spec.familyId) { ArrayList() }.add(spec)
         }
         return grouped.entries.map { (famId, specs) ->
@@ -183,6 +184,20 @@ class EnhanceModelRegistry internal constructor(
     fun findFamilyDisplayName(familyOrModelId: String?, locale: Locale = Locale.getDefault()): String {
         return findFamily(familyOrModelId)?.localizedNameForLocale(locale)
             ?: (familyOrModelId ?: "")
+    }
+
+    /**
+     * Returns the paired 1-channel monochrome Luma companion spec (e.g. `ehsr_v4_luma` for `ehsr_v4`)
+     * matching [rgbSpec]'s native scale, or null if the family has no monochrome specialist.
+     */
+    @Synchronized
+    fun findMonochromeCompanion(rgbSpec: EnhanceModelSpec): EnhanceModelSpec? {
+        ensureLoaded()
+        if (rgbSpec.isInternalMonochromeCompanion) return null
+        val companionFamilyId = "${rgbSpec.familyId}_luma"
+        return models.values.firstOrNull {
+            it.familyId == companionFamilyId && it.scale == rgbSpec.scale
+        }
     }
 
     @Synchronized
@@ -719,12 +734,16 @@ class EnhanceModelRegistry internal constructor(
                 )
             }
             val inIsNchw = inShape[0] == 1L && inShape[1] == 3L
-            val inIsNhwc = inShape[0] == 1L && inShape[3] == 3L && !inIsNchw
+            val inIsNhwcRgb = inShape[0] == 1L && inShape[3] == 3L && !inIsNchw
+            val inIsNhwcLuma = inShape[0] == 1L && inShape[3] == 1L && header.inputIsUint8 && inShape[1] >= MIN_TILE_SIZE
+            val inIsNhwc = inIsNhwcRgb || inIsNhwcLuma
             val outIsNchw = outShape[0] == 1L && outShape[1] == 3L
-            val outIsNhwc = outShape[0] == 1L && outShape[3] == 3L && !outIsNchw
-            if ((!inIsNchw && !inIsNhwc) || (!outIsNchw && !outIsNhwc)) {
+            val outIsNhwcRgb = outShape[0] == 1L && outShape[3] == 3L && !outIsNchw
+            val outIsNhwcLuma = outShape[0] == 1L && outShape[3] == 1L && header.outputIsUint8 && outShape[1] >= MIN_TILE_SIZE
+            val outIsNhwc = outIsNhwcRgb || outIsNhwcLuma
+            if ((!inIsNchw && !inIsNhwc) || (!outIsNchw && !outIsNhwc) || (inIsNhwcLuma != outIsNhwcLuma)) {
                 return ModelValidationResult.Invalid(
-                    "Expected NCHW [1, 3, H, W] or NHWC [1, H, W, 3] RGB tensors, got ${inShape.contentToString()} -> ${outShape.contentToString()}"
+                    "Expected NCHW [1, 3, H, W], NHWC [1, H, W, 3] RGB, or NHWC [1, H, W, 1] UINT8 Luma tensors, got ${inShape.contentToString()} -> ${outShape.contentToString()}"
                 )
             }
             val inH = if (inIsNhwc) inShape[1] else inShape[2]

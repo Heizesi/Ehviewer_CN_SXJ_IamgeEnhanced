@@ -25,28 +25,28 @@
   - 默认开启 **双尺度 NPU 光流智能补帧（`Practical-RIFE v4.25-lite`，最高 60fps，极简单开关）**：在 `1×` 源图对上经 `QNN_HTP` 推理双向光流与遮挡掩膜（内置四重防伪影门控，自动跳过高帧率、刻意停顿与硬切镜并支持首尾循环桥接），由 OpenGL ES 3.0 双槽高分纹理着色器直接在 GPU 反向 Warp 合成 `2×–4×` 中间帧（**0 额外超分推理、0 额外 4K Bitmap**），在线与离线统一经硬件 **H.265 / HEVC**（自动降级 **H.264 / AVC**）流式封装为 `.mp4`，并由 `Mp4AnimPlayer` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝无撕裂播放。
 - **智能自适应倍率（`2× / 3× / 4×`）**：
   - 默认 **智能自适应（Auto 2×–4×）** 根据原图尺寸、防 OOM 像素预算与模型能力自动匹配倍率（小图最高 4×、中高分辨率 2×–3×），亦可在设置或阅读菜单手动锁定 `2×`、`3×`、`4×`。
-- **手动离线批量超分（`OfflineTurboPipeline`）与「超分区」**：
-  - 在 **下载页** 长按选中画廊后点击 **批量超分** 按钮，由纯离线特化三级异步流水线（顺序预取 `inBitmap` 解码 ∥ 满载 NPU + `OutputBitmapPool` ∥ 双线程原生 `libwebp` 高速编码）驱动，内置双槽 **CG 差分画集局部增量超分 & 重复页零重算复用**、保序批量检查点与阅读器活跃自动礼让（Reader-First QoS）。
-  - 产物与 `enhance_meta.json` 独立保存于下载目录 `ehviewer_enhanced/` 下，并在侧边栏 **超分区** 中统一管理；从超分区阅读**直出预超分图片、零在线重算**，删除产物时**不会删除原始下载画廊及原图**。
+- **手动离线批量超分（`OfflineTurboPipeline V2`）与「超分区」**：
+  - 在 **下载页** 长按选中画廊后点击 **批量超分** 按钮，由纯离线特化三级异步流水线（顺序预取 `inBitmap` 解码 + 漫画留白紧致内容区 ROI 裁切 ∥ 满载 NPU + `OutputBitmapPool` + `ENAF` 双模型动态分流 / `Tier 1.5` 旁路 ∥ 4 线程自适应 SIMD JPEG/WebP 并发编码）驱动，内置全画廊 `K=64` 历史 pHash 锚点召回、**CG 差分画集局部增量超分 & 重复页零重算复用**、保序批量检查点与阅读器活跃自动礼让（Reader-First QoS）。
+  - 产物与 `enhance_meta.json` 独立保存于下载目录 `ehviewer_enhanced/` 下，并在侧边栏 **超分区** 中统一管理；从超分区阅读**直出预超分图片（`.jpg/.webp/.heic/.mp4`）、零在线重算**，删除产物时**不会删除原始下载画廊及原图**。
 - **阅读器实时超分角标**：
   - 阅读器右上角支持展示当前页的超分倍率（如 `超分 4×`），并可按需开启展示具体使用的模型名称。
 
 ---
 
-## 内置模型矩阵（12 款超分模型 + 1 款 RIFE 光流补帧模型全量打包于 APK）
+## 内置模型矩阵（8 大可见家族共 18 款超分模型 + 1 款 RIFE 光流补帧模型全量打包于 APK）
 
-APK 已内置 7 大超分模型家族共 **12 款深度算子重写 + NHWC 混合精度（`SRVGG/RRDB` `W8A16` QDQ NHWC `UINT8` + `Real-CUGAN` 原生 NHWC `FP16`）静态 Shape `.onnx` 超分模型**（`25.04 MiB`）以及 **1 款内置 `Practical-RIFE v4.25-lite`（`384×384` 原生 `FP16`，`11.35 MiB`）光流补帧模型**（全部通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape NCHW/NHWC FP32 / FP16 / QDQ `.onnx` 超分模型：
+APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超分模型**（`27.95 MiB`，含 6 款 Wave 4 Hexagon v79 原生 `EhSR Turbo v4` 彩图/1通道黑白漫 `W8A8` 模型、3 款 `AnimeJaNai V3` `W8A8` QAT 模型、6 款 `SRVGG/RRDB` `W8A16` NHWC `UINT8` 模型与 3 款 `Real-CUGAN` 原生 NHWC `FP16` 模型）以及 **1 款内置 `Practical-RIFE v4.25-lite`（`384×384` 原生 `FP16`，`11.35 MiB`）光流补帧模型**（全部通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape NCHW/NHWC FP32 / FP16 / QDQ `.onnx` 超分模型：
 
 | 模型家族 | 档位 / 资产 | 适用场景 | 开源协议 |
 | :--- | :--- | :--- | :--- |
-| **AnimeVideo v3**（默认静图） | 2× / 3× / 4× | 推理极快，漫图线条、网点与对白文字均衡 | BSD-3-Clause |
-| **Real-CUGAN 保守版** | 2× / 3× / 4× | 对细小日漫笔画保守，极低振铃伪影 | MIT |
-| **APISR RRDB** | 2× / 4× | 6-RRDB 网络，擅长重建手绘线稿与修复压缩伪影 | MIT |
+| **EhSR Turbo v4（Wave 4 NPU 原生）** | 2× (`Tile 384`) / 3× / 4× + 内置 1-Ch 黑白漫专模 | Hexagon v79 `W8A8` 极速蒸馏模型，黑白漫自动切 1 通道专模，兼顾顶尖速度与画质 | Apache-2.0 |
+| **AnimeVideo v3**（默认静图） | 2× / 3× / 4× | 推理快，漫图线条、网点与对白文字均衡 | BSD-3-Clause |
+| **Real-CUGAN 保守版** | 2× / 3× / 4× | 对细小日漫笔画保守，极低振铃伪影（离线支持混合 `ENAF` 提速） | MIT |
+| **APISR RRDB** | 2× / 4× | 6-RRDB 网络，擅长重建手绘线稿与修复压缩伪影（离线支持 `ENAF` 提速） | MIT |
 | **Real-ESRGAN Anime 6B** | 4×（支持端侧重采样 2×/3×） | 高画质彩色插画 / CG 细节精修 | BSD-3-Clause |
-| **AnimeJaNai HD V3 Compact** | 2× | 动漫纹理、暗部网点与细笔画保真 | CC-BY-NC-SA-4.0 |
-| **AnimeJaNai UltraCompact**（默认动图） | 2× | ~0.6 MB 轻量高速，专为多帧动图流畅超分优化 | CC-BY-NC-SA-4.0 |
-| **AnimeJaNai SuperUltraCompact** | 2× | ~0.1 MB 极致轻量，适合百帧级高频动图批处理 | CC-BY-NC-SA-4.0 |
-
+| **AnimeJaNai HD V3 Compact** | 2× (`W8A8` QAT) | 动漫纹理、暗部网点与细笔画保真，兼任 2× `ENAF` 快伴生 | CC-BY-NC-SA-4.0 |
+| **AnimeJaNai UltraCompact**（默认动图） | 2× (`W8A8` QAT) | ~0.3 MB 轻量高速，专为多帧动图流畅超分优化 | CC-BY-NC-SA-4.0 |
+| **AnimeJaNai SuperUltraCompact** | 2× (`W8A8` QAT) | ~74 KB 极致轻量，适合百帧级高频动图批处理 | CC-BY-NC-SA-4.0 |
 > 完整模型清单、SHA-256 与上游来源见 [`app/src/main/assets/enhance_models/THIRD_PARTY_NOTICES.md`](app/src/main/assets/enhance_models/THIRD_PARTY_NOTICES.md)。
 
 ---
@@ -76,6 +76,11 @@ APK 已内置 7 大超分模型家族共 **12 款深度算子重写 + NHWC 混�
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
 
 ## 2026/12/10
+### EhViewer Enhanced v2.0.2.10-enhance.14
+- **Wave 4 Hexagon v79 原生超分家族 `EhSR Turbo v4` + 1 通道黑白漫灰度引擎**：新增 6 款专为 Hexagon v79 打造的 `S2D2 Two-Stage + EcbRepConv` `W8A8` 蒸馏模型（`2× Tile 384 / 3× & 4× Tile 256` 彩图 + 隐藏伴生 1 通道黑白漫专模，共 `2.96 MiB`），配合 `< 0.2 ms` ARM64 NEON 黑白页检测自动切换 1/3 ION DMA 灰度通道；在未见真实动漫与日漫测试集上全倍率画质超越 `AnimeVideo v3` 与 `Real-CUGAN 保守版`（`2×` 彩图 `35.96 dB`、黑白漫 `28.54 dB`）
+- **OfflineTurbo V2 全栈离线极速流水线（Wave 1–3）**：落地漫画留白紧致内容区 ROI 裁切、全画廊 `K=64` 历史 pHash 锚点增量复用、4 线程自适应 SIMD JPEG/WebP 编码、3 款 `AnimeJaNai V3` Deploy-before-QAT `W8A8` 升级（`2.66×–2.90×` 提速）与重型模型 `Tier 1.5` NEON 旁路 + 混合格式 `ENAF` 双模型动态分流
+- **骁龙 8 Elite (`SM8750`) 真机实测**：`EhSR Turbo v4` 单页 `1200×1700 2×` 彩图 **`14.9 ms`** / 黑白漫 **`12.2 ms`**，`480×704 4×` 仅 **`5.8–6.9 ms`**；24 页 8.16 MP 离线全链路批处理达 **`14.18 p/s`（`1,692 ms`，NPU 仅 `297 ms`）**，12 页 4× 5.4 MP 达 **`50.00 p/s`（`240 ms`）**
+
 ### EhViewer Enhanced v2.0.2.10-enhance.13
 - **原生 C++ QNN HTP 零拷贝直连引擎（P2）**：`sr_qnn.cpp` 通过 `dlopen` 直连 `libQnnHtp.so` + `rpcmem` ION 零拷贝共享内存直接执行 ORT 在线生成的 Context Binary，整页分块探针、NEON NHWC 提取、双缓冲乒乓推理与融合全部下沉 C++，保持自动降级 ORT/CPU 兜底
 - **全系 12 模型算子深度重写与 NHWC 量化（P0/P1）**：6 款 `SRVGG` 完成尾部重采样与残差代数折叠、3 款 `RRDB`（`Anime 6B / APISR`）将上采样重写为 4×`Conv2×2 + DepthToSpace` 并升级 `W8A16` QDQ NHWC `UINT8` 直输直出、3 款 `Real-CUGAN` 升级 NHWC `FP16`，内置超分模型总体积由 `36.57 MiB` 降至 **`25.04 MiB`**（`-31.5%`）

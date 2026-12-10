@@ -319,11 +319,33 @@ class OrtQnnUpscaler(
     private val appContext: Context = context.applicationContext
 
     @Volatile
+    private var offlineBatchMode: Boolean = false
+
+    @Volatile
+    var enafRoutingEnabled: Boolean = true
+
+    @Volatile
+    var tier15CpuBypassEnabled: Boolean = true
+
+    @Volatile
+    var monochromeLumaRoutingEnabled: Boolean = true
+
+    @Volatile
+    var lastFastRoutedTiles: Int = 0
+        private set
+
+    @Volatile
+    var lastMildEdgeTiles: Int = 0
+        private set
+
+    @Volatile
+    var lastUsedMonochromeLuma: Boolean = false
+        private set
+    @Volatile
     private var maxCachedSessions: Int = MAX_CACHED_SESSIONS_ONLINE
 
     @Volatile
     private var maxCachedWorkspaces: Int = MAX_CACHED_WORKSPACES_ONLINE
-
     private data class WorkspaceKey(
         val tileSize: Int,
         val overlapOut: Int,
@@ -370,14 +392,42 @@ class OrtQnnUpscaler(
 
     companion object {
         private const val MAX_CACHED_SESSIONS_ONLINE = 2
-        private const val MAX_CACHED_SESSIONS_OFFLINE_BATCH = 3
+        private const val MAX_CACHED_SESSIONS_OFFLINE_BATCH = 4
         private const val MAX_CACHED_WORKSPACES_ONLINE = 2
-        private const val MAX_CACHED_WORKSPACES_OFFLINE_BATCH = 3
+        private const val MAX_CACHED_WORKSPACES_OFFLINE_BATCH = 4
         private const val STATIC_MID_BITMAP_RETAIN_MAX_PIXELS = 2_000_000L
+        internal const val DEFAULT_ENAF_EDGE_PERMILLE = 90
+        private const val MONOCHROME_CHROMA_DIFF_THRESHOLD = 4
+        private val HEAVY_ENAF_FAMILIES = setOf(
+            "realesrgan_anime_6b",
+            "apisr_rrdb",
+            "realcugan_conservative",
+        )
+    }
+
+    private fun resolveEffectiveSpecForBitmap(
+        spec: EnhanceModelSpec,
+        softwareSrc: Bitmap,
+        hasAlpha: Boolean,
+    ): EnhanceModelSpec {
+        if (!monochromeLumaRoutingEnabled || hasAlpha) return spec
+        val companion = modelRegistry.findMonochromeCompanion(spec) ?: return spec
+        if (companion.tileSize != spec.tileSize ||
+            companion.overlap != spec.overlap ||
+            companion.scale != spec.scale
+        ) {
+            return spec
+        }
+        return if (NativeTileBridge.isBitmapMonochrome(softwareSrc, MONOCHROME_CHROMA_DIFF_THRESHOLD)) {
+            companion
+        } else {
+            spec
+        }
     }
 
     @Synchronized
     override fun setOfflineBatchMode(active: Boolean) {
+        offlineBatchMode = active
         maxCachedSessions = if (active) {
             MAX_CACHED_SESSIONS_OFFLINE_BATCH
         } else {
@@ -672,11 +722,6 @@ class OrtQnnUpscaler(
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
     ): UpscaleOutcome {
-        val holder = getOrCreateSessionHolder(spec, perfMode, onFirstCompileNotice)
-        if (isCancelled()) {
-            return UpscaleOutcome.Cancelled
-        }
-
         val startMs = try {
             SystemClock.elapsedRealtime()
         } catch (_: Throwable) {
@@ -690,10 +735,63 @@ class OrtQnnUpscaler(
             if (srcW <= 0 || srcH <= 0) {
                 return UpscaleOutcome.Failed("Invalid source dimensions ${srcW}x${srcH}")
             }
+            val hasAlpha = softwareSrc.hasAlpha() && !NativeAnimBridge.isBitmapOpaque(softwareSrc)
+            val effectiveSpec = resolveEffectiveSpecForBitmap(spec, softwareSrc, hasAlpha)
+            lastUsedMonochromeLuma = (effectiveSpec !== spec)
+            val holder = getOrCreateSessionHolder(effectiveSpec, perfMode, onFirstCompileNotice)
+            if (isCancelled()) {
+                return UpscaleOutcome.Cancelled
+            }
 
             val tileSize = holder.tileSize
-            val overlapIn = TilePlan.clampOverlapIn(tileSize, spec.overlap)
-            val plan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
+            val overlapIn = TilePlan.clampOverlapIn(tileSize, effectiveSpec.overlap)
+            val fullPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
+            val roiInfo = NativeTileBridge.detectTightContentRoi(softwareSrc, minMarginPx = 16)
+
+            if (roiInfo != null && roiInfo.status == 2) {
+                val dstBitmap = outputBitmapPool.acquire(fullPlan.outputWidth, fullPlan.outputHeight)
+                dstBitmap.setHasAlpha(hasAlpha)
+                if (!NativeTileBridge.fillSolidMargins(
+                        dstBitmap, 0, 0, 0, 0,
+                        roiInfo.bgR, roiInfo.bgG, roiInfo.bgB, if (hasAlpha) roiInfo.bgA else 255,
+                    )
+                ) {
+                    outputBitmapPool.release(dstBitmap)
+                    return UpscaleOutcome.Failed("Native fillSolidMargins failed on solid page")
+                }
+                val endMs = try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }
+                val durationMs = (endMs - startMs).coerceAtLeast(0L)
+                diagnostics.recordPageSuccess(durationMs, 0)
+                EnhanceLog.i(
+                    "Upscaled ${srcW}x${srcH}->${fullPlan.outputWidth}x${fullPlan.outputHeight} (${targetScale}x): " +
+                        "backend=${holder.backend}, model=${spec.id}, perf=${holder.perfMode}, " +
+                        "tiles=0/${fullPlan.tileCount} (solidPageBypass=true), durationMs=$durationMs"
+                )
+                return UpscaleOutcome.Success(dstBitmap, holder.backend, durationMs, 0, spec.id, targetScale)
+            }
+
+            var roiTrimmed = false
+            val plan = if (roiInfo != null && roiInfo.status == 1) {
+                val roiPlan = TilePlan.createForRoi(
+                    inputWidth = srcW,
+                    inputHeight = srcH,
+                    roiX = roiInfo.roiX0,
+                    roiY = roiInfo.roiY0,
+                    roiW = roiInfo.roiX1 - roiInfo.roiX0,
+                    roiH = roiInfo.roiY1 - roiInfo.roiY0,
+                    tileSize = tileSize,
+                    overlapIn = overlapIn,
+                    scale = targetScale,
+                )
+                if (roiPlan.tileCount < fullPlan.tileCount) {
+                    roiTrimmed = true
+                    roiPlan
+                } else {
+                    fullPlan
+                }
+            } else {
+                fullPlan
+            }
 
             if (isCancelled()) {
                 return UpscaleOutcome.Cancelled
@@ -710,7 +808,6 @@ class OrtQnnUpscaler(
             )
 
             val dstBitmap = outputBitmapPool.acquire(plan.outputWidth, plan.outputHeight)
-            val hasAlpha = softwareSrc.hasAlpha()
             dstBitmap.setHasAlpha(hasAlpha)
 
             var inferredTiles = plan.tileCount
@@ -718,6 +815,22 @@ class OrtQnnUpscaler(
             var smoothTiles = 0
             var finished = false
             try {
+                if (roiTrimmed && roiInfo != null) {
+                    if (!NativeTileBridge.fillSolidMargins(
+                            dstBitmap = dstBitmap,
+                            roiOutX0 = roiInfo.roiX0 * targetScale,
+                            roiOutY0 = roiInfo.roiY0 * targetScale,
+                            roiOutX1 = roiInfo.roiX1 * targetScale,
+                            roiOutY1 = roiInfo.roiY1 * targetScale,
+                            bgR = roiInfo.bgR,
+                            bgG = roiInfo.bgG,
+                            bgB = roiInfo.bgB,
+                            bgA = if (hasAlpha) roiInfo.bgA else 255,
+                        )
+                    ) {
+                        return UpscaleOutcome.Failed("Native fillSolidMargins failed")
+                    }
+                }
                 when (
                     val pipe = runTileGridPipeline(
                         holder = holder,
@@ -752,7 +865,6 @@ class OrtQnnUpscaler(
                     outputBitmapPool.release(dstBitmap)
                 }
             }
-
             val endMs = try {
                 SystemClock.elapsedRealtime()
             } catch (_: Throwable) {
@@ -763,7 +875,7 @@ class OrtQnnUpscaler(
             EnhanceLog.i(
                 "Upscaled ${srcW}x${srcH}->${plan.outputWidth}x${plan.outputHeight} (${targetScale}x): " +
                     "backend=${holder.backend}, model=${spec.id}, perf=${holder.perfMode}, " +
-                    "tiles=$inferredTiles/${plan.tileCount} (solid=$solidTiles, smooth=$smoothTiles), " +
+                    "tiles=$inferredTiles/${plan.tileCount} (full=${fullPlan.tileCount}, roiTrim=$roiTrimmed, solid=$solidTiles, smooth=$smoothTiles), " +
                     "overlap=${plan.overlapOut}, durationMs=$durationMs"
             )
             maybeDumpDebugOutput(dstBitmap, spec.id, srcW, srcH)
@@ -790,15 +902,11 @@ class OrtQnnUpscaler(
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
     ): UpscaleOutcome {
-        val holder = getOrCreateSessionHolder(spec, perfMode, onFirstCompileNotice)
-        if (isCancelled()) {
-            return UpscaleOutcome.Cancelled
-        }
-
         if (plan is FrameExecutionPlan.CoalesceWithPrevious ||
             plan is FrameExecutionPlan.ReferenceSlotHit ||
             plan is FrameExecutionPlan.BlockMotionWarpOnly
         ) {
+            val holder = getOrCreateSessionHolder(spec, perfMode, onFirstCompileNotice)
             return UpscaleOutcome.Success(dstBitmap, holder.backend, 0L, 0, spec.id, targetScale)
         }
 
@@ -820,12 +928,19 @@ class OrtQnnUpscaler(
                 )
             }
 
-            val tileSize = holder.tileSize
-            val overlapIn = TilePlan.clampOverlapIn(tileSize, spec.overlap)
-            val hasAlpha = softwareSrc.hasAlpha()
+            val hasAlpha = softwareSrc.hasAlpha() && !NativeAnimBridge.isBitmapOpaque(softwareSrc)
             if (hasAlpha && !dstBitmap.hasAlpha()) {
                 dstBitmap.setHasAlpha(true)
             }
+            val effectiveSpec = resolveEffectiveSpecForBitmap(spec, softwareSrc, hasAlpha)
+            lastUsedMonochromeLuma = (effectiveSpec !== spec)
+            val holder = getOrCreateSessionHolder(effectiveSpec, perfMode, onFirstCompileNotice)
+            if (isCancelled()) {
+                return UpscaleOutcome.Cancelled
+            }
+
+            val tileSize = holder.tileSize
+            val overlapIn = TilePlan.clampOverlapIn(tileSize, effectiveSpec.overlap)
             val wm = plan.writeMask
             val blockOutSize = 8 * targetScale
             val ws = obtainWorkspace(
@@ -842,30 +957,92 @@ class OrtQnnUpscaler(
             val tileCount: Int
             when (plan) {
                 is FrameExecutionPlan.FullKeyframe -> {
-                    val gridPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
-                    when (
-                        val pipe = runTileGridPipeline(
-                            holder = holder,
-                            ws = ws,
-                            gridPlan = gridPlan,
-                            dirtyMask = null,
-                            extractSrcBitmap = softwareSrc,
-                            srcCoordinateScale = 1,
-                            unpremultiplyExtractAlpha = hasAlpha,
-                            blendAlphaSrcBitmap = if (hasAlpha) softwareSrc else null,
-                            dstBitmap = dstBitmap,
-                            applyAlphaFromSrc = hasAlpha,
-                            maskBlocks = wm?.blocks,
-                            maskBw = wm?.blockWidth ?: 0,
-                            maskBh = wm?.blockHeight ?: 0,
-                            blockOutSize = blockOutSize,
-                            isCancelled = isCancelled,
-                            labelPrefix = "FullKeyframe",
-                        )
-                    ) {
-                        is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
-                        is GridPipeResult.Failed -> return UpscaleOutcome.Failed(pipe.reason)
-                        is GridPipeResult.Ok -> tileCount = pipe.inferredTiles
+                    val fullPlan = TilePlan.create(srcW, srcH, tileSize, overlapIn, scale = targetScale)
+                    val roiInfo = if (wm == null) {
+                        NativeTileBridge.detectTightContentRoi(softwareSrc, minMarginPx = 16)
+                    } else {
+                        null
+                    }
+                    if (roiInfo != null && roiInfo.status == 2) {
+                        if (!NativeTileBridge.fillSolidMargins(
+                                dstBitmap, 0, 0, 0, 0,
+                                roiInfo.bgR, roiInfo.bgG, roiInfo.bgB, if (hasAlpha) roiInfo.bgA else 255,
+                            )
+                        ) {
+                            return UpscaleOutcome.Failed("Native fillSolidMargins failed on solid FullKeyframe")
+                        }
+                        tileCount = 0
+                    } else {
+                        var roiTrimmed = false
+                        val gridPlan = if (roiInfo != null && roiInfo.status == 1) {
+                            val roiPlan = TilePlan.createForRoi(
+                                inputWidth = srcW,
+                                inputHeight = srcH,
+                                roiX = roiInfo.roiX0,
+                                roiY = roiInfo.roiY0,
+                                roiW = roiInfo.roiX1 - roiInfo.roiX0,
+                                roiH = roiInfo.roiY1 - roiInfo.roiY0,
+                                tileSize = tileSize,
+                                overlapIn = overlapIn,
+                                scale = targetScale,
+                            )
+                            if (roiPlan.tileCount < fullPlan.tileCount) {
+                                roiTrimmed = true
+                                roiPlan
+                            } else {
+                                fullPlan
+                            }
+                        } else {
+                            fullPlan
+                        }
+                        if (roiTrimmed && roiInfo != null) {
+                            if (!NativeTileBridge.fillSolidMargins(
+                                    dstBitmap = dstBitmap,
+                                    roiOutX0 = roiInfo.roiX0 * targetScale,
+                                    roiOutY0 = roiInfo.roiY0 * targetScale,
+                                    roiOutX1 = roiInfo.roiX1 * targetScale,
+                                    roiOutY1 = roiInfo.roiY1 * targetScale,
+                                    bgR = roiInfo.bgR,
+                                    bgG = roiInfo.bgG,
+                                    bgB = roiInfo.bgB,
+                                    bgA = if (hasAlpha) roiInfo.bgA else 255,
+                                )
+                            ) {
+                                return UpscaleOutcome.Failed("Native fillSolidMargins failed on FullKeyframe")
+                            }
+                        }
+                        val enafFastHandle = resolveOfflineEnafFastHandle(spec, holder, perfMode)
+                        when (
+                            val pipe = runTileGridPipeline(
+                                holder = holder,
+                                ws = ws,
+                                gridPlan = gridPlan,
+                                dirtyMask = null,
+                                extractSrcBitmap = softwareSrc,
+                                srcCoordinateScale = 1,
+                                unpremultiplyExtractAlpha = hasAlpha,
+                                blendAlphaSrcBitmap = if (hasAlpha) softwareSrc else null,
+                                dstBitmap = dstBitmap,
+                                applyAlphaFromSrc = hasAlpha,
+                                maskBlocks = wm?.blocks,
+                                maskBw = wm?.blockWidth ?: 0,
+                                maskBh = wm?.blockHeight ?: 0,
+                                blockOutSize = blockOutSize,
+                                isCancelled = isCancelled,
+                                labelPrefix = "FullKeyframe",
+                                fastSessionHandle = enafFastHandle,
+                                enafEdgePermille = if (enafFastHandle != 0L) DEFAULT_ENAF_EDGE_PERMILLE else 0,
+                                enableTier15 = offlineBatchMode && tier15CpuBypassEnabled,
+                            )
+                        ) {
+                            is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
+                            is GridPipeResult.Failed -> return UpscaleOutcome.Failed(pipe.reason)
+                            is GridPipeResult.Ok -> {
+                                tileCount = pipe.inferredTiles
+                                lastFastRoutedTiles = pipe.fastRoutedTiles
+                                lastMildEdgeTiles = pipe.mildEdgeTiles
+                            }
+                        }
                     }
                 }
 
@@ -963,6 +1140,7 @@ class OrtQnnUpscaler(
                             onFirstCompileNotice = onFirstCompileNotice,
                         )
                     }
+                    val enafFastHandle = resolveOfflineEnafFastHandle(spec, holder, perfMode)
                     when (
                         val pipe = runTileGridPipeline(
                             holder = holder,
@@ -981,11 +1159,18 @@ class OrtQnnUpscaler(
                             blockOutSize = blockOutSize,
                             isCancelled = isCancelled,
                             labelPrefix = "PartialGrid",
+                            fastSessionHandle = enafFastHandle,
+                            enafEdgePermille = if (enafFastHandle != 0L) DEFAULT_ENAF_EDGE_PERMILLE else 0,
+                            enableTier15 = offlineBatchMode && tier15CpuBypassEnabled,
                         )
                     ) {
                         is GridPipeResult.Cancelled -> return UpscaleOutcome.Cancelled
                         is GridPipeResult.Failed -> return UpscaleOutcome.Failed(pipe.reason)
-                        is GridPipeResult.Ok -> tileCount = pipe.inferredTiles
+                        is GridPipeResult.Ok -> {
+                            tileCount = pipe.inferredTiles
+                            lastFastRoutedTiles = pipe.fastRoutedTiles
+                            lastMildEdgeTiles = pipe.mildEdgeTiles
+                        }
                     }
                 }
 
@@ -1070,7 +1255,7 @@ class OrtQnnUpscaler(
             val virtTile = tileSize / 2
             val virtOverlap = TilePlan.clampOverlapIn(virtTile, p1Overlap / 2)
             val p2OverlapOut = virtOverlap * targetScale
-            val hasAlpha = softwareSrc.hasAlpha()
+            val hasAlpha = softwareSrc.hasAlpha() && !NativeAnimBridge.isBitmapOpaque(softwareSrc)
             if (hasAlpha && !dstBitmap.hasAlpha()) {
                 dstBitmap.setHasAlpha(true)
             }
@@ -1522,9 +1707,48 @@ class OrtQnnUpscaler(
             val inferredTiles: Int,
             val solidTiles: Int = 0,
             val smoothTiles: Int = 0,
+            val fastRoutedTiles: Int = 0,
+            val mildEdgeTiles: Int = 0,
         ) : GridPipeResult()
         object Cancelled : GridPipeResult()
         data class Failed(val reason: String) : GridPipeResult()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    private fun resolveOfflineEnafFastHandle(
+        primarySpec: EnhanceModelSpec,
+        primaryHolder: OrtSessionHolder,
+        perfMode: String,
+    ): Long {
+        if (!offlineBatchMode || !enafRoutingEnabled) return 0L
+        if (primaryHolder !is NativeQnnHtpSessionHolder) return 0L
+        if (primarySpec.familyId !in HEAVY_ENAF_FAMILIES) return 0L
+        val fastSpecId = when (primaryHolder.nativeScale) {
+            2 -> "animejanai_compact_x2"
+            3 -> "realesr_animevideov3_x3"
+            4 -> "realesr_animevideov3_x4"
+            else -> return 0L
+        }
+        val fastSpec = modelRegistry.findModel(fastSpecId)
+            ?: (if (primaryHolder.nativeScale == 2) modelRegistry.findModel("animevideo_v3_x2") else null)
+            ?: return 0L
+        if (fastSpec.tileSize != primaryHolder.tileSize || fastSpec.scale != primaryHolder.nativeScale) {
+            return 0L
+        }
+        return try {
+            val fastHolder = getOrCreateSessionHolder(fastSpec, perfMode, onFirstCompileNotice = null)
+            if (fastHolder is NativeQnnHtpSessionHolder &&
+                fastHolder !== primaryHolder &&
+                fastHolder.tileSize == primaryHolder.tileSize &&
+                fastHolder.nativeScale == primaryHolder.nativeScale
+            ) {
+                fastHolder.nativeSessionHandle()
+            } else {
+                0L
+            }
+        } catch (_: Throwable) {
+            0L
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
@@ -1545,6 +1769,9 @@ class OrtQnnUpscaler(
         blockOutSize: Int,
         isCancelled: () -> Boolean,
         labelPrefix: String,
+        fastSessionHandle: Long = 0L,
+        enafEdgePermille: Int = 0,
+        enableTier15: Boolean = false,
     ): GridPipeResult {
         holder.executeTileGridFast(
             ws = ws,
@@ -1562,6 +1789,9 @@ class OrtQnnUpscaler(
             blockOutSize = blockOutSize,
             isCancelled = isCancelled,
             labelPrefix = labelPrefix,
+            fastSessionHandle = fastSessionHandle,
+            enafEdgePermille = enafEdgePermille,
+            enableTier15 = enableTier15,
         )?.let { return it }
         holder.bindWorkspaceBuffers(ws)
         if (dirtyMask != null && !ws.resetPartialStripPass(dstBitmap.width)) {
@@ -1971,10 +2201,10 @@ class OrtQnnUpscaler(
         perfMode: String,
         onFirstCompileNotice: (() -> Unit)?,
     ): OrtSessionHolder {
-        val cleanPerf = if (perfMode == EnhanceConfig.PERF_MODE_BALANCED) {
-            EnhanceConfig.PERF_MODE_BALANCED
-        } else {
-            EnhanceConfig.PERF_MODE_BURST
+        val cleanPerf = when (perfMode) {
+            EnhanceConfig.PERF_MODE_BALANCED -> EnhanceConfig.PERF_MODE_BALANCED
+            EnhanceConfig.PERF_MODE_SUSTAINED_HIGH -> EnhanceConfig.PERF_MODE_SUSTAINED_HIGH
+            else -> EnhanceConfig.PERF_MODE_BURST
         }
         val modelPrefix = "${spec.id}|${spec.sha256}|"
         val sessionKey = "$modelPrefix$cleanPerf"
@@ -1983,14 +2213,26 @@ class OrtQnnUpscaler(
             return cached
         }
 
-        // Never hold two simultaneous QNN/ORT sessions for the same model under different perfModes.
+        // Direct QNN HTP sessions apply perf profiles dynamically per execution without reopening
+        // the context binary or re-registering ION buffers! Re-key in place for 0 ms perf switching.
+        var reusedDirectHolder: NativeQnnHtpSessionHolder? = null
         val stalePerfIter = sessionCache.entries.iterator()
         while (stalePerfIter.hasNext()) {
             val entry = stalePerfIter.next()
             if (entry.key.startsWith(modelPrefix) && entry.key != sessionKey) {
-                entry.value.close()
+                val existing = entry.value
                 stalePerfIter.remove()
+                if (existing is NativeQnnHtpSessionHolder && reusedDirectHolder == null) {
+                    existing.updatePerfMode(cleanPerf)
+                    reusedDirectHolder = existing
+                } else {
+                    existing.close()
+                }
             }
+        }
+        if (reusedDirectHolder != null) {
+            sessionCache[sessionKey] = reusedDirectHolder
+            return reusedDirectHolder
         }
         val initStart = try {
             SystemClock.elapsedRealtime()
@@ -2205,19 +2447,19 @@ class OrtQnnUpscaler(
         val ctxBinFile = NativeQnnBridge.resolvePureSingleEpContextBinary(ctxOnnxFile) ?: return null
         val htpPath = QnnRuntimeEnv.resolveQnnHtpPath(appContext)
         val sysPath = QnnRuntimeEnv.resolveQnnSystemPath(appContext)
-        val burstMode = perfMode != EnhanceConfig.PERF_MODE_BALANCED
+        val perfProfileInt = NativeQnnBridge.perfModeToProfileInt(perfMode)
         return try {
             val opened = NativeQnnBridge.openSession(
                 htpPath = htpPath,
                 sysPath = sysPath,
                 ctxBinPath = ctxBinFile.absolutePath,
-                burstMode = burstMode,
+                perfProfile = perfProfileInt,
             ) ?: return null
             NativeQnnHtpSessionHolder(
                 opened = opened,
                 modelId = spec.id,
                 modelSha256 = modelSha256,
-                perfMode = perfMode,
+                initialPerfMode = perfMode,
             )
         } catch (t: Throwable) {
             EnhanceLog.w("Direct QNN HTP open failed for ${spec.id}; falling back to ORT QNN EP", t)
@@ -2273,6 +2515,11 @@ class OrtQnnUpscaler(
         perfMode: String,
     ): OrtSession {
         val htpPath = QnnRuntimeEnv.resolveQnnHtpPath(appContext)
+        val ortPerf = if (perfMode == EnhanceConfig.PERF_MODE_SUSTAINED_HIGH) {
+            "sustained_high_performance"
+        } else {
+            perfMode
+        }
         OrtSession.SessionOptions().use { opts ->
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             opts.addConfigEntry("ep.context_enable", "1")
@@ -2281,7 +2528,7 @@ class OrtQnnUpscaler(
             opts.addQnn(
                 mapOf(
                     "backend_path" to htpPath,
-                    "htp_performance_mode" to perfMode,
+                    "htp_performance_mode" to ortPerf,
                     "enable_htp_fp16_precision" to "1",
                     "htp_graph_finalization_optimization_mode" to "3",
                 )
@@ -2297,18 +2544,22 @@ class OrtQnnUpscaler(
         perfMode: String,
     ): OrtSession {
         val htpPath = QnnRuntimeEnv.resolveQnnHtpPath(appContext)
+        val ortPerf = if (perfMode == EnhanceConfig.PERF_MODE_SUSTAINED_HIGH) {
+            "sustained_high_performance"
+        } else {
+            perfMode
+        }
         OrtSession.SessionOptions().use { opts ->
             opts.addQnn(
                 mapOf(
                     "backend_path" to htpPath,
-                    "htp_performance_mode" to perfMode,
+                    "htp_performance_mode" to ortPerf,
                     "enable_htp_fp16_precision" to "1",
                 )
             )
             return env.createSession(ctxOnnxFile.absolutePath, opts)
         }
     }
-
     @RequiresApi(Build.VERSION_CODES.N)
     private fun createQnnGpuSession(
         env: OrtEnvironment,
@@ -2465,6 +2716,9 @@ private interface OrtSessionHolder : Closeable {
         blockOutSize: Int,
         isCancelled: () -> Boolean,
         labelPrefix: String,
+        fastSessionHandle: Long = 0L,
+        enafEdgePermille: Int = 0,
+        enableTier15: Boolean = false,
     ): OrtQnnUpscaler.GridPipeResult? = null
 }
 
@@ -2473,19 +2727,36 @@ private class NativeQnnHtpSessionHolder(
     opened: NativeQnnBridge.OpenedSession,
     override val modelId: String,
     override val modelSha256: String,
-    override val perfMode: String,
+    initialPerfMode: String,
 ) : OrtSessionHolder {
 
     override val backend: EnhanceBackend = EnhanceBackend.QNN_HTP
-    override val engineTag: String = if (opened.ionZeroCopy) "direct_qnn_ion" else "direct_qnn_raw"
+    override val engineTag: String = when {
+        opened.ionZeroCopy && opened.asyncQueueEnabled -> "direct_qnn_ion_async"
+        opened.ionZeroCopy -> "direct_qnn_ion"
+        else -> "direct_qnn_raw"
+    }
     override val tileSize: Int = opened.tileSize
     override val nativeScale: Int = opened.nativeScale
     override val inputBufferFormat: Int = opened.inputBufferFormat
     override val outputBufferFormat: Int = opened.outputBufferFormat
 
-    private val burstMode: Boolean = perfMode != EnhanceConfig.PERF_MODE_BALANCED
+    @Volatile
+    private var currentPerfMode: String = initialPerfMode
+    override val perfMode: String get() = currentPerfMode
+
+    @Volatile
+    private var currentPerfProfileInt: Int = NativeQnnBridge.perfModeToProfileInt(initialPerfMode)
+
+    fun updatePerfMode(newPerfMode: String) {
+        currentPerfMode = newPerfMode
+        currentPerfProfileInt = NativeQnnBridge.perfModeToProfileInt(newPerfMode)
+    }
+
     @Volatile
     private var nativeHandle: Long = opened.handle
+
+    fun nativeSessionHandle(): Long = nativeHandle
 
     override fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace) {
         check(
@@ -2512,7 +2783,7 @@ private class NativeQnnHtpSessionHolder(
                 inByteBuffer = slot.inputByteBuffer,
                 outByteBuffer = slot.modelOutputByteBuffer,
                 slotIndex = s,
-                burstMode = burstMode,
+                perfProfile = currentPerfProfileInt,
             )
         ) {
             "NativeQnnBridge.executeSingleSlotBuffers failed on $modelId (slot=$s)"
@@ -2543,6 +2814,9 @@ private class NativeQnnHtpSessionHolder(
         blockOutSize: Int,
         isCancelled: () -> Boolean,
         labelPrefix: String,
+        fastSessionHandle: Long,
+        enafEdgePermille: Int,
+        enableTier15: Boolean,
     ): OrtQnnUpscaler.GridPipeResult {
         val handle = nativeHandle
         if (handle == 0L) {
@@ -2569,20 +2843,24 @@ private class NativeQnnHtpSessionHolder(
             applyAlphaFromSrc = applyAlphaFromSrc,
             effectiveTileOutSize = ws.tileOutSize,
             overlapOut = gridPlan.overlapOut,
-            burstMode = burstMode,
             cancelCheck = cancelBridge,
+            perfProfile = currentPerfProfileInt,
+            fastHandle = fastSessionHandle,
+            enafEdgePermille = enafEdgePermille,
+            enableTier15 = enableTier15,
         )
         return when (stats.status) {
             NativeQnnBridge.GRID_STATUS_OK -> OrtQnnUpscaler.GridPipeResult.Ok(
                 inferredTiles = stats.inferredTiles,
                 solidTiles = stats.solidTiles,
                 smoothTiles = stats.smoothTiles,
+                fastRoutedTiles = stats.fastRoutedTiles,
+                mildEdgeTiles = stats.mildEdgeTiles,
             )
             NativeQnnBridge.GRID_STATUS_CANCELLED -> OrtQnnUpscaler.GridPipeResult.Cancelled
             else -> OrtQnnUpscaler.GridPipeResult.Failed("Direct QNN $labelPrefix executeTileGrid failed")
         }
     }
-
     override fun clearPinnedTensors() = Unit
 
     override fun close() {
@@ -2656,8 +2934,9 @@ private class Api24OrtSessionHolder(
 
         val inInfo = inEntry.value.info as? TensorInfo
         val inRawShape = inInfo?.shape
-        val inIsNhwc = inRawShape != null && inRawShape.size == 4 && inRawShape[3] == 3L && inRawShape[1] != 3L
-        inputBufferFormat = resolveBufferFormat(inInfo?.onnxType, inIsNhwc)
+        val inIsLumaNhwc = inRawShape != null && inRawShape.size == 4 && inRawShape[3] == 1L && inRawShape[1] >= 32L
+        val inIsNhwc = inIsLumaNhwc || (inRawShape != null && inRawShape.size == 4 && inRawShape[3] == 3L && inRawShape[1] != 3L)
+        inputBufferFormat = resolveBufferFormat(inInfo?.onnxType, inIsNhwc, inIsLumaNhwc)
         val resolvedTile = if (inRawShape != null && inRawShape.size == 4) {
             val dim = if (inIsNhwc) inRawShape[1] else inRawShape[2]
             if (dim > 0L) dim.toInt() else fallbackTileSize
@@ -2668,8 +2947,9 @@ private class Api24OrtSessionHolder(
 
         val outInfo = outEntry.value.info as? TensorInfo
         val outRawShape = outInfo?.shape
-        val outIsNhwc = outRawShape != null && outRawShape.size == 4 && outRawShape[3] == 3L && outRawShape[1] != 3L
-        outputBufferFormat = resolveBufferFormat(outInfo?.onnxType, outIsNhwc)
+        val outIsLumaNhwc = outRawShape != null && outRawShape.size == 4 && outRawShape[3] == 1L && outRawShape[1] >= 32L
+        val outIsNhwc = outIsLumaNhwc || (outRawShape != null && outRawShape.size == 4 && outRawShape[3] == 3L && outRawShape[1] != 3L)
+        outputBufferFormat = resolveBufferFormat(outInfo?.onnxType, outIsNhwc, outIsLumaNhwc)
         val resolvedOutH = if (outRawShape != null && outRawShape.size == 4) {
             val dim = if (outIsNhwc) outRawShape[1] else outRawShape[2]
             if (dim > 0L) dim.toInt() else resolvedTile * fallbackNativeScale
@@ -2682,15 +2962,17 @@ private class Api24OrtSessionHolder(
             fallbackNativeScale.coerceIn(2, 4)
         }
         tileOutSize = resolvedTile * nativeScale
+        val inCh = if (inIsLumaNhwc) 1L else 3L
+        val outCh = if (outIsLumaNhwc) 1L else 3L
         inputShape = if (inIsNhwc) {
-            longArrayOf(1L, tileSize.toLong(), tileSize.toLong(), 3L)
+            longArrayOf(1L, tileSize.toLong(), tileSize.toLong(), inCh)
         } else {
-            longArrayOf(1L, 3L, tileSize.toLong(), tileSize.toLong())
+            longArrayOf(1L, inCh, tileSize.toLong(), tileSize.toLong())
         }
         outputShape = if (outIsNhwc) {
-            longArrayOf(1L, tileOutSize.toLong(), tileOutSize.toLong(), 3L)
+            longArrayOf(1L, tileOutSize.toLong(), tileOutSize.toLong(), outCh)
         } else {
-            longArrayOf(1L, 3L, tileOutSize.toLong(), tileOutSize.toLong())
+            longArrayOf(1L, outCh, tileOutSize.toLong(), tileOutSize.toLong())
         }
     }
 
@@ -2808,10 +3090,13 @@ private class Api24OrtSessionHolder(
     }
 
     companion object {
-        private fun resolveBufferFormat(onnxType: TensorInfo.OnnxTensorType?, isNhwc: Boolean): Int {
+        private fun resolveBufferFormat(onnxType: TensorInfo.OnnxTensorType?, isNhwc: Boolean, isLuma: Boolean = false): Int {
             return when (onnxType) {
-                TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 ->
-                    if (isNhwc) NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8 else NativeTileBridge.BUFFER_FORMAT_NCHW_UINT8
+                TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 -> when {
+                    isLuma && isNhwc -> NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8_LUMA
+                    isNhwc -> NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8
+                    else -> NativeTileBridge.BUFFER_FORMAT_NCHW_UINT8
+                }
                 TensorInfo.OnnxTensorType.ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ->
                     if (isNhwc) NativeTileBridge.BUFFER_FORMAT_NHWC_FP16 else NativeTileBridge.BUFFER_FORMAT_NCHW_FP16
                 else ->
@@ -2821,7 +3106,8 @@ private class Api24OrtSessionHolder(
 
         private fun toOnnxJavaType(bufferFormat: Int): OnnxJavaType = when (bufferFormat) {
             NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8,
-            NativeTileBridge.BUFFER_FORMAT_NCHW_UINT8 -> OnnxJavaType.UINT8
+            NativeTileBridge.BUFFER_FORMAT_NCHW_UINT8,
+            NativeTileBridge.BUFFER_FORMAT_NHWC_UINT8_LUMA -> OnnxJavaType.UINT8
             NativeTileBridge.BUFFER_FORMAT_NCHW_FP16,
             NativeTileBridge.BUFFER_FORMAT_NHWC_FP16 -> OnnxJavaType.FLOAT16
             else -> OnnxJavaType.FLOAT

@@ -38,6 +38,7 @@ import com.hippo.unifile.UniFile
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.robolectric.RuntimeEnvironment
@@ -496,7 +497,7 @@ class OfflineTurboPipelineTest {
                 val lookup = cache.lookup(src, 2, "animevideo_v3", geo)
                 assertTrue(lookup is OfflineStaticAnchorCache.LookupOutcome.FullPage)
                 val fut = cache.recordCompletedPage(src, out, 2, "animevideo_v3", lookup)
-                fut?.complete(byteArrayOf(page.toByte()))
+                fut?.complete(EncodedStaticImage(byteArrayOf(page.toByte()), "jpg"))
                 out.recycle()
                 prevSrc?.recycle()
                 prevSrc = lastSrc
@@ -517,6 +518,62 @@ class OfflineTurboPipelineTest {
         }
         prevSrc?.recycle()
         lastSrc?.recycle()
+    }
+
+    @Test
+    fun exactDuplicateRetainsAtomicExtensionAfterAnchorSlotEvictedWhileEncodeInFlight() {
+        val cache = OfflineStaticAnchorCache(
+            maxTotalBytes = 16L * 1024L * 1024L,
+            maxSingleSlotBytes = 8L * 1024L * 1024L,
+        )
+        val w = 64
+        val h = 64
+        val geo = TileGeometry(64, 8, 16, 2)
+        val bitmaps = ArrayList<Bitmap>()
+        fun makeSolid(color: Int, sizeW: Int = w, sizeH: Int = h): Bitmap =
+            Bitmap.createBitmap(sizeW, sizeH, Bitmap.Config.ARGB_8888).also {
+                it.eraseColor(color)
+                bitmaps.add(it)
+            }
+        try {
+            cache.use {
+                // Page 0 (scene A): recorded while its .jpg encode is still in flight
+                val srcA = makeSolid(Color.rgb(20, 40, 200))
+                val outA = makeSolid(Color.rgb(20, 40, 200), w * 2, h * 2)
+                val lookupA = cache.lookup(srcA, 2, "animevideo_v3", geo)
+                assertTrue(lookupA is OfflineStaticAnchorCache.LookupOutcome.FullPage)
+                val inFlightFutureA = cache.recordCompletedPage(srcA, outA, 2, "animevideo_v3", lookupA, pageIdx = 0)
+                assertNotNull(inFlightFutureA)
+
+                // Page 1 (duplicate of A): matches slot 0 before Stage 3 finishes encoding A
+                val dupA = makeSolid(Color.rgb(20, 40, 200))
+                val lookupDup = cache.lookup(dupA, 2, "animevideo_v3", geo)
+                assertTrue(lookupDup is OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate)
+                val dupOutcome = lookupDup as OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate
+
+                // Pages 2 & 3 (scenes B, C): completely evict A's slot from RAM slots[0..1]
+                for ((idx, color) in listOf(2 to Color.rgb(220, 30, 30), 3 to Color.rgb(30, 210, 40))) {
+                    val src = makeSolid(color)
+                    val out = makeSolid(color, w * 2, h * 2)
+                    val lkp = cache.lookup(src, 2, "animevideo_v3", geo)
+                    cache.recordCompletedPage(src, out, 2, "animevideo_v3", lkp, pageIdx = idx)
+                }
+
+                // Stage 3 finally completes A with .jpg bytes AFTER A was evicted from slots[]
+                val expectedBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+                inFlightFutureA!!.complete(EncodedStaticImage(expectedBytes, "jpg"))
+
+                // Page 1's duplicate job must receive BOTH the exact .jpg bytes and "jpg" extension
+                val resolved = dupOutcome.encodeResult.await()
+                assertNotNull(resolved)
+                assertEquals("jpg", resolved!!.extension)
+                assertTrue(expectedBytes.contentEquals(resolved.bytes))
+            }
+        } finally {
+            for (b in bitmaps) {
+                if (!b.isRecycled) b.recycle()
+            }
+        }
     }
 
     @Test
@@ -708,6 +765,130 @@ class OfflineTurboPipelineTest {
                 px[off + x] = color
             }
         }
+    }
+
+    @Test
+    fun interleavedCgPackRecallsHistoricalAnchorsFromDiskAcrossMoreThanTwoScenes() {
+        val root = tempFolder.newFolder("turbo_k64_disk_recall")
+        val manager = OfflineEnhanceManager(
+            indexFile = File(root, "offline/index.json"),
+            outputRootProvider = { UniFile.fromFile(File(root, "ehviewer_enhanced").apply { mkdirs() }) },
+            serviceStarter = null,
+        )
+        // 3 totally distinct CG bases interleaved: A0, B0, C0, A1 (small edit on A0), B0_dup (exact dup of B0)
+        // With old 2-slot RAM cache, A0 and B0 were evicted by C0; K=64 historical disk recall must catch BOTH!
+        val w = 320
+        val h = 320
+        val baseA = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, (x * 2 + 20) and 0xFF, (y * 3 + 30) and 0xFF, 60)
+        }
+        val baseB = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 220 - ((x / 2) and 0x7F), 40, (y * 2 + 90) and 0xFF)
+        }
+        val baseC = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 30, 210 - ((y / 2) and 0x7F), 200 - ((x / 2) and 0x7F))
+        }
+        val varA1 = baseA.clone().also { paintRect(it, w, 120, 120, 32, 32, Color.rgb(250, 250, 20)) }
+        val pages = listOf(
+            encodePng(w, h, baseA),
+            encodePng(w, h, baseB),
+            encodePng(w, h, baseC),
+            encodePng(w, h, varA1),
+            encodePng(w, h, baseB),
+        )
+        val info = DownloadInfo(8001L).apply { title = "Interleaved CG"; total = pages.size }
+        val rec = manager.enqueueBatch(
+            infos = listOf(info),
+            scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            staticModelId = "animevideo_v3",
+            animatedModelId = "animejanai_ultracompact",
+        ).single()
+        val outputDir = manager.resolveOrCreateOutputDir(rec)!!
+        val outUriStr = outputDir.uri.toString()
+        manager.updateRecord(rec.gid, status = OfflineEnhanceStatus.RUNNING, outputDirUri = outUriStr)
+
+        val stats = OfflineTurboPipeline.execute(
+            manager = manager,
+            record = manager.getRecord(rec.gid)!!,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = pages.size,
+            pageNameAt = { idx -> String.format("%04d.png", idx + 1) },
+            pageBytesAt = { idx -> pages[idx] },
+            pageInputAt = { idx -> OfflineTurboPipeline.PrefetchedPageInput.InMemory(pages[idx]) },
+            tileGeometryHook = { _, scale -> TileGeometry(256, 16, 16 * scale, scale) },
+            staticUpscaleHook = { src, dst, plan, modelId, scale, _ ->
+                val tiles = deterministicNearest2xWithPlan(src, dst, plan)
+                UpscaleOutcome.Success(dst, EnhanceBackend.ORT_CPU, 2L, tiles, modelId, scale)
+            },
+            staticImageEncodeHook = { bmp, _ ->
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                EncodedStaticImage(baos.toByteArray(), "png")
+            },
+            groupCommitMaxPages = 1,
+        )
+
+        assertEquals(5, stats.enhancedPages)
+        assertTrue("Expected disk recall hit on interleaved CG A1/B0_dup, got ${stats.diskRecallHits}", stats.diskRecallHits >= 1)
+        assertTrue("Expected CG-diff or duplicate hit via K=64 index", stats.cgDiffHits + stats.duplicateHits >= 1)
+    }
+
+    @Test
+    fun byteBudgetGateAllowsParallelLargeEncodesAndRespectsCap() {
+        val gate = ByteBudgetGate(maxBytes = 128L * 1024L * 1024L, maxSlots = 4)
+        val r1 = gate.acquire(64L * 1024L * 1024L) { false }
+        val r2 = gate.acquire(64L * 1024L * 1024L) { false }
+        assertEquals(64L * 1024L * 1024L, r1)
+        assertEquals(64L * 1024L * 1024L, r2)
+        gate.release(r1)
+        gate.release(r2)
+        assertTrue(gate.drainAll { false })
+    }
+
+    @Test
+    fun offlineThermalGovernorStepsThroughBurstSustainedHighAndBalanced() {
+        val ctx = RuntimeEnvironment.getApplication()
+        ImageEnhanceManager.resetForTest()
+        val mgr = ImageEnhanceManager.getInstance(ctx)
+        try {
+            assertEquals(
+                EnhanceConfig.PERF_MODE_BURST,
+                mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_NONE, 1_000L, 0.35f, 60),
+            )
+            assertEquals(
+                EnhanceConfig.PERF_MODE_SUSTAINED_HIGH,
+                mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_NONE, 2_000L, 0.80f, 10),
+            )
+            assertEquals(
+                EnhanceConfig.PERF_MODE_SUSTAINED_HIGH,
+                mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_NONE, 2_500L, Float.NaN, 80),
+            )
+            assertEquals(
+                EnhanceConfig.PERF_MODE_SUSTAINED_HIGH,
+                mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_LIGHT, 3_000L, 0.50f, 5),
+            )
+            assertEquals(
+                EnhanceConfig.PERF_MODE_BALANCED,
+                mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_MODERATE, 4_000L, 0.85f, 5),
+            )
+        } finally {
+            ImageEnhanceManager.resetForTest()
+        }
+    }
+
+    @Test
+    fun fastImageEncoderOutputsJpgForOpaqueAndWebpForTransparent() {
+        val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.rgb(120, 180, 220))
+        val jpg = OfflineFastImageEncoder.encode(bmp, knownOpaque = true, mode = OfflineFastImageEncoder.CodecMode.AUTO_FAST)
+        assertTrue(jpg != null && jpg.extension == "jpg" && jpg.bytes.isNotEmpty())
+        val webp = OfflineFastImageEncoder.encode(bmp, knownOpaque = false, mode = OfflineFastImageEncoder.CodecMode.AUTO_FAST)
+        assertTrue(webp != null && webp.extension == "webp" && webp.bytes.isNotEmpty())
+        bmp.recycle()
     }
 
     private fun expectedNearest2x(srcPx: IntArray, w: Int, h: Int): IntArray {

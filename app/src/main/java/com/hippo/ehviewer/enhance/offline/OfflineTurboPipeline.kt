@@ -68,10 +68,9 @@ import kotlin.math.min
  */
 internal object StaticWebpFastEncoder {
     const val DEFAULT_TURBO_WEBP_QUALITY = 90
-    const val DEFAULT_TURBO_WEBP_METHOD = 2
+    const val DEFAULT_TURBO_WEBP_METHOD = 0
     const val DEFAULT_TURBO_WEBP_THREADS = 1
     private const val NATIVE_FALLBACK_MAX_PIXELS = 4_000_000L
-
     fun encode(
         bitmap: Bitmap,
         quality: Int = DEFAULT_TURBO_WEBP_QUALITY,
@@ -294,11 +293,98 @@ internal class OneShotValue<T> {
         latch.await()
         return value
     }
+
+    fun await(timeoutMs: Long): T? {
+        if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            return null
+        }
+        return value
+    }
+}
+
+internal class ByteBudgetGate(
+    val maxBytes: Long,
+    val maxSlots: Int,
+) {
+    private val lock = Object()
+    private var usedBytes: Long = 0L
+    private var usedSlots: Int = 0
+
+    fun acquire(costBytes: Long, isCancelled: () -> Boolean): Long {
+        val clamped = costBytes.coerceIn(MIN_RESERVE_BYTES, maxBytes)
+        synchronized(lock) {
+            while (!isCancelled()) {
+                val canTake = usedSlots < maxSlots && (usedSlots == 0 || usedBytes + clamped <= maxBytes)
+                if (canTake) {
+                    usedBytes += clamped
+                    usedSlots++
+                    return clamped
+                }
+                try {
+                    lock.wait(100L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return -1L
+                }
+            }
+            return -1L
+        }
+    }
+
+    fun drainAll(isCancelled: () -> Boolean): Boolean {
+        synchronized(lock) {
+            while (!isCancelled()) {
+                if (usedSlots == 0) return true
+                try {
+                    lock.wait(100L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return false
+        }
+    }
+
+    fun release(reservedBytes: Long) {
+        if (reservedBytes <= 0L) return
+        synchronized(lock) {
+            usedBytes = (usedBytes - reservedBytes).coerceAtLeast(0L)
+            usedSlots = (usedSlots - 1).coerceAtLeast(0)
+            lock.notifyAll()
+        }
+    }
+
+    companion object {
+        private const val MIN_RESERVE_BYTES = 4L * 1024L * 1024L
+    }
+}
+
+internal class RefCountedBitmap(
+    val bitmap: Bitmap,
+    private val onZero: (Bitmap) -> Unit,
+) {
+    private val refs = AtomicInteger(1)
+
+    fun retain(): Boolean {
+        while (true) {
+            val cur = refs.get()
+            if (cur <= 0) return false
+            if (refs.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
+    fun release() {
+        if (refs.decrementAndGet() == 0) {
+            onZero(bitmap)
+        }
+    }
 }
 
 internal class OfflineStaticAnchorCache(
     val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
     val maxSingleSlotBytes: Long = DEFAULT_MAX_SINGLE_SLOT_BYTES,
+    val maxHistoryEntries: Int = DEFAULT_MAX_HISTORY_ENTRIES,
 ) : Closeable {
 
     internal class AnchorSlot(
@@ -307,7 +393,10 @@ internal class OfflineStaticAnchorCache(
         var signature: Long,
         var scale: Int,
         var modelId: String,
-        var encodeResult: OneShotValue<ByteArray>,
+        var encodeResult: OneShotValue<EncodedStaticImage>,
+        var pageIdx: Int = -1,
+        var outRef: RefCountedBitmap? = null,
+        var srcReleaser: ((Bitmap) -> Unit)? = null,
     ) : Closeable {
         val width: Int get() = srcBitmap.width
         val height: Int get() = srcBitmap.height
@@ -315,14 +404,53 @@ internal class OfflineStaticAnchorCache(
             get() = BoundedBitmapPool.bitmapByteSize(srcBitmap) + BoundedBitmapPool.bitmapByteSize(outBitmap)
 
         override fun close() {
+            val sr = srcReleaser
+            if (sr != null) {
+                srcReleaser = null
+                sr.invoke(srcBitmap)
+            } else if (!srcBitmap.isRecycled) {
+                srcBitmap.recycle()
+            }
+            val or = outRef
+            if (or != null) {
+                outRef = null
+                or.release()
+            } else if (!outBitmap.isRecycled) {
+                outBitmap.recycle()
+            }
+        }
+    }
+
+    internal data class HistoricalAnchorEntry(
+        val pageIdx: Int,
+        val width: Int,
+        val height: Int,
+        val scale: Int,
+        val modelId: String,
+        val signature: Long,
+        val coarseLuma4x4: ByteArray,
+    )
+
+    internal fun interface HistoricalPageLoader {
+        /** Loads `(srcBitmap, enhancedOutBitmap, committedEncodedBytesOrNull, committedExtension)` for a completed historical page. */
+        fun load(entry: HistoricalAnchorEntry): LoadedHistoricalPage?
+    }
+
+    internal class LoadedHistoricalPage(
+        val srcBitmap: Bitmap,
+        val outBitmap: Bitmap?,
+        val encodedBytes: ByteArray?,
+        val extension: String,
+    ) : Closeable {
+        override fun close() {
             if (!srcBitmap.isRecycled) srcBitmap.recycle()
-            if (!outBitmap.isRecycled) outBitmap.recycle()
+            if (outBitmap != null && !outBitmap.isRecycled) outBitmap.recycle()
         }
     }
 
     sealed interface LookupOutcome {
         data class ExactDuplicate(
-            val encodeResult: OneShotValue<ByteArray>,
+            val encodeResult: OneShotValue<EncodedStaticImage>,
             val outBitmapSnapshot: Bitmap,
             val modelId: String,
             val scale: Int,
@@ -339,9 +467,11 @@ internal class OfflineStaticAnchorCache(
     }
 
     private val slots = arrayOfNulls<AnchorSlot>(2)
+    private val historyIndex = ArrayDeque<HistoricalAnchorEntry>()
 
     val duplicateHitCount = AtomicInteger(0)
     val cgDiffHitCount = AtomicInteger(0)
+    val diskRecallHitCount = AtomicInteger(0)
     val bitmapAllocationCount = AtomicInteger(0)
 
     fun lookup(
@@ -349,12 +479,15 @@ internal class OfflineStaticAnchorCache(
         targetScale: Int,
         modelFamilyId: String,
         tileGeo: TileGeometry,
+        historicalLoader: HistoricalPageLoader? = null,
+        precomputedSig: Long? = null,
+        precomputedCoarse: ByteArray? = null,
     ): LookupOutcome {
         val w = srcBitmap.width
         val h = srcBitmap.height
         if (w <= 0 || h <= 0) return LookupOutcome.FullPage
 
-        val curSig = TemporalFrameAnalyzer.computeSignature(srcBitmap)
+        val curSig = precomputedSig ?: TemporalFrameAnalyzer.computeSignature(srcBitmap)
         val candidates = ArrayList<Pair<Int, AnchorSlot>>(2)
         for (i in slots.indices) {
             val s = slots[i] ?: continue
@@ -368,40 +501,129 @@ internal class OfflineStaticAnchorCache(
                 candidates.add(i to s)
             }
         }
-        if (candidates.isEmpty()) return LookupOutcome.FullPage
-
-        candidates.sortBy { (_, slot) -> java.lang.Long.bitCount(curSig xor slot.signature) }
 
         var bestSlotIdx = -1
         var bestSlot: AnchorSlot? = null
         var bestDiff: TemporalDiffResult? = null
 
-        for ((slotIdx, slot) in candidates) {
-            // < 2 us 64-point sparse RGB pre-filter so unrelated comic pages skip full diff scan immediately.
-            if (quickSparseChangedFraction(srcBitmap, slot.srcBitmap) > MAX_CG_DIFF_DIRTY_FRACTION) {
-                continue
-            }
-            val diff = TemporalFrameAnalyzer.analyzeDiff(
-                curBitmap = srcBitmap,
-                refBitmap = slot.srcBitmap,
-                format = AnimHeader.FORMAT_GIF, // Strict static lossless-equivalent threshold (maxRgb <= 3)
-                dx = 0,
-                dy = 0,
-                rfMargin = tileGeo.overlapIn,
-            )
-            if (diff.isIdentical && exactBitmapsEqual(srcBitmap, slot.srcBitmap)) {
-                duplicateHitCount.incrementAndGet()
-                return LookupOutcome.ExactDuplicate(
-                    encodeResult = slot.encodeResult,
-                    outBitmapSnapshot = slot.outBitmap,
-                    modelId = slot.modelId,
-                    scale = slot.scale,
+        if (candidates.isNotEmpty()) {
+            candidates.sortBy { (_, slot) -> java.lang.Long.bitCount(curSig xor slot.signature) }
+            for ((slotIdx, slot) in candidates) {
+                // < 2 us 64-point sparse RGB pre-filter so unrelated comic pages skip full diff scan immediately.
+                if (quickSparseChangedFraction(srcBitmap, slot.srcBitmap) > MAX_CG_DIFF_DIRTY_FRACTION) {
+                    continue
+                }
+                val diff = TemporalFrameAnalyzer.analyzeDiff(
+                    curBitmap = srcBitmap,
+                    refBitmap = slot.srcBitmap,
+                    format = AnimHeader.FORMAT_GIF, // Strict static lossless-equivalent threshold (maxRgb <= 3)
+                    dx = 0,
+                    dy = 0,
+                    rfMargin = tileGeo.overlapIn,
                 )
+                if (diff.isIdentical && exactBitmapsEqual(srcBitmap, slot.srcBitmap)) {
+                    duplicateHitCount.incrementAndGet()
+                    return LookupOutcome.ExactDuplicate(
+                        encodeResult = slot.encodeResult,
+                        outBitmapSnapshot = slot.outBitmap,
+                        modelId = slot.modelId,
+                        scale = slot.scale,
+                    )
+                }
+                if (bestDiff == null || diff.dirtyBlockCount < bestDiff.dirtyBlockCount) {
+                    bestSlotIdx = slotIdx
+                    bestSlot = slot
+                    bestDiff = diff
+                }
             }
-            if (bestDiff == null || diff.dirtyBlockCount < bestDiff.dirtyBlockCount) {
-                bestSlotIdx = slotIdx
-                bestSlot = slot
-                bestDiff = diff
+        }
+
+        val ramHitValid = bestDiff != null && bestSlot != null && bestDiff.totalBlocks > 0 &&
+            bestDiff.dirtyBlockCount.toLong() * 100L < bestDiff.totalBlocks.toLong() * MAX_CG_DIFF_DIRTY_PERCENT
+
+        // Gallery-wide K=64 historical pHash + 4x4 coarse luma recall (handles interleaved CG sets A1,B1,A2,B2)
+        if (!ramHitValid && historicalLoader != null && historyIndex.isNotEmpty()) {
+            val curCoarse = precomputedCoarse ?: computeCoarse4x4Luma(srcBitmap)
+            val hotIndices = HashSet<Int>(2)
+            for (s in slots) {
+                if (s != null && s.pageIdx >= 0) hotIndices.add(s.pageIdx)
+            }
+            val histCandidates = ArrayList<Pair<Int, HistoricalAnchorEntry>>(4)
+            for (entry in historyIndex) {
+                if (entry.pageIdx in hotIndices) continue
+                if (entry.width != w || entry.height != h ||
+                    entry.scale != targetScale || entry.modelId != modelFamilyId
+                ) {
+                    continue
+                }
+                val hamming = java.lang.Long.bitCount(curSig xor entry.signature)
+                if (hamming > HISTORY_MAX_HAMMING) continue
+                val coarseDiff = coarse4x4ChangedCells(curCoarse, entry.coarseLuma4x4)
+                if (coarseDiff > HISTORY_MAX_COARSE_CHANGED_CELLS) continue
+                histCandidates.add((coarseDiff * 64 + hamming) to entry)
+            }
+            if (histCandidates.isNotEmpty()) {
+                histCandidates.sortBy { it.first }
+                val probeLimit = min(2, histCandidates.size)
+                for (cIdx in 0 until probeLimit) {
+                    val entry = histCandidates[cIdx].second
+                    val loaded = try {
+                        historicalLoader.load(entry)
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    var keepLoadedInSlot = false
+                    try {
+                        if (loaded.srcBitmap.width != w || loaded.srcBitmap.height != h) continue
+                        if (quickSparseChangedFraction(srcBitmap, loaded.srcBitmap) > MAX_CG_DIFF_DIRTY_FRACTION) {
+                            continue
+                        }
+                        val diff = TemporalFrameAnalyzer.analyzeDiff(
+                            curBitmap = srcBitmap,
+                            refBitmap = loaded.srcBitmap,
+                            format = AnimHeader.FORMAT_GIF,
+                            dx = 0,
+                            dy = 0,
+                            rfMargin = tileGeo.overlapIn,
+                        )
+                        if (diff.isIdentical && exactBitmapsEqual(srcBitmap, loaded.srcBitmap) &&
+                            loaded.encodedBytes != null && loaded.encodedBytes.isNotEmpty()
+                        ) {
+                            val promoted = promoteLoadedToRecentSlot(entry, loaded)
+                            if (promoted != null) {
+                                keepLoadedInSlot = true
+                                duplicateHitCount.incrementAndGet()
+                                diskRecallHitCount.incrementAndGet()
+                                return LookupOutcome.ExactDuplicate(
+                                    encodeResult = promoted.encodeResult,
+                                    outBitmapSnapshot = promoted.outBitmap,
+                                    modelId = promoted.modelId,
+                                    scale = promoted.scale,
+                                )
+                            }
+                        }
+                        if (loaded.outBitmap != null && !loaded.outBitmap.isRecycled &&
+                            loaded.outBitmap.width == w * targetScale &&
+                            loaded.outBitmap.height == h * targetScale &&
+                            diff.totalBlocks > 0 &&
+                            diff.dirtyBlockCount.toLong() * 100L < diff.totalBlocks.toLong() * MAX_CG_DIFF_DIRTY_PERCENT
+                        ) {
+                            val promoted = promoteLoadedToRecentSlot(entry, loaded)
+                            if (promoted != null) {
+                                keepLoadedInSlot = true
+                                diskRecallHitCount.incrementAndGet()
+                                bestSlotIdx = 1
+                                bestSlot = promoted
+                                bestDiff = diff
+                                break
+                            }
+                        }
+                    } finally {
+                        if (!keepLoadedInSlot) {
+                            loaded.close()
+                        }
+                    }
+                }
             }
         }
 
@@ -412,7 +634,6 @@ internal class OfflineStaticAnchorCache(
         ) {
             return LookupOutcome.FullPage
         }
-
         val tilePlan = TilePlan.create(
             inputWidth = w,
             inputHeight = h,
@@ -514,13 +735,139 @@ internal class OfflineStaticAnchorCache(
         )
     }
 
+    private fun promoteLoadedToRecentSlot(
+        entry: HistoricalAnchorEntry,
+        loaded: LoadedHistoricalPage,
+    ): AnchorSlot? {
+        val outBmp = loaded.outBitmap ?: return null
+        val srcBmp = loaded.srcBitmap
+        val bytesNeeded = BoundedBitmapPool.bitmapByteSize(srcBmp) + BoundedBitmapPool.bitmapByteSize(outBmp)
+        if (bytesNeeded > maxSingleSlotBytes || bytesNeeded > maxTotalBytes) return null
+        val fut = OneShotValue<EncodedStaticImage>()
+        if (loaded.encodedBytes != null && loaded.encodedBytes.isNotEmpty()) {
+            fut.complete(EncodedStaticImage(loaded.encodedBytes, loaded.extension))
+        }
+        val s0 = slots[0]
+        if (s0 != null && s0.byteFootprint + bytesNeeded > maxTotalBytes) {
+            s0.close()
+            slots[0] = null
+        }
+        slots[1]?.close()
+        val promoted = AnchorSlot(
+            srcBitmap = srcBmp,
+            outBitmap = outBmp,
+            signature = entry.signature,
+            scale = entry.scale,
+            modelId = entry.modelId,
+            encodeResult = fut,
+            pageIdx = entry.pageIdx,
+        )
+        slots[1] = promoted
+        return promoted
+    }
+
+    fun recordCompletedPageZeroCopy(
+        srcBitmap: Bitmap,
+        outRef: RefCountedBitmap,
+        scale: Int,
+        modelId: String,
+        lookup: LookupOutcome,
+        pageIdx: Int,
+        precomputedSig: Long,
+        precomputedCoarse: ByteArray,
+        srcReleaser: (Bitmap) -> Unit,
+    ): Pair<OneShotValue<EncodedStaticImage>?, Boolean> {
+        if (pageIdx >= 0 && maxHistoryEntries > 0) {
+            val histEntry = HistoricalAnchorEntry(
+                pageIdx = pageIdx,
+                width = srcBitmap.width,
+                height = srcBitmap.height,
+                scale = scale,
+                modelId = modelId,
+                signature = precomputedSig,
+                coarseLuma4x4 = precomputedCoarse,
+            )
+            while (historyIndex.size >= maxHistoryEntries) {
+                historyIndex.removeFirst()
+            }
+            historyIndex.addLast(histEntry)
+        }
+
+        val outBitmap = outRef.bitmap
+        val srcBytes = srcBitmap.width.toLong() * srcBitmap.height.toLong() * 4L
+        val outBytes = outBitmap.width.toLong() * outBitmap.height.toLong() * 4L
+        val neededBytes = srcBytes + outBytes
+        if (neededBytes <= 0L || neededBytes > maxSingleSlotBytes || neededBytes > maxTotalBytes) {
+            return null to false
+        }
+        if (!outRef.retain()) {
+            return null to false
+        }
+
+        val future = OneShotValue<EncodedStaticImage>()
+        val s0 = slots[0]
+        if (s0 != null && (s0.width != srcBitmap.width || s0.height != srcBitmap.height || s0.scale != scale)) {
+            clearSlots()
+        }
+        val targetIdx = when {
+            slots[0] == null -> 0
+            lookup is LookupOutcome.IncrementalDiff -> {
+                if (slots[0]!!.byteFootprint + neededBytes <= maxTotalBytes) 1 else 0
+            }
+            else -> {
+                val prev0 = slots[0]!!
+                if (prev0.byteFootprint + neededBytes <= maxTotalBytes) {
+                    val displaced1 = slots[1]
+                    slots[1] = prev0
+                    slots[0] = displaced1
+                    0
+                } else {
+                    slots[1]?.close()
+                    slots[1] = null
+                    0
+                }
+            }
+        }
+        // Release displaced slot immediately (returns its srcBitmap/outBitmap to pools with 0 memcpy!)
+        slots[targetIdx]?.close()
+        slots[targetIdx] = AnchorSlot(
+            srcBitmap = srcBitmap,
+            outBitmap = outBitmap,
+            signature = precomputedSig,
+            scale = scale,
+            modelId = modelId,
+            encodeResult = future,
+            pageIdx = pageIdx,
+            outRef = outRef,
+            srcReleaser = srcReleaser,
+        )
+        return future to true
+    }
+
     fun recordCompletedPage(
         srcBitmap: Bitmap,
         outBitmap: Bitmap,
         scale: Int,
         modelId: String,
         lookup: LookupOutcome,
-    ): OneShotValue<ByteArray>? {
+        pageIdx: Int = -1,
+    ): OneShotValue<EncodedStaticImage>? {
+        val sig = TemporalFrameAnalyzer.computeSignature(srcBitmap)
+        if (pageIdx >= 0 && maxHistoryEntries > 0) {
+            val histEntry = HistoricalAnchorEntry(
+                pageIdx = pageIdx,
+                width = srcBitmap.width,
+                height = srcBitmap.height,
+                scale = scale,
+                modelId = modelId,
+                signature = sig,
+                coarseLuma4x4 = computeCoarse4x4Luma(srcBitmap),
+            )
+            while (historyIndex.size >= maxHistoryEntries) {
+                historyIndex.removeFirst()
+            }
+            historyIndex.addLast(histEntry)
+        }
         val srcBytes = srcBitmap.width.toLong() * srcBitmap.height.toLong() * 4L
         val outBytes = outBitmap.width.toLong() * outBitmap.height.toLong() * 4L
         val neededBytes = srcBytes + outBytes
@@ -528,8 +875,7 @@ internal class OfflineStaticAnchorCache(
             return null
         }
 
-        val sig = TemporalFrameAnalyzer.computeSignature(srcBitmap)
-        val future = OneShotValue<ByteArray>()
+        val future = OneShotValue<EncodedStaticImage>()
 
         // If dimensions changed relative to slot 0, reset both slots cleanly.
         val s0 = slots[0]
@@ -575,6 +921,7 @@ internal class OfflineStaticAnchorCache(
             existing.scale = scale
             existing.modelId = modelId
             existing.encodeResult = future
+            existing.pageIdx = pageIdx
         } else {
             existing?.close()
             slots[targetIdx] = null
@@ -600,6 +947,7 @@ internal class OfflineStaticAnchorCache(
                 scale = scale,
                 modelId = modelId,
                 encodeResult = future,
+                pageIdx = pageIdx,
             )
         }
         return future
@@ -626,14 +974,46 @@ internal class OfflineStaticAnchorCache(
 
     override fun close() {
         clearSlots()
+        historyIndex.clear()
     }
 
     companion object {
-        const val DEFAULT_MAX_TOTAL_BYTES = 64L * 1024L * 1024L
-        const val DEFAULT_MAX_SINGLE_SLOT_BYTES = 48L * 1024L * 1024L
+        const val DEFAULT_MAX_TOTAL_BYTES = 96L * 1024L * 1024L
+        const val DEFAULT_MAX_SINGLE_SLOT_BYTES = 64L * 1024L * 1024L
+        const val DEFAULT_MAX_HISTORY_ENTRIES = 64
         private const val MAX_CG_DIFF_DIRTY_PERCENT = 55L
         private const val MAX_CG_DIFF_DIRTY_FRACTION = 0.60f
+        private const val HISTORY_MAX_HAMMING = 12
+        private const val HISTORY_MAX_COARSE_CHANGED_CELLS = 10
 
+        internal fun computeCoarse4x4Luma(bmp: Bitmap): ByteArray {
+            val w = bmp.width
+            val h = bmp.height
+            val out = ByteArray(16)
+            for (gy in 0 until 4) {
+                val y = ((gy * 2 + 1) * h) / 8
+                for (gx in 0 until 4) {
+                    val x = ((gx * 2 + 1) * w) / 8
+                    val p = bmp.getPixel(x.coerceIn(0, w - 1), y.coerceIn(0, h - 1))
+                    val r = (p ushr 16) and 0xFF
+                    val g = (p ushr 8) and 0xFF
+                    val b = p and 0xFF
+                    val luma = (77 * r + 150 * g + 29 * b + 128) ushr 8
+                    out[gy * 4 + gx] = luma.toByte()
+                }
+            }
+            return out
+        }
+
+        internal fun coarse4x4ChangedCells(a: ByteArray, b: ByteArray): Int {
+            var changed = 0
+            for (i in 0 until min(a.size, b.size)) {
+                val va = a[i].toInt() and 0xFF
+                val vb = b[i].toInt() and 0xFF
+                if (abs(va - vb) > 8) changed++
+            }
+            return changed
+        }
         private fun quickSparseChangedFraction(a: Bitmap, b: Bitmap): Float {
             val w = a.width
             val h = a.height
@@ -733,15 +1113,41 @@ internal class OfflineStaticAnchorCache(
  */
 internal object OfflineTurboPipeline {
 
-    const val PREFETCH_QUEUE_CAPACITY = 1
-    const val MAX_IN_FLIGHT_ENCODES = 2
-    const val ENCODE_WORKER_THREADS = 2
-    const val OUTPUT_POOL_MAX_BYTES = 64L * 1024L * 1024L
-    const val SOURCE_POOL_MAX_BYTES = 24L * 1024L * 1024L
+    const val PREFETCH_QUEUE_CAPACITY = 2
+    const val MAX_IN_FLIGHT_ENCODES = 4
+    const val MAX_IN_FLIGHT_ENCODE_BYTES = 128L * 1024L * 1024L
+    const val OUTPUT_POOL_MAX_BYTES = 96L * 1024L * 1024L
+    const val SOURCE_POOL_MAX_BYTES = 32L * 1024L * 1024L
     const val GROUP_COMMIT_MAX_PAGES = 8
     const val GROUP_COMMIT_MAX_INTERVAL_MS = 1_500L
     const val NOTIFICATION_MIN_INTERVAL_MS = 250L
-    private const val LARGE_WEBP_SERIALIZE_PIXELS = 8_000_000L
+    private const val DEFERRED_ANIM_WINDOW = 16
+
+    private val threadPriorityCache = ThreadLocal<Int>()
+
+    private fun resolveEncodeWorkerThreads(): Int {
+        val cpus = try {
+            Runtime.getRuntime().availableProcessors()
+        } catch (_: Throwable) {
+            4
+        }
+        return (cpus / 2).coerceIn(2, 4)
+    }
+
+    private fun applyAdaptiveThreadPriority(readerActive: Boolean) {
+        val desired = if (readerActive) {
+            Process.THREAD_PRIORITY_BACKGROUND
+        } else {
+            Process.THREAD_PRIORITY_DEFAULT
+        }
+        if (threadPriorityCache.get() == desired) return
+        try {
+            Process.setThreadPriority(desired)
+            threadPriorityCache.set(desired)
+        } catch (_: Throwable) {
+        }
+    }
+
     internal fun interface StaticUpscaleHook {
         fun upscaleInto(
             srcBitmap: Bitmap,
@@ -771,6 +1177,11 @@ internal object OfflineTurboPipeline {
         }
     }
 
+    internal sealed interface PrefetchedPageInput {
+        data class InMemory(val bytes: ByteArray) : PrefetchedPageInput
+        data class OnDisk(val sourceFile: PrefetchedSourceFile) : PrefetchedPageInput
+    }
+
     internal fun interface AnimatedUpscaleHook {
         fun upscaleAnimated(
             rawBytes: ByteArray,
@@ -795,6 +1206,10 @@ internal object OfflineTurboPipeline {
         fun encode(bitmap: Bitmap, quality: Int): ByteArray?
     }
 
+    internal fun interface StaticImageEncodeHook {
+        fun encode(bitmap: Bitmap, knownOpaque: Boolean): EncodedStaticImage?
+    }
+
     internal data class PipelineStats(
         val enhancedPages: Int,
         val duplicateHits: Int,
@@ -803,6 +1218,10 @@ internal object OfflineTurboPipeline {
         val outputPoolAllocations: Int,
         val outputPoolHits: Int,
         val metaFlushCount: Int,
+        val diskRecallHits: Int = 0,
+        val wallMs: Long = 0L,
+        val npuMs: Long = 0L,
+        val encodeMs: Long = 0L,
     )
 
     private sealed interface PrefetchedItem {
@@ -813,8 +1232,10 @@ internal object OfflineTurboPipeline {
             val srcFile: PrefetchedSourceFile?,
             val srcBitmap: Bitmap,
             val targetScale: Int,
+            val knownOpaque: Boolean = false,
+            val signature: Long = 0L,
+            val coarseLuma4x4: ByteArray? = null,
         ) : PrefetchedItem
-
         data class AnimatedEnhance(
             val idx: Int,
             val rawName: String,
@@ -865,9 +1286,10 @@ internal object OfflineTurboPipeline {
     private data class CommitTicket(
         val idx: Int,
         val future: Future<EncodedArtifact>?,
+        val budgetBytes: Long = 0L,
     ) {
         companion object {
-            val END = CommitTicket(-1, null)
+            val END = CommitTicket(-1, null, 0L)
         }
     }
 
@@ -881,9 +1303,11 @@ internal object OfflineTurboPipeline {
         pageNameAt: (Int) -> String,
         pageBytesAt: (Int) -> ByteArray,
         pageSourceFileAt: ((Int) -> PrefetchedSourceFile?)? = null,
+        pageInputAt: ((Int) -> PrefetchedPageInput?)? = null,
         onProgress: (completed: Int, total: Int) -> Unit,
     ): PipelineStats {
         enhanceManager.setOfflineBatchMode(true)
+        val remainingRef = AtomicInteger(total)
         return try {
             execute(
                 manager = manager,
@@ -894,30 +1318,30 @@ internal object OfflineTurboPipeline {
                 pageNameAt = pageNameAt,
                 pageBytesAt = pageBytesAt,
                 pageSourceFileAt = pageSourceFileAt,
-                onProgress = onProgress,
+                pageInputAt = pageInputAt,
+                onProgress = { completed, tot ->
+                    remainingRef.set((tot - completed).coerceAtLeast(0))
+                    onProgress(completed, tot)
+                },
+                isReaderActive = { enhanceManager.hasActiveReader() },
                 normalizeModelFamily = { id -> enhanceManager.normalizeModelId(id) },
                 tileGeometryHook = { modelId, scale ->
                     enhanceManager.resolveExecutionTileGeometryForOffline(modelId, scale)
                 },
                 staticUpscaleHook = { src, dst, plan, modelId, scale, isCancelled ->
-                    if (enhanceManager.hasActiveReader()) {
-                        try {
-                            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                        } catch (_: Throwable) {
-                        }
+                    val readerActive = enhanceManager.hasActiveReader()
+                    applyAdaptiveThreadPriority(readerActive)
+                    if (readerActive) {
                         enhanceManager.yieldForActiveReaderIfNeeded(maxWaitMs = 250L, isCancelled = isCancelled)
-                    } else {
-                        try {
-                            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
-                        } catch (_: Throwable) {
-                        }
                     }
+                    val perfOverride = enhanceManager.resolveOfflinePerfMode(remainingRef.get())
                     enhanceManager.upscaleBitmapIntoForOfflineSync(
                         srcBitmap = src,
                         dstBitmap = dst,
                         plan = plan,
                         modelId = modelId,
                         targetScale = scale,
+                        perfModeOverride = perfOverride,
                         isCancelled = isCancelled,
                     )
                 },
@@ -929,7 +1353,7 @@ internal object OfflineTurboPipeline {
                         sourceBytes = rawBytes,
                         animModelId = animModelId,
                         scaleMode = scaleMode,
-                        perfModeOverride = enhanceManager.resolveOfflinePerfMode(),
+                        perfModeOverride = enhanceManager.resolveOfflinePerfMode(remainingRef.get()),
                         isCancelled = isCancelled,
                         frameInterpolation = record.frameInterpolation,
                     )
@@ -944,7 +1368,7 @@ internal object OfflineTurboPipeline {
                         sourceFile = sourceFile,
                         animModelId = animModelId,
                         scaleMode = scaleMode,
-                        perfModeOverride = enhanceManager.resolveOfflinePerfMode(),
+                        perfModeOverride = enhanceManager.resolveOfflinePerfMode(remainingRef.get()),
                         isCancelled = isCancelled,
                         frameInterpolation = record.frameInterpolation,
                     )
@@ -957,8 +1381,13 @@ internal object OfflineTurboPipeline {
                         enhanceManager.createTempAnimatedOutputFile("eh_off_anim_${record.gid}_${pageIdx}_")
                     }
                 },
-                webpEncodeHook = { bmp, quality ->
-                    StaticWebpFastEncoder.encode(bmp, quality)
+                staticImageEncodeHook = { bmp, knownOpaque ->
+                    val localDir = OfflineEnhanceService.resolveLocalFileOrNull(outputDir)
+                    OfflineFastImageEncoder.encode(
+                        bitmap = bmp,
+                        knownOpaque = knownOpaque,
+                        tempDirForHeif = localDir,
+                    )
                 },
                 trimCallbackRegistrar = { callback ->
                     enhanceManager.registerOfflineMemoryTrimmer(callback)
@@ -969,7 +1398,6 @@ internal object OfflineTurboPipeline {
             enhanceManager.setOfflineBatchMode(false)
         }
     }
-
     internal fun execute(
         manager: OfflineEnhanceManager,
         record: OfflineEnhanceRecord,
@@ -979,7 +1407,9 @@ internal object OfflineTurboPipeline {
         pageNameAt: (Int) -> String,
         pageBytesAt: (Int) -> ByteArray,
         pageSourceFileAt: ((Int) -> PrefetchedSourceFile?)? = null,
+        pageInputAt: ((Int) -> PrefetchedPageInput?)? = null,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
+        isReaderActive: () -> Boolean = { false },
         normalizeModelFamily: (String) -> String = { it },
         tileGeometryHook: TileGeometryHook = TileGeometryHook { _, scale ->
             TileGeometry(256, 16, 16 * scale, scale)
@@ -993,11 +1423,13 @@ internal object OfflineTurboPipeline {
         webpEncodeHook: StaticWebpEncodeHook = StaticWebpEncodeHook { bmp, q ->
             StaticWebpFastEncoder.encode(bmp, q)
         },
+        staticImageEncodeHook: StaticImageEncodeHook? = null,
         groupCommitMaxPages: Int = GROUP_COMMIT_MAX_PAGES,
         groupCommitMaxIntervalMs: Long = GROUP_COMMIT_MAX_INTERVAL_MS,
         notificationMinIntervalMs: Long = NOTIFICATION_MIN_INTERVAL_MS,
         trimCallbackRegistrar: (((() -> Unit)) -> (() -> Unit))? = null,
     ): PipelineStats {
+        val wallStartMs = monotonicMs()
         val state = OfflineEnhanceService.prepareCheckpointState(
             outputDir = outputDir,
             record = record,
@@ -1005,12 +1437,21 @@ internal object OfflineTurboPipeline {
         )
         val filesByName = state.filesByName
         val pageMetas = state.pageMetas
+        val committedFilesByIdx = java.util.concurrent.ConcurrentHashMap<Int, Pair<UniFile, String>>()
+        for (idx in pageMetas.indices) {
+            val meta = pageMetas[idx] ?: continue
+            val f = filesByName[meta.fileName] ?: continue
+            val ext = FileUtils.getExtensionFromFilename(meta.fileName) ?: "webp"
+            committedFilesByIdx[idx] = f to ext
+        }
         val completedCounter = AtomicInteger(state.initialCompletedCount)
         val thumbClaimed = AtomicBoolean(state.thumbAlreadyWritten)
         var thumbWrittenOnDisk = state.thumbAlreadyWritten
         val metaFlushCounter = AtomicInteger(0)
         val enhancedCounter = AtomicInteger(0)
         val fallbackCounter = AtomicInteger(0)
+        val totalNpuMs = AtomicLong(0L)
+        val totalEncodeMs = AtomicLong(0L)
         val lastNotifMs = AtomicLong(0L)
 
         fun emitProgress(completed: Int, force: Boolean) {
@@ -1041,7 +1482,7 @@ internal object OfflineTurboPipeline {
                 outputDirUri = outUriStr,
                 errorMessage = "",
             )
-            return PipelineStats(0, 0, 0, 0, 0, 0, metaFlushCounter.get())
+            return PipelineStats(0, 0, 0, 0, 0, 0, metaFlushCounter.get(), 0, monotonicMs() - wallStartMs, 0L, 0L)
         }
 
         val offlineStaticCfg = EnhanceConfig(
@@ -1052,11 +1493,10 @@ internal object OfflineTurboPipeline {
         ).normalized()
         val normStaticFamily = normalizeModelFamily(record.staticModelId)
 
-        val sourcePool = BoundedBitmapPool(maxBytes = SOURCE_POOL_MAX_BYTES, maxEntries = 2)
-        val outputPool = BoundedBitmapPool(maxBytes = OUTPUT_POOL_MAX_BYTES, maxEntries = 2)
+        val sourcePool = BoundedBitmapPool(maxBytes = SOURCE_POOL_MAX_BYTES, maxEntries = 3)
+        val outputPool = BoundedBitmapPool(maxBytes = OUTPUT_POOL_MAX_BYTES, maxEntries = 4)
         val anchorCache = OfflineStaticAnchorCache()
         val anchorTrimRequested = AtomicBoolean(false)
-        val largeEncodeLock = Any()
         val unregisterTrimmer = trimCallbackRegistrar?.invoke {
             anchorTrimRequested.set(true)
             outputPool.trim()
@@ -1066,33 +1506,93 @@ internal object OfflineTurboPipeline {
         val abortSignal = AtomicBoolean(false)
         val fatalError = AtomicReference<Throwable?>(null)
         val prefetchQueue = LinkedBlockingQueue<PrefetchedItem>(PREFETCH_QUEUE_CAPACITY)
-        val inFlightEncodes = Semaphore(MAX_IN_FLIGHT_ENCODES)
+        val encodeBudget = ByteBudgetGate(maxBytes = MAX_IN_FLIGHT_ENCODE_BYTES, maxSlots = MAX_IN_FLIGHT_ENCODES)
         val commitQueue = LinkedBlockingQueue<CommitTicket>()
+        val commitSignalsByIdx = java.util.concurrent.ConcurrentHashMap<Int, OneShotValue<Pair<UniFile, String>>>()
         val isCancelledOrPaused: () -> Boolean = {
             abortSignal.get() || manager.isPaused(record.gid)
         }
 
+        val encWorkers = resolveEncodeWorkerThreads()
         val encThreadSeq = AtomicInteger(0)
-        val encodeExecutor: ExecutorService = Executors.newFixedThreadPool(ENCODE_WORKER_THREADS) { r ->
+        val encodeExecutor: ExecutorService = Executors.newFixedThreadPool(encWorkers) { r ->
             Thread(
                 {
-                    try {
-                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                    } catch (_: Throwable) {
-                    }
+                    applyAdaptiveThreadPriority(isReaderActive())
                     r.run()
                 },
-                "EhOfflineWebpEnc-${encThreadSeq.incrementAndGet()}",
+                "EhOfflineEnc-${encThreadSeq.incrementAndGet()}",
             ).apply { isDaemon = true }
         }
 
-        // Stage 1: Sequential prefetch + inBitmap decode worker
+        // Disk-backed historical anchor loader for gallery-wide K=64 pHash recall (interleaved CG sets)
+        val historicalLoader = OfflineStaticAnchorCache.HistoricalPageLoader { entry ->
+            val committed = committedFilesByIdx[entry.pageIdx]
+                ?: commitSignalsByIdx[entry.pageIdx]?.await(2_000L)
+                ?: return@HistoricalPageLoader null
+            val (outUniFile, outExt) = committed
+            if (!outUniFile.exists()) return@HistoricalPageLoader null
+            val srcBmp: Bitmap = try {
+                val sf = pageSourceFileAt?.invoke(entry.pageIdx)
+                if (sf != null) {
+                    try {
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                            inMutable = true
+                            inScaled = false
+                        }
+                        BitmapFactory.decodeFile(sf.file.absolutePath, opts)
+                    } finally {
+                        sf.cleanupIfOwned()
+                    }
+                } else {
+                    val bytes = pageBytesAt(entry.pageIdx)
+                    val opts = BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inMutable = true
+                        inScaled = false
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return@HistoricalPageLoader null
+
+            val encodedBytes: ByteArray? = try {
+                outUniFile.openInputStream().use { it.readBytes() }
+            } catch (_: Throwable) {
+                null
+            }
+            val outBmp: Bitmap? = if (encodedBytes != null && encodedBytes.isNotEmpty()) {
+                try {
+                    val opts = BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                        inMutable = true
+                        inScaled = false
+                    }
+                    BitmapFactory.decodeByteArray(encodedBytes, 0, encodedBytes.size, opts)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+            if (outBmp == null && encodedBytes == null) {
+                srcBmp.recycle()
+                return@HistoricalPageLoader null
+            }
+            OfflineStaticAnchorCache.LoadedHistoricalPage(
+                srcBitmap = srcBmp,
+                outBitmap = outBmp,
+                encodedBytes = encodedBytes,
+                extension = outExt,
+            )
+        }
+
+        // Stage 1: Prefetch + inBitmap decode worker (adaptive big-core priority + sliding-window anim deferral)
         val prefetchThread = Thread(
             {
-                try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                } catch (_: Throwable) {
-                }
+                applyAdaptiveThreadPriority(isReaderActive())
                 fun offerPrefetchedItem(item: PrefetchedItem): Boolean {
                     var offered = false
                     try {
@@ -1113,124 +1613,136 @@ internal object OfflineTurboPipeline {
                     }
                     return offered
                 }
+                val deferredAnims = ArrayDeque<PrefetchedItem.AnimatedEnhance>()
+                var staticSinceLastAnimFlush = 0
+
+                fun flushDeferredAnims(): Boolean {
+                    while (deferredAnims.isNotEmpty()) {
+                        val anim = deferredAnims.removeFirst()
+                        if (!offerPrefetchedItem(anim)) {
+                            while (deferredAnims.isNotEmpty()) {
+                                cleanupPrefetchedItemSource(deferredAnims.removeFirst())
+                            }
+                            return false
+                        }
+                    }
+                    staticSinceLastAnimFlush = 0
+                    return true
+                }
+
                 try {
                     for (idx in 0 until total) {
                         if (isCancelledOrPaused()) break
                         if (pageMetas[idx] != null) continue
+                        applyAdaptiveThreadPriority(isReaderActive())
                         val rawName = pageNameAt(idx)
-                        val srcFileObj = if (pageSourceFileAt != null) {
-                            try {
-                                pageSourceFileAt(idx)
+
+                        val pageInput: PrefetchedPageInput? = when {
+                            pageInputAt != null -> try {
+                                pageInputAt(idx)
+                            } catch (t: Throwable) {
+                                EnhanceLog.w("Failed staging page input $idx of gid=${record.gid}", t)
+                                null
+                            }
+                            pageSourceFileAt != null -> try {
+                                pageSourceFileAt(idx)?.let { PrefetchedPageInput.OnDisk(it) }
                             } catch (t: Throwable) {
                                 EnhanceLog.w("Failed staging source file for page $idx of gid=${record.gid}", t)
                                 null
                             }
-                        } else {
-                            null
+                            else -> null
                         }
 
-                        if (srcFileObj != null) {
-                            val probe = AnimatedImageDetector.inspectAnimatedFile(srcFileObj.file)
-                            if (probe != null && probe.animatedGifOrWebp) {
-                                val animItem = PrefetchedItem.AnimatedEnhance(
-                                    idx = idx,
-                                    rawName = rawName,
-                                    rawBytes = null,
-                                    srcFile = srcFileObj,
-                                )
-                                if (!offerPrefetchedItem(animItem)) {
-                                    break
-                                }
-                                continue
-                            }
-
-                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeFile(srcFileObj.file.absolutePath, bounds)
-                            val decision = ImageSizeGuard.evaluate(
-                                config = offlineStaticCfg,
-                                width = bounds.outWidth,
-                                height = bounds.outHeight,
-                                animated = false,
-                                wasDownsampled = false,
-                                maxCacheBytes = 0L,
-                            )
-                            val fileItem: PrefetchedItem = if (decision.allowed && bounds.outWidth > 0 && bounds.outHeight > 0) {
-                                val decoded = decodeArgb8888FromFileWithPool(
-                                    srcFile = srcFileObj.file,
-                                    width = bounds.outWidth,
-                                    height = bounds.outHeight,
-                                    sourcePool = sourcePool,
-                                )
-                                if (decoded != null) {
-                                    PrefetchedItem.StaticEnhance(
+                        val builtItem: PrefetchedItem? = when (pageInput) {
+                            is PrefetchedPageInput.OnDisk -> {
+                                val srcFileObj = pageInput.sourceFile
+                                val probe = AnimatedImageDetector.inspectAnimatedFile(srcFileObj.file)
+                                if (probe != null && probe.animatedGifOrWebp) {
+                                    PrefetchedItem.AnimatedEnhance(
                                         idx = idx,
                                         rawName = rawName,
                                         rawBytes = null,
                                         srcFile = srcFileObj,
-                                        srcBitmap = decoded,
-                                        targetScale = decision.resolvedScale,
                                     )
                                 } else {
-                                    PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
+                                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeFile(srcFileObj.file.absolutePath, bounds)
+                                    val decision = ImageSizeGuard.evaluate(
+                                        config = offlineStaticCfg,
+                                        width = bounds.outWidth,
+                                        height = bounds.outHeight,
+                                        animated = false,
+                                        wasDownsampled = false,
+                                        maxCacheBytes = 0L,
+                                    )
+                                    if (decision.allowed && bounds.outWidth > 0 && bounds.outHeight > 0) {
+                                        val decoded = decodeArgb8888FromFileWithPool(
+                                            srcFile = srcFileObj.file,
+                                            width = bounds.outWidth,
+                                            height = bounds.outHeight,
+                                            sourcePool = sourcePool,
+                                        )
+                                        if (decoded != null) {
+                                            val opaque = com.hippo.ehviewer.enhance.NativeAnimBridge.isBitmapOpaque(decoded)
+                                            val sig = TemporalFrameAnalyzer.computeSignature(decoded)
+                                            val coarse = OfflineStaticAnchorCache.computeCoarse4x4Luma(decoded)
+                                            PrefetchedItem.StaticEnhance(
+                                                idx = idx,
+                                                rawName = rawName,
+                                                rawBytes = null,
+                                                srcFile = srcFileObj,
+                                                srcBitmap = decoded,
+                                                targetScale = decision.resolvedScale,
+                                                knownOpaque = opaque,
+                                                signature = sig,
+                                                coarseLuma4x4 = coarse,
+                                            )
+                                        } else {
+                                            PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
+                                        }
+                                    } else {
+                                        PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
+                                    }
                                 }
-                            } else {
-                                PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
                             }
+                            is PrefetchedPageInput.InMemory -> {
+                                buildItemFromBytes(idx, rawName, pageInput.bytes, offlineStaticCfg, sourcePool)
+                            }
+                            null -> {
+                                val rawBytes = try {
+                                    pageBytesAt(idx)
+                                } catch (t: Throwable) {
+                                    EnhanceLog.w("Failed reading page $idx of gid=${record.gid}", t)
+                                    null
+                                }
+                                if (rawBytes == null || rawBytes.isEmpty()) {
+                                    null
+                                } else {
+                                    buildItemFromBytes(idx, rawName, rawBytes, offlineStaticCfg, sourcePool)
+                                }
+                            }
+                        }
 
-                            if (!offerPrefetchedItem(fileItem)) {
-                                break
-                            }
+                        if (builtItem == null) continue
+
+                        // Keep page 0 immediate for instant reader entry; defer mid-gallery interleaved
+                        // animations up to DEFERRED_ANIM_WINDOW static pages so static caches stay warm.
+                        if (builtItem is PrefetchedItem.AnimatedEnhance && idx > 0 && staticSinceLastAnimFlush > 0 && deferredAnims.size < 4) {
+                            deferredAnims.addLast(builtItem)
                             continue
                         }
-
-                        val rawBytes = try {
-                            pageBytesAt(idx)
-                        } catch (t: Throwable) {
-                            EnhanceLog.w("Failed reading page $idx of gid=${record.gid}", t)
-                            null
+                        if (builtItem is PrefetchedItem.StaticEnhance) {
+                            staticSinceLastAnimFlush++
                         }
-                        if (rawBytes == null || rawBytes.isEmpty()) continue
-
-                        val item: PrefetchedItem = if (AnimatedImageDetector.isAnimatedGifOrWebp(rawBytes)) {
-                            PrefetchedItem.AnimatedEnhance(idx, rawName, rawBytes, null)
-                        } else {
-                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-                            val decision = ImageSizeGuard.evaluate(
-                                config = offlineStaticCfg,
-                                width = bounds.outWidth,
-                                height = bounds.outHeight,
-                                animated = false,
-                                wasDownsampled = false,
-                                maxCacheBytes = 0L,
-                            )
-                            if (decision.allowed && bounds.outWidth > 0 && bounds.outHeight > 0) {
-                                val decoded = decodeArgb8888WithPool(
-                                    rawBytes = rawBytes,
-                                    width = bounds.outWidth,
-                                    height = bounds.outHeight,
-                                    sourcePool = sourcePool,
-                                )
-                                if (decoded != null) {
-                                    PrefetchedItem.StaticEnhance(
-                                        idx = idx,
-                                        rawName = rawName,
-                                        rawBytes = rawBytes,
-                                        srcFile = null,
-                                        srcBitmap = decoded,
-                                        targetScale = decision.resolvedScale,
-                                    )
-                                } else {
-                                    PrefetchedItem.FallbackOriginal(idx, rawName, rawBytes, null)
-                                }
-                            } else {
-                                PrefetchedItem.FallbackOriginal(idx, rawName, rawBytes, null)
-                            }
-                        }
-
-                        if (!offerPrefetchedItem(item)) {
+                        if (!offerPrefetchedItem(builtItem)) {
                             break
                         }
+                        if (deferredAnims.isNotEmpty() && staticSinceLastAnimFlush >= DEFERRED_ANIM_WINDOW) {
+                            if (!flushDeferredAnims()) break
+                        }
+                    }
+                    if (!isCancelledOrPaused() && deferredAnims.isNotEmpty()) {
+                        flushDeferredAnims()
                     }
                 } catch (ie: InterruptedException) {
                     if (!isCancelledOrPaused()) {
@@ -1241,7 +1753,9 @@ internal object OfflineTurboPipeline {
                     fatalError.compareAndSet(null, t)
                     abortSignal.set(true)
                 } finally {
-                    // Clear any pending interrupt flag before signalling EndOfStream so queue ops never throw.
+                    while (deferredAnims.isNotEmpty()) {
+                        cleanupPrefetchedItemSource(deferredAnims.removeFirst())
+                    }
                     val wasInterrupted = Thread.interrupted()
                     try {
                         while (!prefetchQueue.offer(PrefetchedItem.EndOfStream, 50L, TimeUnit.MILLISECONDS)) {
@@ -1279,13 +1793,10 @@ internal object OfflineTurboPipeline {
             start()
         }
 
-        // Stage 3 Commit Coordinator: strictly preserves 1..N disk & enhance_meta.json ordering
+        // Stage 3 Commit Coordinator: atomic disk writes + Group-Commit checkpoints
         val commitThread = Thread(
             {
-                try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                } catch (_: Throwable) {
-                }
+                applyAdaptiveThreadPriority(isReaderActive())
                 var unflushedPages = 0
                 var firstNewPageFlushed = false
                 var lastFlushMs = monotonicMs()
@@ -1313,10 +1824,11 @@ internal object OfflineTurboPipeline {
                         if (ticket === CommitTicket.END || ticket.idx < 0 || fut == null) {
                             break
                         }
+                        applyAdaptiveThreadPriority(isReaderActive())
                         val artifact = try {
                             fut.get()
                         } finally {
-                            inFlightEncodes.release()
+                            encodeBudget.release(ticket.budgetBytes)
                         }
 
                         if (artifact is EncodedArtifact.Cancelled || isCancelledOrPaused()) {
@@ -1327,18 +1839,21 @@ internal object OfflineTurboPipeline {
 
                         val idx = ticket.idx
                         val outName: String
+                        val outExt: String
                         val meta: PageEnhanceMeta
                         val thumbBytes: ByteArray?
                         when (artifact) {
                             is EncodedArtifact.Enhanced -> {
-                                outName = String.format(Locale.US, "%08d.%s", idx + 1, artifact.extension)
+                                outExt = artifact.extension
+                                outName = String.format(Locale.US, "%08d.%s", idx + 1, outExt)
                                 meta = PageEnhanceMeta(outName, artifact.modelId, artifact.scale, true)
                                 thumbBytes = artifact.thumbBytes
                                 enhancedCounter.incrementAndGet()
                             }
 
                             is EncodedArtifact.EnhancedFile -> {
-                                outName = String.format(Locale.US, "%08d.%s", idx + 1, artifact.extension)
+                                outExt = artifact.extension
+                                outName = String.format(Locale.US, "%08d.%s", idx + 1, outExt)
                                 meta = PageEnhanceMeta(outName, artifact.modelId, artifact.scale, true)
                                 thumbBytes = artifact.thumbBytes
                                 enhancedCounter.incrementAndGet()
@@ -1348,6 +1863,7 @@ internal object OfflineTurboPipeline {
                                 val ext = FileUtils.getExtensionFromFilename(artifact.rawName)?.takeIf {
                                     StringUtils.endsWith(".$it".lowercase(Locale.US), GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS)
                                 } ?: "bin"
+                                outExt = ext
                                 outName = String.format(Locale.US, "%08d.%s", idx + 1, ext)
                                 meta = PageEnhanceMeta(outName, "", 1, false)
                                 thumbBytes = artifact.thumbBytes
@@ -1400,7 +1916,13 @@ internal object OfflineTurboPipeline {
                             EncodedArtifact.Cancelled -> continue
                         }
                         filesByName[outName] = writtenFile
-
+                        if (meta.enhanced) {
+                            val pair = writtenFile to outExt
+                            committedFilesByIdx[idx] = pair
+                            commitSignalsByIdx[idx]?.complete(pair)
+                        } else {
+                            commitSignalsByIdx[idx]?.complete(null)
+                        }
                         if (!thumbWrittenOnDisk && thumbBytes != null && thumbBytes.isNotEmpty()) {
                             filesByName[".thumb"] = OfflineEnhanceService.writeUniFileBytesAtomic(outputDir, ".thumb", thumbBytes)
                             thumbWrittenOnDisk = true
@@ -1435,6 +1957,10 @@ internal object OfflineTurboPipeline {
                         OfflineEnhanceService.flushEnhanceMetaIfAny(outputDir, record, pageMetas)
                     } catch (_: Throwable) {
                     }
+                } finally {
+                    for (sig in commitSignalsByIdx.values) {
+                        sig.complete(null)
+                    }
                 }
             },
             "EhOfflineCommit",
@@ -1461,13 +1987,17 @@ internal object OfflineTurboPipeline {
                         try {
                             val tileGeo = tileGeometryHook.resolve(record.staticModelId, item.targetScale)
                                 ?: TileGeometry(256, 16, 16 * item.targetScale, item.targetScale)
+                            val preSig = item.signature
+                            val preCoarse = item.coarseLuma4x4 ?: OfflineStaticAnchorCache.computeCoarse4x4Luma(srcBmp)
                             val lookup = anchorCache.lookup(
                                 srcBitmap = srcBmp,
                                 targetScale = item.targetScale,
                                 modelFamilyId = normStaticFamily,
                                 tileGeo = tileGeo,
+                                historicalLoader = historicalLoader,
+                                precomputedSig = preSig,
+                                precomputedCoarse = preCoarse,
                             )
-
                             if (lookup is OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate) {
                                 val thumbSnap = if (needThumb) {
                                     OfflineEnhanceService.encodeThumbFromBitmap(lookup.outBitmapSnapshot)
@@ -1478,26 +2008,29 @@ internal object OfflineTurboPipeline {
                                 sourcePool.release(srcBmp)
                                 handedSrcToPool = true
 
-                                acquirePermitInterruptibly(inFlightEncodes, isCancelledOrPaused)?.let {
+                                val reservedDup = encodeBudget.acquire(4L * 1024L * 1024L, isCancelledOrPaused)
+                                if (reservedDup > 0L) {
                                     handedSrcFileToTicket = true
                                     val srcFileRef = item.srcFile
                                     val rawBytesRef = item.rawBytes
                                     val rawNameRef = item.rawName
                                     val fut = encodeExecutor.submit(
                                         Callable {
+                                            applyAdaptiveThreadPriority(isReaderActive())
                                             if (isCancelledOrPaused()) {
                                                 srcFileRef?.cleanupIfOwned()
                                                 return@Callable EncodedArtifact.Cancelled
                                             }
-                                            val reusedBytes = lookup.encodeResult.await()
-                                            if (reusedBytes != null && reusedBytes.isNotEmpty()) {
+                                            val reused = lookup.encodeResult.await()
+                                            if (reused != null && reused.bytes.isNotEmpty()) {
                                                 srcFileRef?.cleanupIfOwned()
                                                 EncodedArtifact.Enhanced(
                                                     idx = item.idx,
-                                                    webpBytes = reusedBytes,
+                                                    webpBytes = reused.bytes,
                                                     modelId = lookup.modelId,
                                                     scale = lookup.scale,
                                                     thumbBytes = thumbSnap,
+                                                    extension = reused.extension,
                                                 )
                                             } else {
                                                 EncodedArtifact.FallbackOriginal(
@@ -1510,24 +2043,27 @@ internal object OfflineTurboPipeline {
                                             }
                                         },
                                     )
-                                    commitQueue.put(CommitTicket(item.idx, fut))
-                                } ?: run {
+                                    commitSignalsByIdx.putIfAbsent(item.idx, OneShotValue())
+                                    commitQueue.put(CommitTicket(item.idx, fut, reservedDup))
+                                } else {
                                     if (needThumb) thumbClaimed.set(false)
                                 }
                                 continue
                             }
 
-                            // Acquire an in-flight encode permit BEFORE allocating dstBmp so peak live
-                            // output Bitmaps stay strictly bounded to MAX_IN_FLIGHT_ENCODES.
-                            if (acquirePermitInterruptibly(inFlightEncodes, isCancelledOrPaused) == null) {
+                            // Acquire byte-budgeted in-flight encode quota BEFORE allocating dstBmp so
+                            // multiple large (8-16 MP) outputs encode genuinely in parallel while capping peak RAM.
+                            val outW = srcBmp.width * item.targetScale
+                            val outH = srcBmp.height * item.targetScale
+                            val estOutBytes = outW.toLong() * outH.toLong() * 4L
+                            val reservedBytes = encodeBudget.acquire(estOutBytes, isCancelledOrPaused)
+                            if (reservedBytes <= 0L) {
                                 if (needThumb) thumbClaimed.set(false)
                                 abortSignal.set(true)
                                 break
                             }
-                            var permitHeld = true
+                            var budgetHeld = true
                             try {
-                                val outW = srcBmp.width * item.targetScale
-                                val outH = srcBmp.height * item.targetScale
                                 val dstBmp = try {
                                     outputPool.acquire(outW, outH)
                                 } catch (oom: OutOfMemoryError) {
@@ -1543,8 +2079,8 @@ internal object OfflineTurboPipeline {
                                     }
                                 }
                                 if (dstBmp == null) {
-                                    inFlightEncodes.release()
-                                    permitHeld = false
+                                    encodeBudget.release(reservedBytes)
+                                    budgetHeld = false
                                     sourcePool.release(srcBmp)
                                     handedSrcToPool = true
                                     handedSrcFileToTicket = true
@@ -1554,7 +2090,7 @@ internal object OfflineTurboPipeline {
                                         rawBytes = item.rawBytes,
                                         srcFile = item.srcFile,
                                         needThumb = needThumb,
-                                        inFlightEncodes = inFlightEncodes,
+                                        encodeBudget = encodeBudget,
                                         encodeExecutor = encodeExecutor,
                                         commitQueue = commitQueue,
                                         isCancelledOrPaused = isCancelledOrPaused,
@@ -1573,6 +2109,7 @@ internal object OfflineTurboPipeline {
                                         else -> FrameExecutionPlan.FullKeyframe()
                                     }
 
+                                    val npuT0 = monotonicMs()
                                     val outcome = staticUpscaleHook.upscaleInto(
                                         srcBitmap = srcBmp,
                                         dstBitmap = dstBmp,
@@ -1581,6 +2118,7 @@ internal object OfflineTurboPipeline {
                                         targetScale = item.targetScale,
                                         isCancelled = isCancelledOrPaused,
                                     )
+                                    totalNpuMs.addAndGet((monotonicMs() - npuT0).coerceAtLeast(0L))
 
                                     if (outcome is UpscaleOutcome.Cancelled || isCancelledOrPaused()) {
                                         if (needThumb) thumbClaimed.set(false)
@@ -1589,55 +2127,60 @@ internal object OfflineTurboPipeline {
                                     }
 
                                     if (outcome is UpscaleOutcome.Success) {
-                                        val anchorEncodeFuture = anchorCache.recordCompletedPage(
+                                        val outRef = RefCountedBitmap(dstBmp) { outputPool.release(it) }
+                                        val (anchorEncodeFuture, anchorTookSrc) = anchorCache.recordCompletedPageZeroCopy(
                                             srcBitmap = srcBmp,
-                                            outBitmap = dstBmp,
+                                            outRef = outRef,
                                             scale = outcome.scale,
                                             modelId = outcome.modelId,
                                             lookup = lookup,
+                                            pageIdx = item.idx,
+                                            precomputedSig = preSig,
+                                            precomputedCoarse = preCoarse,
+                                            srcReleaser = { sourcePool.release(it) },
                                         )
-                                        sourcePool.release(srcBmp)
+                                        if (!anchorTookSrc) {
+                                            sourcePool.release(srcBmp)
+                                        }
                                         handedSrcToPool = true
 
                                         handedDstToEncoder = true
                                         handedSrcFileToTicket = true
-                                        permitHeld = false
+                                        budgetHeld = false
                                         val rawBytesRef = item.rawBytes
                                         val srcFileRef = item.srcFile
                                         val rawNameRef = item.rawName
                                         val pageIdx = item.idx
-                                        val isLargeOutput = dstBmp.width.toLong() * dstBmp.height.toLong() >= LARGE_WEBP_SERIALIZE_PIXELS
+                                        val knownOpaque = item.knownOpaque
                                         val fut = encodeExecutor.submit(
                                             Callable {
+                                                applyAdaptiveThreadPriority(isReaderActive())
                                                 try {
                                                     if (isCancelledOrPaused()) {
                                                         srcFileRef?.cleanupIfOwned()
                                                         anchorEncodeFuture?.complete(null)
                                                         return@Callable EncodedArtifact.Cancelled
                                                     }
-                                                    val webp = try {
-                                                        if (isLargeOutput) {
-                                                            synchronized(largeEncodeLock) {
-                                                                webpEncodeHook.encode(
-                                                                    dstBmp,
-                                                                    StaticWebpFastEncoder.DEFAULT_TURBO_WEBP_QUALITY,
-                                                                )
-                                                            }
+                                                    val encT0 = monotonicMs()
+                                                    val encoded: EncodedStaticImage? = try {
+                                                        if (staticImageEncodeHook != null) {
+                                                            staticImageEncodeHook.encode(dstBmp, knownOpaque)
                                                         } else {
                                                             webpEncodeHook.encode(
                                                                 dstBmp,
                                                                 StaticWebpFastEncoder.DEFAULT_TURBO_WEBP_QUALITY,
-                                                            )
+                                                            )?.let { EncodedStaticImage(it, "webp") }
                                                         }
                                                     } catch (oom: OutOfMemoryError) {
-                                                        EnhanceLog.w("OOM encoding static WebP for page $pageIdx; falling back to original", oom)
+                                                        EnhanceLog.w("OOM encoding static output for page $pageIdx; falling back to original", oom)
                                                         anchorTrimRequested.set(true)
                                                         outputPool.trim()
                                                         sourcePool.trim()
                                                         null
                                                     }
-                                                    anchorEncodeFuture?.complete(webp)
-                                                    if (webp != null && webp.isNotEmpty()) {
+                                                    totalEncodeMs.addAndGet((monotonicMs() - encT0).coerceAtLeast(0L))
+                                                    if (encoded != null && encoded.bytes.isNotEmpty()) {
+                                                        anchorEncodeFuture?.complete(encoded)
                                                         val thumb = if (needThumb) {
                                                             OfflineEnhanceService.encodeThumbFromBitmap(dstBmp)
                                                                 ?: encodeSourceThumb(rawBytesRef, srcFileRef?.file)
@@ -1647,12 +2190,14 @@ internal object OfflineTurboPipeline {
                                                         srcFileRef?.cleanupIfOwned()
                                                         EncodedArtifact.Enhanced(
                                                             idx = pageIdx,
-                                                            webpBytes = webp,
+                                                            webpBytes = encoded.bytes,
                                                             modelId = outcome.modelId,
                                                             scale = outcome.scale,
                                                             thumbBytes = thumb,
+                                                            extension = encoded.extension,
                                                         )
                                                     } else {
+                                                        anchorEncodeFuture?.complete(null)
                                                         val thumb = if (needThumb) {
                                                             encodeSourceThumb(rawBytesRef, srcFileRef?.file)
                                                         } else {
@@ -1671,14 +2216,15 @@ internal object OfflineTurboPipeline {
                                                     anchorEncodeFuture?.complete(null)
                                                     throw t
                                                 } finally {
-                                                    outputPool.release(dstBmp)
+                                                    outRef.release()
                                                 }
                                             },
                                         )
-                                        commitQueue.put(CommitTicket(pageIdx, fut))
+                                        commitSignalsByIdx.putIfAbsent(pageIdx, OneShotValue())
+                                        commitQueue.put(CommitTicket(pageIdx, fut, reservedBytes))
                                     } else {
-                                        inFlightEncodes.release()
-                                        permitHeld = false
+                                        encodeBudget.release(reservedBytes)
+                                        budgetHeld = false
                                         sourcePool.release(srcBmp)
                                         handedSrcToPool = true
                                         handedSrcFileToTicket = true
@@ -1688,7 +2234,7 @@ internal object OfflineTurboPipeline {
                                             rawBytes = item.rawBytes,
                                             srcFile = item.srcFile,
                                             needThumb = needThumb,
-                                            inFlightEncodes = inFlightEncodes,
+                                            encodeBudget = encodeBudget,
                                             encodeExecutor = encodeExecutor,
                                             commitQueue = commitQueue,
                                             isCancelledOrPaused = isCancelledOrPaused,
@@ -1700,8 +2246,8 @@ internal object OfflineTurboPipeline {
                                     }
                                 }
                             } finally {
-                                if (permitHeld) {
-                                    inFlightEncodes.release()
+                                if (budgetHeld) {
+                                    encodeBudget.release(reservedBytes)
                                 }
                             }
                         } finally {
@@ -1718,7 +2264,7 @@ internal object OfflineTurboPipeline {
                         val needThumb = thumbClaimed.compareAndSet(false, true)
                         var handedSrcFileToTicket = false
                         try {
-                            if (!acquirePermitsInterruptibly(inFlightEncodes, MAX_IN_FLIGHT_ENCODES, isCancelledOrPaused)) {
+                            if (!encodeBudget.drainAll(isCancelledOrPaused)) {
                                 if (needThumb) thumbClaimed.set(false)
                                 abortSignal.set(true)
                                 break
@@ -1729,10 +2275,13 @@ internal object OfflineTurboPipeline {
                             outputPool.trim()
                             sourcePool.trim()
 
-                            var retainedCommitPermit = true
-                            if (MAX_IN_FLIGHT_ENCODES > 1) {
-                                inFlightEncodes.release(MAX_IN_FLIGHT_ENCODES - 1)
+                            val animBudget = encodeBudget.acquire(4L * 1024L * 1024L, isCancelledOrPaused)
+                            if (animBudget <= 0L) {
+                                if (needThumb) thumbClaimed.set(false)
+                                abortSignal.set(true)
+                                break
                             }
+                            var retainedCommitBudget = true
                             try {
                                 val thumbSnap = if (needThumb) {
                                     encodeSourceThumb(item.rawBytes, item.srcFile?.file)
@@ -1745,6 +2294,7 @@ internal object OfflineTurboPipeline {
                                         File(dir, String.format(Locale.US, ".anim_%08d.mp4.tmp", item.idx + 1))
                                     }
 
+                                val animT0 = monotonicMs()
                                 val animOutcome: AnimatedUpscaleOutcome = if (animatedFileUpscaleHook != null && outTempFile != null) {
                                     animatedFileUpscaleHook.upscaleAnimatedToFile(
                                         outputFile = outTempFile,
@@ -1763,6 +2313,7 @@ internal object OfflineTurboPipeline {
                                         isCancelled = isCancelledOrPaused,
                                     )
                                 }
+                                totalNpuMs.addAndGet((monotonicMs() - animT0).coerceAtLeast(0L))
 
                                 if (animOutcome is AnimatedUpscaleOutcome.Cancelled || isCancelledOrPaused()) {
                                     if (outTempFile != null && outTempFile.exists()) outTempFile.delete()
@@ -1796,13 +2347,13 @@ internal object OfflineTurboPipeline {
                                             extension = if (isMp4) "mp4" else "webp",
                                         )
                                     }
-                                    retainedCommitPermit = false
+                                    retainedCommitBudget = false
                                     val fut = encodeExecutor.submit(Callable<EncodedArtifact> { artifact })
-                                    commitQueue.put(CommitTicket(pageIdx, fut))
+                                    commitQueue.put(CommitTicket(pageIdx, fut, animBudget))
                                 } else {
                                     if (outTempFile != null && outTempFile.exists()) outTempFile.delete()
-                                    inFlightEncodes.release()
-                                    retainedCommitPermit = false
+                                    encodeBudget.release(animBudget)
+                                    retainedCommitBudget = false
                                     handedSrcFileToTicket = true
                                     enqueueFallbackTicket(
                                         idx = item.idx,
@@ -1810,15 +2361,15 @@ internal object OfflineTurboPipeline {
                                         rawBytes = item.rawBytes,
                                         srcFile = item.srcFile,
                                         needThumb = needThumb,
-                                        inFlightEncodes = inFlightEncodes,
+                                        encodeBudget = encodeBudget,
                                         encodeExecutor = encodeExecutor,
                                         commitQueue = commitQueue,
                                         isCancelledOrPaused = isCancelledOrPaused,
                                     )
                                 }
                             } finally {
-                                if (retainedCommitPermit) {
-                                    inFlightEncodes.release()
+                                if (retainedCommitBudget) {
+                                    encodeBudget.release(animBudget)
                                 }
                             }
                         } finally {
@@ -1836,7 +2387,7 @@ internal object OfflineTurboPipeline {
                             rawBytes = item.rawBytes,
                             srcFile = item.srcFile,
                             needThumb = needThumb,
-                            inFlightEncodes = inFlightEncodes,
+                            encodeBudget = encodeBudget,
                             encodeExecutor = encodeExecutor,
                             commitQueue = commitQueue,
                             isCancelledOrPaused = isCancelledOrPaused,
@@ -1875,6 +2426,7 @@ internal object OfflineTurboPipeline {
                 Thread.currentThread().interrupt()
             }
         }
+        val wallMs = (monotonicMs() - wallStartMs).coerceAtLeast(0L)
         val stats = PipelineStats(
             enhancedPages = enhancedCounter.get(),
             duplicateHits = anchorCache.duplicateHitCount.get(),
@@ -1883,6 +2435,10 @@ internal object OfflineTurboPipeline {
             outputPoolAllocations = outputPool.allocationCount(),
             outputPoolHits = outputPool.hitCount(),
             metaFlushCount = metaFlushCounter.get(),
+            diskRecallHits = anchorCache.diskRecallHitCount.get(),
+            wallMs = wallMs,
+            npuMs = totalNpuMs.get(),
+            encodeMs = totalEncodeMs.get(),
         )
 
         anchorCache.close()
@@ -1931,8 +2487,10 @@ internal object OfflineTurboPipeline {
         )
         EnhanceLog.i(
             "OfflineTurboPipeline completed gid=${record.gid}: pages=$finalCompleted/$total, " +
+                "wallMs=${stats.wallMs}, npuMs=${stats.npuMs}, encodeMs=${stats.encodeMs}, " +
                 "enhanced=${stats.enhancedPages}, dupHits=${stats.duplicateHits}, cgDiffHits=${stats.cgDiffHits}, " +
-                "poolAllocs=${stats.outputPoolAllocations}, poolHits=${stats.outputPoolHits}, metaFlushes=${stats.metaFlushCount}",
+                "diskRecallHits=${stats.diskRecallHits}, poolAllocs=${stats.outputPoolAllocations}, " +
+                "poolHits=${stats.outputPoolHits}, metaFlushes=${stats.metaFlushCount}, encThreads=$encWorkers",
         )
         return stats
     }
@@ -1971,18 +2529,66 @@ internal object OfflineTurboPipeline {
         return null
     }
 
+    private fun buildItemFromBytes(
+        idx: Int,
+        rawName: String,
+        rawBytes: ByteArray,
+        offlineStaticCfg: EnhanceConfig,
+        sourcePool: BoundedBitmapPool,
+    ): PrefetchedItem {
+        if (AnimatedImageDetector.isAnimatedGifOrWebp(rawBytes)) {
+            return PrefetchedItem.AnimatedEnhance(idx, rawName, rawBytes, null)
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val decision = ImageSizeGuard.evaluate(
+            config = offlineStaticCfg,
+            width = bounds.outWidth,
+            height = bounds.outHeight,
+            animated = false,
+            wasDownsampled = false,
+            maxCacheBytes = 0L,
+        )
+        if (decision.allowed && bounds.outWidth > 0 && bounds.outHeight > 0) {
+            val decoded = decodeArgb8888WithPool(
+                rawBytes = rawBytes,
+                width = bounds.outWidth,
+                height = bounds.outHeight,
+                sourcePool = sourcePool,
+            )
+            if (decoded != null) {
+                val opaque = com.hippo.ehviewer.enhance.NativeAnimBridge.isBitmapOpaque(decoded)
+                val sig = TemporalFrameAnalyzer.computeSignature(decoded)
+                val coarse = OfflineStaticAnchorCache.computeCoarse4x4Luma(decoded)
+                return PrefetchedItem.StaticEnhance(
+                    idx = idx,
+                    rawName = rawName,
+                    rawBytes = rawBytes,
+                    srcFile = null,
+                    srcBitmap = decoded,
+                    targetScale = decision.resolvedScale,
+                    knownOpaque = opaque,
+                    signature = sig,
+                    coarseLuma4x4 = coarse,
+                )
+            }
+        }
+        return PrefetchedItem.FallbackOriginal(idx, rawName, rawBytes, null)
+    }
+
     private fun enqueueFallbackTicket(
         idx: Int,
         rawName: String,
         rawBytes: ByteArray?,
         srcFile: PrefetchedSourceFile?,
         needThumb: Boolean,
-        inFlightEncodes: Semaphore,
+        encodeBudget: ByteBudgetGate,
         encodeExecutor: ExecutorService,
         commitQueue: LinkedBlockingQueue<CommitTicket>,
         isCancelledOrPaused: () -> Boolean,
     ) {
-        if (acquirePermitInterruptibly(inFlightEncodes, isCancelledOrPaused) == null) {
+        val reserved = encodeBudget.acquire(4L * 1024L * 1024L, isCancelledOrPaused)
+        if (reserved <= 0L) {
             srcFile?.cleanupIfOwned()
             return
         }
@@ -2006,34 +2612,8 @@ internal object OfflineTurboPipeline {
                 )
             },
         )
-        commitQueue.put(CommitTicket(idx, fut))
+        commitQueue.put(CommitTicket(idx, fut, reserved))
     }
-
-    private fun acquirePermitsInterruptibly(
-        semaphore: Semaphore,
-        permits: Int,
-        isCancelledOrPaused: () -> Boolean,
-    ): Boolean {
-        while (!isCancelledOrPaused()) {
-            try {
-                if (semaphore.tryAcquire(permits, 100L, TimeUnit.MILLISECONDS)) {
-                    return true
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
-        }
-        return false
-    }
-
-    private fun acquirePermitInterruptibly(
-        semaphore: Semaphore,
-        isCancelledOrPaused: () -> Boolean,
-    ): Unit? {
-        return if (acquirePermitsInterruptibly(semaphore, 1, isCancelledOrPaused)) Unit else null
-    }
-
     private fun decodeArgb8888FromFileWithPool(
         srcFile: File,
         width: Int,

@@ -4440,6 +4440,25 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeIsBitmapOpaque(
+        JNIEnv *env,
+        jclass,
+        jobject bitmap) {
+    AndroidBitmapInfo info{};
+    void *pixels = nullptr;
+    if (!lockReadableRgbaBitmap(env, bitmap, &info, &pixels)) {
+        return JNI_FALSE;
+    }
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    const bool hasAlpha = (w > 0 && h > 0)
+            ? scanAnyTransparentPixelFast(static_cast<const uint8_t *>(pixels), w, h, info.stride)
+            : true;
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return hasAlpha ? JNI_FALSE : JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeRgbaBitmapToYuv420(
         JNIEnv *env,
         jclass,
@@ -4521,6 +4540,23 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeRgbaBitmapToYuv420(
     };
 
     // ITU-R BT.709 limited-range (Y in [16..235], Cb/Cr in [16..240]) 2x2 chroma box filter.
+    const bool exactDims = (srcW == encWidth && srcH == encHeight);
+#if defined(__aarch64__)
+    const bool neonStrideOk = exactDims && yPixelStride == 1 &&
+            ((uPixelStride == 1 && vPixelStride == 1) ||
+             (uPixelStride == 2 && vPixelStride == 2 &&
+              (vPlane == uPlane + 1 || uPlane == vPlane + 1)));
+    const uint8x8_t vYr = vdup_n_u8(47U);
+    const uint8x8_t vYg = vdup_n_u8(157U);
+    const uint8x8_t vYb = vdup_n_u8(16U);
+    const uint16x8_t v128u = vdupq_n_u16(128U);
+    const uint8x16_t v16u8 = vdupq_n_u8(16U);
+    const uint8x16_t v235u8 = vdupq_n_u8(235U);
+    const int16x8_t v128s = vdupq_n_s16(128);
+    const int16x8_t v16s = vdupq_n_s16(16);
+    const int16x8_t v240s = vdupq_n_s16(240);
+#endif
+
     for (int cy = 0; cy < chromaH; ++cy) {
         const int y0 = cy * 2;
         const int y1 = y0 + 1;
@@ -4529,7 +4565,95 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeRgbaBitmapToYuv420(
         uint8_t *uRow = uPlane + static_cast<size_t>(cy) * static_cast<size_t>(uRowStride);
         uint8_t *vRow = vPlane + static_cast<size_t>(cy) * static_cast<size_t>(vRowStride);
 
-        for (int cx = 0; cx < chromaW; ++cx) {
+        int cx = 0;
+#if defined(__aarch64__)
+        if (neonStrideOk) {
+            const uint8_t *sRow0 = srcBase + static_cast<size_t>(y0) * srcStride;
+            const uint8_t *sRow1 = srcBase + static_cast<size_t>(y1) * srcStride;
+            const bool nv12 = (uPixelStride == 2 && vRow == uRow + 1);
+            const bool nv21 = (uPixelStride == 2 && uRow == vRow + 1);
+            for (; cx + 8 <= chromaW; cx += 8) {
+                const int xBase = cx * 2;
+                const uint8x16x4_t p0 = vld4q_u8(sRow0 + static_cast<size_t>(xBase) * 4U);
+                const uint8x16x4_t p1 = vld4q_u8(sRow1 + static_cast<size_t>(xBase) * 4U);
+                // Only take opaque fast path if all 32 pixels have alpha == 255
+                if (vminvq_u8(vminq_u8(p0.val[3], p1.val[3])) != 255U) {
+                    for (int k = 0; k < 8; ++k) {
+                        const int ckk = cx + k;
+                        const int x0 = ckk * 2;
+                        const int x1 = x0 + 1;
+                        int r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+                        sampleWhiteMattedRgb(x0, y0, r00, g00, b00);
+                        sampleWhiteMattedRgb(x1, y0, r10, g10, b10);
+                        sampleWhiteMattedRgb(x0, y1, r01, g01, b01);
+                        sampleWhiteMattedRgb(x1, y1, r11, g11, b11);
+                        yRow0[x0] = static_cast<uint8_t>(std::clamp(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16, 16, 235));
+                        yRow0[x1] = static_cast<uint8_t>(std::clamp(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16, 16, 235));
+                        yRow1[x0] = static_cast<uint8_t>(std::clamp(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16, 16, 235));
+                        yRow1[x1] = static_cast<uint8_t>(std::clamp(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16, 16, 235));
+                        const int rAvg = (r00 + r10 + r01 + r11 + 2) >> 2;
+                        const int gAvg = (g00 + g10 + g01 + g11 + 2) >> 2;
+                        const int bAvg = (b00 + b10 + b01 + b11 + 2) >> 2;
+                        uRow[static_cast<size_t>(ckk) * static_cast<size_t>(uPixelStride)] =
+                                static_cast<uint8_t>(std::clamp(((-26 * rAvg - 87 * gAvg + 112 * bAvg + 128) >> 8) + 128, 16, 240));
+                        vRow[static_cast<size_t>(ckk) * static_cast<size_t>(vPixelStride)] =
+                                static_cast<uint8_t>(std::clamp(((112 * rAvg - 102 * gAvg - 10 * bAvg + 128) >> 8) + 128, 16, 240));
+                    }
+                    continue;
+                }
+                // Row 0 Luma (16 pixels)
+                uint16x8_t y0Lo = vmlal_u8(v128u, vget_low_u8(p0.val[0]), vYr);
+                y0Lo = vmlal_u8(y0Lo, vget_low_u8(p0.val[1]), vYg);
+                y0Lo = vmlal_u8(y0Lo, vget_low_u8(p0.val[2]), vYb);
+                uint16x8_t y0Hi = vmlal_u8(v128u, vget_high_u8(p0.val[0]), vYr);
+                y0Hi = vmlal_u8(y0Hi, vget_high_u8(p0.val[1]), vYg);
+                y0Hi = vmlal_u8(y0Hi, vget_high_u8(p0.val[2]), vYb);
+                uint8x16_t yOut0 = vminq_u8(vqaddq_u8(vcombine_u8(vshrn_n_u16(y0Lo, 8), vshrn_n_u16(y0Hi, 8)), v16u8), v235u8);
+                vst1q_u8(yRow0 + xBase, yOut0);
+
+                // Row 1 Luma (16 pixels)
+                uint16x8_t y1Lo = vmlal_u8(v128u, vget_low_u8(p1.val[0]), vYr);
+                y1Lo = vmlal_u8(y1Lo, vget_low_u8(p1.val[1]), vYg);
+                y1Lo = vmlal_u8(y1Lo, vget_low_u8(p1.val[2]), vYb);
+                uint16x8_t y1Hi = vmlal_u8(v128u, vget_high_u8(p1.val[0]), vYr);
+                y1Hi = vmlal_u8(y1Hi, vget_high_u8(p1.val[1]), vYg);
+                y1Hi = vmlal_u8(y1Hi, vget_high_u8(p1.val[2]), vYb);
+                uint8x16_t yOut1 = vminq_u8(vqaddq_u8(vcombine_u8(vshrn_n_u16(y1Lo, 8), vshrn_n_u16(y1Hi, 8)), v16u8), v235u8);
+                vst1q_u8(yRow1 + xBase, yOut1);
+
+                // 2x2 Chroma box average (8 chroma pixels)
+                int16x8_t rAvg = vreinterpretq_s16_u16(vrshrq_n_u16(vaddq_u16(vpaddlq_u8(p0.val[0]), vpaddlq_u8(p1.val[0])), 2));
+                int16x8_t gAvg = vreinterpretq_s16_u16(vrshrq_n_u16(vaddq_u16(vpaddlq_u8(p0.val[1]), vpaddlq_u8(p1.val[1])), 2));
+                int16x8_t bAvg = vreinterpretq_s16_u16(vrshrq_n_u16(vaddq_u16(vpaddlq_u8(p0.val[2]), vpaddlq_u8(p1.val[2])), 2));
+
+                // Cb = clamp(((-26*r - 87*g + 112*b + 128) >> 8) + 128, 16, 240)
+                int16x8_t cb = vmlaq_n_s16(v128s, bAvg, 112);
+                cb = vmlsq_n_s16(cb, rAvg, 26);
+                cb = vmlsq_n_s16(cb, gAvg, 87);
+                cb = vminq_s16(vmaxq_s16(vaddq_s16(vshrq_n_s16(cb, 8), v128s), v16s), v240s);
+                uint8x8_t cb8 = vqmovun_s16(cb);
+
+                // Cr = clamp(((112*r - 102*g - 10*b + 128) >> 8) + 128, 16, 240)
+                int16x8_t cr = vmlaq_n_s16(v128s, rAvg, 112);
+                cr = vmlsq_n_s16(cr, gAvg, 102);
+                cr = vmlsq_n_s16(cr, bAvg, 10);
+                cr = vminq_s16(vmaxq_s16(vaddq_s16(vshrq_n_s16(cr, 8), v128s), v16s), v240s);
+                uint8x8_t cr8 = vqmovun_s16(cr);
+
+                if (nv12) {
+                    uint8x8x2_t uv = {{cb8, cr8}};
+                    vst2_u8(uRow + static_cast<size_t>(cx) * 2U, uv);
+                } else if (nv21) {
+                    uint8x8x2_t vu = {{cr8, cb8}};
+                    vst2_u8(vRow + static_cast<size_t>(cx) * 2U, vu);
+                } else {
+                    vst1_u8(uRow + cx, cb8);
+                    vst1_u8(vRow + cx, cr8);
+                }
+            }
+        }
+#endif
+        for (; cx < chromaW; ++cx) {
             const int x0 = cx * 2;
             const int x1 = x0 + 1;
             int r00, g00, b00;
@@ -4560,7 +4684,6 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeRgbaBitmapToYuv420(
             vRow[static_cast<size_t>(cx) * static_cast<size_t>(vPixelStride)] = static_cast<uint8_t>(cr);
         }
     }
-
     AndroidBitmap_unlockPixels(env, bitmap);
     return JNI_TRUE;
 }

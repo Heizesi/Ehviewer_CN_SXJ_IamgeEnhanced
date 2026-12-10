@@ -61,9 +61,9 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
             ".png",
             ".gif",
             ".webp",
+            ".heic",
             ".mp4"
     };
-
     private static final String TAG = DirGalleryProvider.class.getSimpleName();
     private static final AtomicInteger sIdGenerator = new AtomicInteger();
 

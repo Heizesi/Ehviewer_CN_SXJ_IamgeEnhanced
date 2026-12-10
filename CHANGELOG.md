@@ -6,6 +6,30 @@
 
 ---
 
+## [v2.0.2.10-enhance.14] - 2026-12-10
+
+> `versionCode: 125` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.14)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.13` 覆盖升级）
+
+### OfflineTurbo V2 全栈离线极速架构（Wave 1–Wave 4）与 Hexagon 原生 `EhSR Turbo v4` 模型族
+- **Wave 4 Hexagon v79 原生超分模型族 `EhSR Turbo v4`（6 款 `W8A8` 模型共 `2.96 MiB`）+ 1 通道黑白漫灰度引擎**：
+  - **硅片先行架构重写**：在 SM8750 真机摸底 34 种骨架后锁定 `C=64` + 两阶段 `S2D2 Two-Stage`（`4D Strided-Conv S2D(2) → 10–12× EcbRepConv+ReLU → DepthToSpace(2) → 1× 全分辨率细线条精修 + 折叠尾跳 → DepthToSpace(S)`），原生覆盖 `2×`（`Tile 384`）、`3×`（`Tile 256`）、`4×`（`Tile 256`），训练期采用 7 分支可重参数化 `EcbRepConv` + 零部署开销激活封顶正则，在 `5,366` 张真实无损高清二次元插画（`ArtCNN/Danbooru2024`）与官方日漫原页（`GANMA!/Comic Walker`）上经冻结 `Real-CUGAN Conservative` 教师蒸馏与 GPU Deploy-before-QAT `W8A8` 导出（`ORT W8A8 vs FP32 = 42.37–46.74 dB`）。
+  - **1 通道黑白漫灰度加速引擎（`kBufFmtNhwcUint8Luma = 6`）**：`sr_tile.cpp` / `sr_qnn.cpp` 新增 ARM64 NEON 零浮点单通道提取（`vrhaddq_u8`）、1/3 ION DMA 零拷贝传输、灰度广播写回（`vst4q_u8`）及 `< 0.2 ms` 黑白页检测器（`nativeIsBitmapMonochrome`）；`ehsr_v4` 在在线阅读与离线批处理下对黑白漫自动零感路由至隐藏伴生模型 `ehsr_v4_luma_x{2|3|4}`。
+- **Wave 3 Deploy-before-QAT `W8A8` 量化升级 + Tier 1.5 / 混合格式 `ENAF` 动态分流**：
+  - 新增 `tools/export_sr_onnx/qat_w8a8_sr.py`（SmoothQuant + Tail-Skip 对齐 + LSQ/STE + `TensorQuantOverrides`），将 3 款 `AnimeJaNai V3`（`Compact / UltraCompact / SUC`）无损升级为纯零屏障 `qdq_w8a8_qat_nhwc_u8`（单 `EPContext` `direct_qnn_ion` 提速 **`2.66×–2.90×`**）。
+  - `sr_tile.cpp` / `sr_qnn.cpp` / `OrtQnnUpscaler.kt` 实现单遍 NEON 5 级复杂度路由、`Tier 1.5` 无过冲方向锐化 CPU 旁路，以及离线重型模型（`APISR RRDB` / `Real-CUGAN` / `Anime 6B`）同流水线**混合格式（`FP16`/`UINT8`）`ENAF` 双模型逐块动态分流**（`cugan_x2` 综合提速 **`2.98×`**、`apisr_x2` 综合提速 **`2.22×`**）。
+- **Wave 1–2 `OfflineTurboPipeline` 端到端全链路加速**：
+  - 新增 `nativeDetectTightContentRoi` + `nativeFillSolidMargins` 漫画留白紧致内容区 ROI 裁切与纯色边缘直填、全画廊 `K=64` 历史 pHash 锚点召回与 CG 差分增量复用、有界字节预算并发编码门控（4 线程编码池 + `AUTO_FAST` SIMD JPEG / 快速 WebP / 可选硬件 HEIF）及 `DirGalleryProvider` `.jpg/.webp/.heic` 零重算直读。
+
+### 验证结果
+- **未见真实数据集横向画质实测（`val_artcnn` 彩色插画 & `val_manga_bw` 官方日漫）**：
+  - `ehsr_v4_rgb_x2`：`Clean 35.96 dB` / `JPEG75 33.04 dB`（较 `Real-CUGAN 2×` `+3.20 / +1.41 dB`、较 `AnimeVideo v3 2×` `+3.59 / +1.87 dB`）
+  - `ehsr_v4_luma_x2`：`Clean 28.54 dB` / `JPEG75 26.84 dB`（较 `AnimeVideo v3 2×` `+3.44 / +2.01 dB`，白/灰/黑平场漂移 `0.00/0.00/0.00`）
+  - `ehsr_v4_rgb_x3` / `luma_x3`：`Clean 32.37 dB` / `24.94 dB`；`ehsr_v4_rgb_x4` / `luma_x4`：`Clean 29.66 dB` / `22.38 dB`（全倍率均超越 `AnimeVideo v3` 与 `Real-CUGAN 保守版`）
+- **骁龙 8 Elite（`HONOR PTP-AN70 / SM8750`，`direct_qnn_ion`）真机实测**：
+  - 单页稳态：`ehsr_v4_rgb_x2` `1200×1700 → 2400×3400` **`14.9 ms`**（`luma_x2` **`12.2 ms`**）、`rgb_x3` **`10.5 ms`**（`luma_x3` **`5.0 ms`**）、`rgb_x4` **`6.9 ms`**（`luma_x4` **`5.8 ms`**）；6/6 模型 100% 单 `EPContext`，热加载 `5–17 ms`，8/8 真实未见图 `best_shift = (0, 0)`。
+  - 离线端到端批处理（全独立页 `dup=0, cgDiff=0`）：24 页 8.16 MP 黑白漫 **`1,692 ms` (`14.18 p/s`, NPU `297 ms`)**、24 页 8.16 MP 全彩漫 **`1,903 ms` (`12.61 p/s`, NPU `351 ms`)**、12 页 4× 5.4 MP 黑白漫 **`240 ms` (`50.00 p/s`, NPU `70 ms`)**、12 页 4× 全彩图 **`370 ms` (`32.43 p/s`, NPU `80 ms`)**。
+  - 全套增强与阅读器集成 JVM 单测通过；签名 Release APK 全部 `18 / 18` 个 AArch64 `.so` 通过 `0x4000`（16KB）页对齐校验。
+
 ## [v2.0.2.10-enhance.13] - 2026-12-10
 
 > `versionCode: 124` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.13)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.12` 覆盖升级）

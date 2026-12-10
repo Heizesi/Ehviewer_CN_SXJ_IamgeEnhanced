@@ -80,6 +80,8 @@ data class EnhanceModelSpec(
         val isZh = locale.language.equals("zh", ignoreCase = true)
         return localizedDescription(isZh)
     }
+    val isInternalMonochromeCompanion: Boolean
+        get() = recommendedFor == RECOMMENDED_INTERNAL_LUMA
 
     companion object {
         const val DEFAULT_TILE_SIZE = 256
@@ -87,6 +89,7 @@ data class EnhanceModelSpec(
         const val RECOMMENDED_STATIC = "static"
         const val RECOMMENDED_ANIMATED = "animated"
         const val RECOMMENDED_BOTH = "both"
+        const val RECOMMENDED_INTERNAL_LUMA = "internal_luma"
     }
 }
 

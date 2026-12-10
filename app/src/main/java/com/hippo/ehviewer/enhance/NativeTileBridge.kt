@@ -80,19 +80,25 @@ object NativeTileBridge {
     const val BUFFER_FORMAT_NHWC_UINT8 = 3
     const val BUFFER_FORMAT_NHWC_FP32 = 4
     const val BUFFER_FORMAT_NCHW_UINT8 = 5
+    const val BUFFER_FORMAT_NHWC_UINT8_LUMA = 6
 
     @JvmStatic
     fun bytesPerChannel(bufferFormat: Int): Int = when (bufferFormat) {
-        BUFFER_FORMAT_NHWC_UINT8, BUFFER_FORMAT_NCHW_UINT8 -> 1
+        BUFFER_FORMAT_NHWC_UINT8, BUFFER_FORMAT_NCHW_UINT8, BUFFER_FORMAT_NHWC_UINT8_LUMA -> 1
         BUFFER_FORMAT_NCHW_FP16, BUFFER_FORMAT_NHWC_FP16 -> 2
         else -> 4
     }
+
+    @JvmStatic
+    fun channelsPerPixel(bufferFormat: Int): Int =
+        if (bufferFormat == BUFFER_FORMAT_NHWC_UINT8_LUMA) 1 else 3
+
     @JvmStatic
     fun isNhwcFormat(bufferFormat: Int): Boolean =
         bufferFormat == BUFFER_FORMAT_NHWC_FP16 ||
             bufferFormat == BUFFER_FORMAT_NHWC_UINT8 ||
-            bufferFormat == BUFFER_FORMAT_NHWC_FP32
-
+            bufferFormat == BUFFER_FORMAT_NHWC_FP32 ||
+            bufferFormat == BUFFER_FORMAT_NHWC_UINT8_LUMA
     /**
      * Reusable direct NCHW/NHWC FP32/FP16/UINT8 double-buffered slots + C++ dual-strip blending workspace.
      */
@@ -129,12 +135,16 @@ object NativeTileBridge {
         val rawTileOutSize: Int = tileSize * rawNativeScale
         val outputBufferFormat: Int = when {
             rawTileOutSize == tileOutSize -> rawOutputBufferFormat
-            rawOutputBufferFormat == BUFFER_FORMAT_NHWC_UINT8 -> BUFFER_FORMAT_NHWC_UINT8
+            rawOutputBufferFormat == BUFFER_FORMAT_NHWC_UINT8 ||
+                rawOutputBufferFormat == BUFFER_FORMAT_NHWC_UINT8_LUMA -> rawOutputBufferFormat
             else -> BUFFER_FORMAT_NCHW_FP32
         }
-        val inputByteCount: Int = tileSize * tileSize * 3 * bytesPerChannel(inputBufferFormat)
-        val outputByteCount: Int = tileOutSize * tileOutSize * 3 * bytesPerChannel(outputBufferFormat)
-        val rawOutputByteCount: Int = rawTileOutSize * rawTileOutSize * 3 * bytesPerChannel(rawOutputBufferFormat)
+        val inputByteCount: Int =
+            tileSize * tileSize * channelsPerPixel(inputBufferFormat) * bytesPerChannel(inputBufferFormat)
+        val outputByteCount: Int =
+            tileOutSize * tileOutSize * channelsPerPixel(outputBufferFormat) * bytesPerChannel(outputBufferFormat)
+        val rawOutputByteCount: Int =
+            rawTileOutSize * rawTileOutSize * channelsPerPixel(rawOutputBufferFormat) * bytesPerChannel(rawOutputBufferFormat)
 
         val slots: Array<BufferSlot> = Array(SLOT_COUNT) {
             BufferSlot(
@@ -643,5 +653,210 @@ object NativeTileBridge {
         maskBw: Int = 0,
         maskBh: Int = 0,
         blockOutSize: Int = 0,
+    ): Boolean
+
+    data class TightContentRoi(
+        val status: Int, // 0 = full image, 1 = partial ROI, 2 = entire image solid
+        val roiX0: Int,
+        val roiY0: Int,
+        val roiX1: Int,
+        val roiY1: Int,
+        val bgR: Int,
+        val bgG: Int,
+        val bgB: Int,
+        val bgA: Int,
+    )
+
+    @JvmStatic
+    fun detectTightContentRoi(srcBitmap: Bitmap, minMarginPx: Int = 16): TightContentRoi? {
+        if (srcBitmap.isRecycled || srcBitmap.width < 32 || srcBitmap.height < 32) return null
+        val out = IntArray(8)
+        val status = try {
+            ensureLoaded()
+            nativeDetectTightContentRoi(srcBitmap, minMarginPx, out)
+        } catch (_: Throwable) {
+            detectTightContentRoiJvmFallback(srcBitmap, minMarginPx, out)
+        }
+        if (status <= 0) return null
+        return TightContentRoi(
+            status = status,
+            roiX0 = out[0],
+            roiY0 = out[1],
+            roiX1 = out[2],
+            roiY1 = out[3],
+            bgR = out[4],
+            bgG = out[5],
+            bgB = out[6],
+            bgA = out[7],
+        )
+    }
+
+    @JvmStatic
+    fun fillSolidMargins(
+        dstBitmap: Bitmap,
+        roiOutX0: Int,
+        roiOutY0: Int,
+        roiOutX1: Int,
+        roiOutY1: Int,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int,
+        bgA: Int,
+    ): Boolean {
+        if (dstBitmap.isRecycled) return false
+        return try {
+            ensureLoaded()
+            nativeFillSolidMargins(dstBitmap, roiOutX0, roiOutY0, roiOutX1, roiOutY1, bgR, bgG, bgB, bgA)
+        } catch (_: Throwable) {
+            fillSolidMarginsJvmFallback(dstBitmap, roiOutX0, roiOutY0, roiOutX1, roiOutY1, bgR, bgG, bgB, bgA)
+        }
+    }
+
+    private fun detectTightContentRoiJvmFallback(
+        src: Bitmap,
+        minMarginPx: Int,
+        out: IntArray,
+    ): Int {
+        val w = src.width
+        val h = src.height
+        val p0 = src.getPixel(0, 0)
+        val bgA = (p0 ushr 24) and 0xFF
+        val bgR = (p0 ushr 16) and 0xFF
+        val bgG = (p0 ushr 8) and 0xFF
+        val bgB = p0 and 0xFF
+        val row = IntArray(w)
+        fun matchPx(p: Int): Boolean {
+            val a = (p ushr 24) and 0xFF
+            val r = (p ushr 16) and 0xFF
+            val g = (p ushr 8) and 0xFF
+            val b = p and 0xFF
+            return kotlin.math.abs(r - bgR) <= 2 &&
+                kotlin.math.abs(g - bgG) <= 2 &&
+                kotlin.math.abs(b - bgB) <= 2 &&
+                kotlin.math.abs(a - bgA) <= 1
+        }
+        var top = 0
+        while (top < h) {
+            src.getPixels(row, 0, w, 0, top, w, 1)
+            if (!row.all(::matchPx)) break
+            top++
+        }
+        if (top >= h) {
+            out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0
+            out[4] = bgR; out[5] = bgG; out[6] = bgB; out[7] = bgA
+            return 2
+        }
+        var bottom = h
+        while (bottom > top) {
+            src.getPixels(row, 0, w, 0, bottom - 1, w, 1)
+            if (!row.all(::matchPx)) break
+            bottom--
+        }
+        var left = 0
+        while (left < w) {
+            var ok = true
+            for (y in top until bottom) {
+                if (!matchPx(src.getPixel(left, y))) {
+                    ok = false; break
+                }
+            }
+            if (!ok) break
+            left++
+        }
+        var right = w
+        while (right > left) {
+            var ok = true
+            for (y in top until bottom) {
+                if (!matchPx(src.getPixel(right - 1, y))) {
+                    ok = false; break
+                }
+            }
+            if (!ok) break
+            right--
+        }
+        val safeMin = minMarginPx.coerceAtLeast(8)
+        val trimT = top
+        val trimB = h - bottom
+        val trimL = left
+        val trimR = w - right
+        if (trimT < safeMin && trimB < safeMin && trimL < safeMin && trimR < safeMin) return 0
+        val pad = 8
+        val rx0 = if (trimL >= safeMin) (left - pad).coerceAtLeast(0) else 0
+        val ry0 = if (trimT >= safeMin) (top - pad).coerceAtLeast(0) else 0
+        val rx1 = if (trimR >= safeMin) (right + pad).coerceAtMost(w) else w
+        val ry1 = if (trimB >= safeMin) (bottom + pad).coerceAtMost(h) else h
+        if ((rx0 <= 0 && ry0 <= 0 && rx1 >= w && ry1 >= h) || rx1 <= rx0 || ry1 <= ry0) return 0
+        out[0] = rx0; out[1] = ry0; out[2] = rx1; out[3] = ry1
+        out[4] = bgR; out[5] = bgG; out[6] = bgB; out[7] = bgA
+        return 1
+    }
+
+    private fun fillSolidMarginsJvmFallback(
+        dst: Bitmap,
+        roiOutX0: Int,
+        roiOutY0: Int,
+        roiOutX1: Int,
+        roiOutY1: Int,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int,
+        bgA: Int,
+    ): Boolean {
+        val w = dst.width
+        val h = dst.height
+        val color = android.graphics.Color.argb(bgA, bgR, bgG, bgB)
+        if (roiOutX0 >= roiOutX1 || roiOutY0 >= roiOutY1) {
+            dst.eraseColor(color)
+            return true
+        }
+        val x0 = roiOutX0.coerceIn(0, w)
+        val y0 = roiOutY0.coerceIn(0, h)
+        val x1 = roiOutX1.coerceIn(x0, w)
+        val y1 = roiOutY1.coerceIn(y0, h)
+        val fullRow = IntArray(w) { color }
+        for (y in 0 until y0) dst.setPixels(fullRow, 0, w, 0, y, w, 1)
+        for (y in y1 until h) dst.setPixels(fullRow, 0, w, 0, y, w, 1)
+        val rightW = w - x1
+        for (y in y0 until y1) {
+            if (x0 > 0) dst.setPixels(fullRow, 0, x0, 0, y, x0, 1)
+            if (rightW > 0) dst.setPixels(fullRow, 0, rightW, x1, y, rightW, 1)
+        }
+        return true
+    }
+
+    @JvmStatic
+    external fun nativeDetectTightContentRoi(
+        srcBitmap: Bitmap,
+        minMarginPx: Int,
+        outRectAndBg: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeFillSolidMargins(
+        dstBitmap: Bitmap,
+        roiOutX0: Int,
+        roiOutY0: Int,
+        roiOutX1: Int,
+        roiOutY1: Int,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int,
+        bgA: Int,
+    ): Boolean
+
+    @JvmStatic
+    fun isBitmapMonochrome(src: Bitmap, maxChromaDiff: Int = 4): Boolean {
+        return try {
+            ensureLoaded()
+            nativeIsBitmapMonochrome(src, maxChromaDiff)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+    }
+
+    @JvmStatic
+    external fun nativeIsBitmapMonochrome(
+        srcBitmap: Bitmap,
+        maxChromaDiff: Int,
     ): Boolean
 }

@@ -79,6 +79,7 @@ data class EnhanceConfig @JvmOverloads constructor(
         const val SCALE_MODE_4X = "4"
         const val PERF_MODE_BURST = "burst"
         const val PERF_MODE_BALANCED = "balanced"
+        const val PERF_MODE_SUSTAINED_HIGH = "sustained_high"
         const val DEFAULT_MAX_OUTPUT_PIXELS = 16_777_216L // 4096 * 4096 (64 MB ARGB_8888)
         const val DEFAULT_MAX_OUTPUT_SIDE = 8192
         const val DEFAULT_PRELOAD_COUNT = 5

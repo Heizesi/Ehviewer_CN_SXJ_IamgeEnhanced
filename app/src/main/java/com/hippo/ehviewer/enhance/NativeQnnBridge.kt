@@ -33,6 +33,10 @@ object NativeQnnBridge {
 
     const val TILE_PACK_STRIDE = 11
 
+    const val PERF_PROFILE_BALANCED = 0
+    const val PERF_PROFILE_BURST = 1
+    const val PERF_PROFILE_SUSTAINED_HIGH = 2
+
     const val GRID_STATUS_OK = 0
     const val GRID_STATUS_CANCELLED = 1
     const val GRID_STATUS_FAILED = -1
@@ -50,6 +54,7 @@ object NativeQnnBridge {
         val inputBufferFormat: Int,
         val outputBufferFormat: Int,
         val ionZeroCopy: Boolean,
+        val asyncQueueEnabled: Boolean = false,
     )
 
     data class TileGridStats(
@@ -57,8 +62,16 @@ object NativeQnnBridge {
         val inferredTiles: Int,
         val solidTiles: Int,
         val smoothTiles: Int,
+        val fastRoutedTiles: Int = 0,
+        val mildEdgeTiles: Int = 0,
     )
 
+    @JvmStatic
+    fun perfModeToProfileInt(perfMode: String): Int = when (perfMode) {
+        EnhanceConfig.PERF_MODE_BALANCED -> PERF_PROFILE_BALANCED
+        EnhanceConfig.PERF_MODE_SUSTAINED_HIGH -> PERF_PROFILE_SUSTAINED_HIGH
+        else -> PERF_PROFILE_BURST
+    }
     @Volatile
     private var nativeLoaded = false
 
@@ -302,15 +315,17 @@ object NativeQnnBridge {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun openSession(
         htpPath: String,
         sysPath: String,
         ctxBinPath: String,
-        burstMode: Boolean,
+        burstMode: Boolean = true,
+        perfProfile: Int = if (burstMode) PERF_PROFILE_BURST else PERF_PROFILE_BALANCED,
     ): OpenedSession? {
         if (!isNativeAvailable()) return null
-        val outMeta = IntArray(5)
-        val handle = nativeOpenSession(htpPath, sysPath, ctxBinPath, burstMode, outMeta)
+        val outMeta = IntArray(6)
+        val handle = nativeOpenSession(htpPath, sysPath, ctxBinPath, perfProfile, outMeta)
         if (handle == 0L) return null
 
         return OpenedSession(
@@ -320,6 +335,7 @@ object NativeQnnBridge {
             inputBufferFormat = outMeta[2],
             outputBufferFormat = outMeta[3],
             ionZeroCopy = outMeta[4] != 0,
+            asyncQueueEnabled = outMeta[5] != 0,
         )
     }
 
@@ -338,18 +354,21 @@ object NativeQnnBridge {
     }
 
     @JvmStatic
+    @JvmOverloads
     fun executeSingleSlotBuffers(
         handle: Long,
         inByteBuffer: ByteBuffer,
         outByteBuffer: ByteBuffer,
         slotIndex: Int,
-        burstMode: Boolean,
+        burstMode: Boolean = true,
+        perfProfile: Int = if (burstMode) PERF_PROFILE_BURST else PERF_PROFILE_BALANCED,
     ): Boolean {
         if (handle == 0L || !nativeLoaded) return false
-        return nativeExecuteSingleSlotBuffers(handle, inByteBuffer, outByteBuffer, slotIndex, burstMode)
+        return nativeExecuteSingleSlotBuffers(handle, inByteBuffer, outByteBuffer, slotIndex, perfProfile)
     }
 
     @JvmStatic
+    @JvmOverloads
     fun executeTileGrid(
         handle: Long,
         extractSrcBitmap: Bitmap,
@@ -367,14 +386,18 @@ object NativeQnnBridge {
         applyAlphaFromSrc: Boolean,
         effectiveTileOutSize: Int,
         overlapOut: Int,
-        burstMode: Boolean,
-        cancelCheck: CancelCheck?,
+        burstMode: Boolean = true,
+        cancelCheck: CancelCheck? = null,
+        perfProfile: Int = if (burstMode) PERF_PROFILE_BURST else PERF_PROFILE_BALANCED,
+        fastHandle: Long = 0L,
+        enafEdgePermille: Int = 0,
+        enableTier15: Boolean = false,
     ): TileGridStats {
         if (handle == 0L || !nativeLoaded) {
             return TileGridStats(GRID_STATUS_FAILED, 0, 0, 0)
         }
         val packed = packTilePlan(gridPlan)
-        val outStats = IntArray(4)
+        val outStats = IntArray(6)
         val ok = nativeExecuteTileGrid(
             handle = handle,
             extractSrcBitmap = extractSrcBitmap,
@@ -394,12 +417,15 @@ object NativeQnnBridge {
             applyAlphaFromSrc = applyAlphaFromSrc,
             effectiveTileOutSize = effectiveTileOutSize,
             overlapOut = overlapOut,
-            burstMode = burstMode,
+            perfProfile = perfProfile,
+            fastHandle = fastHandle,
+            enafEdgePermille = enafEdgePermille,
+            enableTier15 = enableTier15,
             cancelCheck = cancelCheck,
             outStats = outStats,
         )
         if (!ok) {
-            return TileGridStats(GRID_STATUS_FAILED, outStats[1], outStats[2], outStats[3])
+            return TileGridStats(GRID_STATUS_FAILED, outStats[1], outStats[2], outStats[3], outStats[4], outStats[5])
         }
 
         return TileGridStats(
@@ -407,6 +433,8 @@ object NativeQnnBridge {
             inferredTiles = outStats[1],
             solidTiles = outStats[2],
             smoothTiles = outStats[3],
+            fastRoutedTiles = outStats[4],
+            mildEdgeTiles = outStats[5],
         )
     }
 
@@ -415,7 +443,7 @@ object NativeQnnBridge {
         htpPath: String,
         sysPath: String,
         ctxBinPath: String,
-        burstMode: Boolean,
+        perfProfile: Int,
         outMeta: IntArray,
     ): Long
 
@@ -431,7 +459,7 @@ object NativeQnnBridge {
         inByteBuffer: ByteBuffer,
         outByteBuffer: ByteBuffer,
         slotIndex: Int,
-        burstMode: Boolean,
+        perfProfile: Int,
     ): Boolean
 
     @JvmStatic
@@ -454,7 +482,10 @@ object NativeQnnBridge {
         applyAlphaFromSrc: Boolean,
         effectiveTileOutSize: Int,
         overlapOut: Int,
-        burstMode: Boolean,
+        perfProfile: Int,
+        fastHandle: Long,
+        enafEdgePermille: Int,
+        enableTier15: Boolean,
         cancelCheck: CancelCheck?,
         outStats: IntArray,
     ): Boolean

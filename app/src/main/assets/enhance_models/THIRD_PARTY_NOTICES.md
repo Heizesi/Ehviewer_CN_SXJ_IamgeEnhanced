@@ -46,6 +46,10 @@ native `NHWC FP16` for multi-branch `UpCunet`; zero chip-bound precompiled binar
 - Homepage: https://github.com/the-database/mpv-upscale-2x_animejanai
 - Source URL: `https://github.com/the-database/mpv-upscale-2x_animejanai/releases/download/3.0.0/2x_AnimeJaNai_HD_V3_ModelsOnly.zip`
 
+## EhSR Turbo v4 (Apache-2.0)
+
+- Distilled with Real-CUGAN Conservative (MIT) on curated ArtCNN/Danbooru2024 & Cleaned Manga datasets.
+
 ## Model Artifact Inventory
 
 - `realesr_animevideov3_x2_256.onnx` (`animevideo_v3_x2`): scale=2x, tile=256, overlap=16, size=686889 bytes, sha256=`bd696fab417485131595ebb93e5679cd4a6357000d4c2c853f7b369e80d7f1d4`
@@ -57,6 +61,12 @@ native `NHWC FP16` for multi-branch `UpCunet`; zero chip-bound precompiled binar
 - `apisr_rrdb_x2.onnx` (`apisr_rrdb_x2`): scale=2x, tile=256, overlap=16, size=4962864 bytes, sha256=`9fb99375b104758b0d06a9536651290425a14a106b165b8017146eecdb88b6ef`
 - `apisr_rrdb_x4.onnx` (`apisr_rrdb_x4`): scale=4x, tile=160, overlap=16, size=4955392 bytes, sha256=`d009088585f6e6d0f49bf2f0801dc17a5705544d3d8d1a981f51652623832538`
 - `realesrgan_anime_6b_x4.onnx` (`realesrgan_anime_6b_x4`): scale=4x, tile=160, overlap=16, size=4983817 bytes, sha256=`93e76003af19e293288e7d16c81b40291fdd2ed78679bfbbfb1bd9bcafc2e326`
-- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=686871 bytes, sha256=`9e9dbd3e4b8279b06a105f82f766b407356c3170a9130daa708797b1906869b2`
-- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=361320 bytes, sha256=`6c640ea59612a6be57c69922d43aea1b8301260060ba3be368b519afba183a0b`
-- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=82591 bytes, sha256=`b752bbda7820ae4bcda8372e1e7a35b0a2cac2ac5e310a14e84e47a887e0938e`
+- `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=666015 bytes, sha256=`a781b9d246ae8e6217f3da845d254ab2c25618790898daca53e22db282295006`
+- `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=341020 bytes, sha256=`90f734ee2546cece7809665a802077803b83723f4af36d85e6239b9d548e878c`
+- `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=75630 bytes, sha256=`5d4bd4ab8633cc861f843c71c658eb4e1184f5efafc6cd6196e15196342d50d0`
+- `ehsr_v4_rgb_x2.onnx` (`ehsr_v4_rgb_x2`): scale=2x, tile=384, overlap=16, size=585885 bytes, sha256=`0a1277dab132fa55828de3dad5d9bcc81f92908108213e49c61889c5e822d66e`
+- `ehsr_v4_rgb_x3.onnx` (`ehsr_v4_rgb_x3`): scale=3x, tile=256, overlap=16, size=486499 bytes, sha256=`be20009fe07d3c7fa436f151f378055d14c62324f2fecd38b4ec3c3d985330e1`
+- `ehsr_v4_rgb_x4.onnx` (`ehsr_v4_rgb_x4`): scale=4x, tile=256, overlap=16, size=597845 bytes, sha256=`139507573d070ed6292b170071a66b506fbff8196d56f25a111dcd3a6c1c3601`
+- `ehsr_v4_luma_x2.onnx` (`ehsr_v4_luma_x2`): scale=2x, tile=384, overlap=16, size=475233 bytes, sha256=`238d4616a8a561037e6fa1361ce06f3d79e424ed5fe05f30e3e483a55128006a`
+- `ehsr_v4_luma_x3.onnx` (`ehsr_v4_luma_x3`): scale=3x, tile=256, overlap=16, size=476443 bytes, sha256=`433f93c6853633be7bcdb89b286ea347cd00ce71022b21261950389c69cfe920`
+- `ehsr_v4_luma_x4.onnx` (`ehsr_v4_luma_x4`): scale=4x, tile=256, overlap=16, size=478137 bytes, sha256=`f23075126771591057ecd6b5f3dcabb0747e0468bf70d93a361ee138d42bf0ed`

@@ -256,7 +256,7 @@ class OfflineEnhanceService : Service() {
             }
             val natComp = NaturalComparator()
             val sortedEntries = entries.sortedWith { a, b -> natComp.compare(a.path ?: "", b.path ?: "") }
-
+            val archiveMemLimit = ARCHIVE_IN_MEMORY_MAX_BYTES
             runPageLoop(
                 manager = manager,
                 enhanceManager = enhanceManager,
@@ -271,24 +271,44 @@ class OfflineEnhanceService : Service() {
                     sortedEntries[idx].extract(baos)
                     baos.toByteArray()
                 },
-                pageSourceFileAt = { idx ->
-                    val tmpFile = File.createTempFile(String.format(Locale.US, "entry_%06d_", idx), ".src", srcTempDir)
-                    var extractedOk = false
+                pageSourceFileAt = null,
+                pageInputAt = { idx ->
+                    val memOut = BoundedSpillOutputStream(
+                        maxInMemoryBytes = archiveMemLimit,
+                        tempFileFactory = {
+                            File.createTempFile(String.format(Locale.US, "entry_%06d_", idx), ".src", srcTempDir)
+                        },
+                    )
                     try {
-                        BufferedOutputStream(FileOutputStream(tmpFile), 64 * 1024).use { bos ->
-                            sortedEntries[idx].extract(bos)
-                            bos.flush()
-                        }
-                        extractedOk = tmpFile.length() > 0L
-                        if (extractedOk) {
-                            OfflineTurboPipeline.PrefetchedSourceFile(tmpFile, deleteOnDone = true)
+                        sortedEntries[idx].extract(memOut)
+                        memOut.close()
+                        val spilled = memOut.spilledFile
+                        if (spilled != null) {
+                            if (spilled.length() > 0L) {
+                                OfflineTurboPipeline.PrefetchedPageInput.OnDisk(
+                                    OfflineTurboPipeline.PrefetchedSourceFile(spilled, deleteOnDone = true),
+                                )
+                            } else {
+                                spilled.delete()
+                                null
+                            }
                         } else {
-                            null
+                            val bytes = memOut.toByteArrayOrNull()
+                            if (bytes == null || bytes.isEmpty()) {
+                                null
+                            } else if (AnimatedImageDetector.isAnimatedGifOrWebp(bytes) && bytes.size > 4 * 1024 * 1024) {
+                                val tmpFile = File.createTempFile(String.format(Locale.US, "entry_%06d_", idx), ".src", srcTempDir)
+                                FileOutputStream(tmpFile).use { it.write(bytes) }
+                                OfflineTurboPipeline.PrefetchedPageInput.OnDisk(
+                                    OfflineTurboPipeline.PrefetchedSourceFile(tmpFile, deleteOnDone = true),
+                                )
+                            } else {
+                                OfflineTurboPipeline.PrefetchedPageInput.InMemory(bytes)
+                            }
                         }
-                    } finally {
-                        if (!extractedOk && tmpFile.exists()) {
-                            tmpFile.delete()
-                        }
+                    } catch (t: Throwable) {
+                        memOut.abortAndCleanup()
+                        throw t
                     }
                 },
             )
@@ -326,6 +346,7 @@ class OfflineEnhanceService : Service() {
         pageNameAt: (Int) -> String,
         pageBytesAt: (Int) -> ByteArray,
         pageSourceFileAt: ((Int) -> OfflineTurboPipeline.PrefetchedSourceFile?)? = null,
+        pageInputAt: ((Int) -> OfflineTurboPipeline.PrefetchedPageInput?)? = null,
     ) {
         OfflineTurboPipeline.runWithEnhanceManager(
             manager = manager,
@@ -337,6 +358,7 @@ class OfflineEnhanceService : Service() {
             pageNameAt = pageNameAt,
             pageBytesAt = pageBytesAt,
             pageSourceFileAt = pageSourceFileAt,
+            pageInputAt = pageInputAt,
             onProgress = { completed, totalCount ->
                 updateNotification(title, completed, totalCount)
             },
@@ -529,6 +551,73 @@ class OfflineEnhanceService : Service() {
         const val ACTION_START_QUEUE = "com.hippo.ehviewer.enhance.offline.START_QUEUE"
         private const val NOTIFICATION_ID = 19001
         private const val WEBP_STATIC_QUALITY = 92
+        private const val ARCHIVE_IN_MEMORY_MAX_BYTES = 16 * 1024 * 1024
+
+        private class BoundedSpillOutputStream(
+            private val maxInMemoryBytes: Int,
+            private val tempFileFactory: () -> File,
+        ) : java.io.OutputStream() {
+            private var memBuf: ByteArrayOutputStream? = ByteArrayOutputStream(256 * 1024)
+            private var fileOut: BufferedOutputStream? = null
+            var spilledFile: File? = null
+                private set
+
+            override fun write(b: Int) {
+                val single = byteArrayOf(b.toByte())
+                write(single, 0, 1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                val fo = fileOut
+                if (fo != null) {
+                    fo.write(b, off, len)
+                    return
+                }
+                val mb = memBuf!!
+                if (mb.size() + len > maxInMemoryBytes) {
+                    val f = tempFileFactory()
+                    spilledFile = f
+                    val out = BufferedOutputStream(FileOutputStream(f), 64 * 1024)
+                    mb.writeTo(out)
+                    memBuf = null
+                    out.write(b, off, len)
+                    fileOut = out
+                } else {
+                    mb.write(b, off, len)
+                }
+            }
+
+            override fun flush() {
+                fileOut?.flush()
+            }
+
+            override fun close() {
+                fileOut?.flush()
+                fileOut?.close()
+                fileOut = null
+            }
+
+            fun toByteArrayOrNull(): ByteArray? = memBuf?.toByteArray()
+
+            fun abortAndCleanup() {
+                try {
+                    fileOut?.close()
+                } catch (_: Throwable) {
+                }
+                fileOut = null
+                memBuf = null
+                spilledFile?.let {
+                    if (it.exists()) {
+                        try {
+                            it.delete()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                spilledFile = null
+            }
+        }
 
         internal class CheckpointState(
             val filesByName: LinkedHashMap<String, UniFile>,
