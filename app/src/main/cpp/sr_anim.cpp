@@ -1121,6 +1121,49 @@ bool lockReadableRgbaBitmap(
     return true;
 }
 
+struct ScopedBitmapUnlock {
+    JNIEnv *env = nullptr;
+    jobject bitmap = nullptr;
+    bool locked = false;
+
+    ScopedBitmapUnlock() = default;
+    ScopedBitmapUnlock(JNIEnv *e, jobject bmp) : env(e), bitmap(bmp), locked(bmp != nullptr) {}
+    ScopedBitmapUnlock(const ScopedBitmapUnlock &) = delete;
+    ScopedBitmapUnlock &operator=(const ScopedBitmapUnlock &) = delete;
+
+    void unlock() {
+        if (locked && env != nullptr && bitmap != nullptr) {
+            AndroidBitmap_unlockPixels(env, bitmap);
+        }
+        locked = false;
+    }
+
+    ~ScopedBitmapUnlock() {
+        unlock();
+    }
+};
+
+bool scanAnyTransparentPixelFast(const uint8_t *rgba, int width, int height, uint32_t stride) {
+    for (int y = 0; y < height; ++y) {
+        const uint8_t *row = rgba + static_cast<size_t>(y) * stride;
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= width; x += 16) {
+            const uint8x16x4_t px = vld4q_u8(row + static_cast<size_t>(x) * 4U);
+            if (vminvq_u8(px.val[3]) < 255U) {
+                return true;
+            }
+        }
+#endif
+        for (; x < width; ++x) {
+            if (row[static_cast<size_t>(x) * 4U + 3U] < 255U) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool swizzleAndroidRgbaToWebpArgbRegion(
         const uint8_t *srcBase,
         uint32_t srcStride,
@@ -1294,8 +1337,11 @@ bool encodeTightArgbToMemory(
     cfg.alpha_compression = hasAlpha ? 1 : 0;
     cfg.alpha_quality = 90;
 
-    if (!WebPValidateConfig(&cfg) || !WebPEncode(&cfg, &pic)) {
-        LOGE("encodeTightArgbToMemory: WebPEncode failed %dx%d err=%d", rw, rh, pic.error_code);
+    const bool ok = WebPValidateConfig(&cfg) && WebPEncode(&cfg, &pic);
+    const WebPEncodingError errCode = pic.error_code;
+    WebPPictureFree(&pic);
+    if (!ok) {
+        LOGE("encodeTightArgbToMemory: WebPEncode failed %dx%d err=%d", rw, rh, errCode);
         WebPMemoryWriterClear(outWriter);
         return false;
     }
@@ -2985,16 +3031,15 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnalyzeFrameDiff(
     if (!lockReadableRgbaBitmap(env, curBitmap, &curInfo, &curPixels)) {
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock curGuard(env, curBitmap);
     if (!lockReadableRgbaBitmap(env, refBitmap, &refInfo, &refPixels)) {
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock refGuard(env, refBitmap);
 
     const int w = static_cast<int>(curInfo.width);
     const int h = static_cast<int>(curInfo.height);
     if (static_cast<int>(refInfo.width) != w || static_cast<int>(refInfo.height) != h) {
-        AndroidBitmap_unlockPixels(env, refBitmap);
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
 
@@ -3002,10 +3047,9 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnalyzeFrameDiff(
     const int bh = (h + 7) / 8;
     const int totalBlocks = bw * bh;
     if (env->GetArrayLength(outDirtyBlocks) < totalBlocks || env->GetArrayLength(outStats) < 6) {
-        AndroidBitmap_unlockPixels(env, refBitmap);
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
+    try {
 
     const bool isGif = (format == 1);
     const int peakHard = isGif ? 28 : 16;
@@ -3134,8 +3178,8 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnalyzeFrameDiff(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, refBitmap);
-    AndroidBitmap_unlockPixels(env, curBitmap);
+    refGuard.unlock();
+    curGuard.unlock();
 
     env->SetByteArrayRegion(
             outDirtyBlocks,
@@ -3152,6 +3196,10 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeAnalyzeFrameDiff(
     };
     env->SetIntArrayRegion(outStats, 0, 6, stats);
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAnalyzeFrameDiff: bad_alloc %dx%d", w, h);
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -3172,22 +3220,24 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateGlobalMotion(
     if (!lockReadableRgbaBitmap(env, curBitmap, &curInfo, &curPixels)) {
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock curGuard(env, curBitmap);
     if (!lockReadableRgbaBitmap(env, refBitmap, &refInfo, &refPixels)) {
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock refGuard(env, refBitmap);
 
     const int w = static_cast<int>(curInfo.width);
     const int h = static_cast<int>(curInfo.height);
     const int limitShift = std::clamp(static_cast<int>(maxShift), 4, 64);
     if (static_cast<int>(refInfo.width) != w || static_cast<int>(refInfo.height) != h ||
         w <= limitShift * 2 + 16 || h <= limitShift * 2 + 16) {
-        AndroidBitmap_unlockPixels(env, refBitmap);
-        AndroidBitmap_unlockPixels(env, curBitmap);
+        refGuard.unlock();
+        curGuard.unlock();
         jint zeroOut[4] = {0, 0, 0, 0};
         env->SetIntArrayRegion(outMotion, 0, 4, zeroOut);
         return JNI_TRUE;
     }
+    try {
 
     const auto *curBase = static_cast<const uint8_t *>(curPixels);
     const auto *refBase = static_cast<const uint8_t *>(refPixels);
@@ -3333,8 +3383,8 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateGlobalMotion(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, refBitmap);
-    AndroidBitmap_unlockPixels(env, curBitmap);
+    refGuard.unlock();
+    curGuard.unlock();
 
     const uint64_t maxJint = static_cast<uint64_t>(std::numeric_limits<jint>::max());
     jint out[4] = {
@@ -3345,6 +3395,10 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateGlobalMotion(
     };
     env->SetIntArrayRegion(outMotion, 0, 4, out);
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeEstimateGlobalMotion: bad_alloc %dx%d", w, h);
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -3640,10 +3694,11 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateBlockMotion(
     if (!lockReadableRgbaBitmap(env, curBitmap, &curInfo, &curPixels)) {
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock curGuard(env, curBitmap);
     if (!lockReadableRgbaBitmap(env, refBitmap, &refInfo, &refPixels)) {
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock refGuard(env, refBitmap);
 
     const int w = static_cast<int>(curInfo.width);
     const int h = static_cast<int>(curInfo.height);
@@ -3661,11 +3716,9 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateBlockMotion(
         env->GetArrayLength(outMvY) < totalMb ||
         env->GetArrayLength(outWarpedMbMask) < totalMb ||
         env->GetArrayLength(outStats) < 10) {
-        AndroidBitmap_unlockPixels(env, refBitmap);
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
-
+    try {
     std::vector<int8_t> zeroDirty(static_cast<size_t>(total8), 0);
     env->GetByteArrayRegion(zeroDiffDirtyBlocks, 0, total8, reinterpret_cast<jbyte *>(zeroDirty.data()));
     std::vector<uint8_t> ages(static_cast<size_t>(totalMb), 0U);
@@ -3674,8 +3727,6 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateBlockMotion(
     }
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
-        AndroidBitmap_unlockPixels(env, refBitmap);
-        AndroidBitmap_unlockPixels(env, curBitmap);
         return JNI_FALSE;
     }
 
@@ -3964,8 +4015,8 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateBlockMotion(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, refBitmap);
-    AndroidBitmap_unlockPixels(env, curBitmap);
+    refGuard.unlock();
+    curGuard.unlock();
 
     env->SetShortArrayRegion(outMvX, 0, totalMb, mvX.data());
     env->SetShortArrayRegion(outMvY, 0, totalMb, mvY.data());
@@ -3988,6 +4039,10 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEstimateBlockMotion(
     };
     env->SetIntArrayRegion(outStats, 0, 10, stats);
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeEstimateBlockMotion: bad_alloc %dx%d", w, h);
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -4015,9 +4070,17 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeApplyBlockMotionWarp(
         return JNI_FALSE;
     }
 
-    std::vector<jshort> mvX(static_cast<size_t>(totalMb));
-    std::vector<jshort> mvY(static_cast<size_t>(totalMb));
-    std::vector<int8_t> state(static_cast<size_t>(totalMb));
+    std::vector<jshort> mvX;
+    std::vector<jshort> mvY;
+    std::vector<int8_t> state;
+    try {
+        mvX.resize(static_cast<size_t>(totalMb));
+        mvY.resize(static_cast<size_t>(totalMb));
+        state.resize(static_cast<size_t>(totalMb));
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeApplyBlockMotionWarp: bad_alloc mv buffers");
+        return JNI_FALSE;
+    }
     env->GetShortArrayRegion(mvXArr, 0, totalMb, mvX.data());
     env->GetShortArrayRegion(mvYArr, 0, totalMb, mvY.data());
     env->GetByteArrayRegion(warpedMbMaskArr, 0, totalMb, reinterpret_cast<jbyte *>(state.data()));
@@ -4286,34 +4349,60 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
         AndroidBitmap_unlockPixels(env, bitmap);
         return nullptr;
     }
-
-    std::vector<uint32_t> argb;
-    try {
-        argb.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
-    } catch (const std::bad_alloc &) {
-        AndroidBitmap_unlockPixels(env, bitmap);
-        LOGE("nativeEncodeStaticWebp: bad_alloc %dx%d", w, h);
-        return nullptr;
-    }
-    const bool hasAlpha = swizzleAndroidRgbaRectToTightArgb(
-            static_cast<const uint8_t *>(pixels),
-            info.stride,
-            0,
-            0,
-            w,
-            h,
-            argb.data());
-    AndroidBitmap_unlockPixels(env, bitmap);
+    const auto *srcBase = static_cast<const uint8_t *>(pixels);
+    const bool hasAlpha = scanAnyTransparentPixelFast(srcBase, w, h, info.stride);
 
     WebPPicture pic{};
     if (!WebPPictureInit(&pic)) {
+        AndroidBitmap_unlockPixels(env, bitmap);
         return nullptr;
     }
-    pic.use_argb = 1;
     pic.width = w;
     pic.height = h;
-    pic.argb = argb.data();
-    pic.argb_stride = w;
+
+    if (!hasAlpha) {
+        // Lossy opaque fast path: import RGBA_8888 directly into YUV420 (1.5 B/px)
+        // without allocating an intermediate 4 B/px ARGB staging buffer.
+        pic.use_argb = 0;
+        pic.colorspace = WEBP_YUV420;
+        const bool imported = WebPPictureImportRGBX(
+                &pic,
+                srcBase,
+                static_cast<int>(info.stride)) != 0;
+        AndroidBitmap_unlockPixels(env, bitmap);
+        if (!imported) {
+            WebPPictureFree(&pic);
+            LOGE("nativeEncodeStaticWebp: WebPPictureImportRGBX failed %dx%d err=%d",
+                 w, h, pic.error_code);
+            return nullptr;
+        }
+    } else {
+        std::vector<uint32_t> argb;
+        try {
+            argb.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+        } catch (const std::bad_alloc &) {
+            AndroidBitmap_unlockPixels(env, bitmap);
+            LOGE("nativeEncodeStaticWebp: bad_alloc %dx%d", w, h);
+            return nullptr;
+        }
+        swizzleAndroidRgbaRectToTightArgb(srcBase, info.stride, 0, 0, w, h, argb.data());
+        AndroidBitmap_unlockPixels(env, bitmap);
+
+        pic.use_argb = 1;
+        pic.argb = argb.data();
+        pic.argb_stride = w;
+        // Convert to YUVA and drop the temporary 4 B/px ARGB staging vector before WebPEncode.
+        const bool converted = WebPPictureARGBToYUVA(&pic, WEBP_YUV420A) != 0;
+        std::vector<uint32_t>().swap(argb);
+        pic.argb = nullptr;
+        pic.argb_stride = 0;
+        if (!converted) {
+            WebPPictureFree(&pic);
+            LOGE("nativeEncodeStaticWebp: WebPPictureARGBToYUVA failed %dx%d err=%d",
+                 w, h, pic.error_code);
+            return nullptr;
+        }
+    }
 
     WebPMemoryWriter writer{};
     WebPMemoryWriterInit(&writer);
@@ -4322,6 +4411,7 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
 
     WebPConfig cfg{};
     if (!WebPConfigInit(&cfg)) {
+        WebPPictureFree(&pic);
         WebPMemoryWriterClear(&writer);
         return nullptr;
     }
@@ -4337,7 +4427,8 @@ Java_com_hippo_ehviewer_enhance_NativeAnimBridge_nativeEncodeStaticWebp(
     cfg.alpha_quality = 92;
 
     const bool encodedOk = WebPValidateConfig(&cfg) && WebPEncode(&cfg, &pic) && writer.size > 0;
-    std::vector<uint32_t>().swap(argb);
+    // Release libwebp internal YUV/YUVA planes BEFORE allocating the Java output byte[].
+    WebPPictureFree(&pic);
     if (!encodedOk) {
         WebPMemoryWriterClear(&writer);
         return nullptr;

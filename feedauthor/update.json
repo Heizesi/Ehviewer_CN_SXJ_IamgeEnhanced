@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.11",
-  "versionCode": 122,
+  "version": "2.0.2.10-enhance.12",
+  "versionCode": 123,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.11/EhViewer-Enhanced-v2.0.2.10-enhance.11-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.11",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.12/EhViewer-Enhanced-v2.0.2.10-enhance.12-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.12",
     "content": [
-      "在线与离线动图超分全面升级硬件 HEVC/AVC .mp4 流式视频编码与 GL_TEXTURE_EXTERNAL_OES 零拷贝播放：透明通道默认合成纯白底，保留 1ms 精度 VFR 帧率与奇尺寸逻辑裁剪，彻底解决 4K 多帧长动图内存暴涨崩溃与体积膨胀（4K 139帧产物仅 ~19-23 MiB）",
-      "新增动图双尺度 NPU 光流智能补帧（Practical-RIFE v4.25-lite，最高 60fps，默认开启 + 极简开关）：低分 QNN HTP 双向光流 + OpenGL ES 3.0 双槽高分纹理 GPU 反向 Warp（0 额外超分推理、0 额外 4K Bitmap），内置四重防伪影门控（自动跳过高帧率、刻意停顿与硬切镜，支持首尾循环桥接）",
-      "骁龙 8 Elite (SM8750) 真机量化验证：RIFE 热缓存加载仅 38-40ms、单帧光流 ~8.7ms；4096×4096 24->48fps (277帧) 线条锐度保留率 98.3%、总耗时仅 +10.4%；抽帧真值测试较不补帧 +3.88 dB PSNR / +0.1232 SSIM，较线性混帧锐度提升 +10.4%"
+      "根治大批量（2000+ 张）长时间离线超分崩溃与内存持续上涨问题：修复 sr_anim.cpp 静/动图 libwebp 编码遗漏 WebPPictureFree 导致的每图 9–40 MiB 原生内存永久泄漏，不透明静图新增零中间缓冲 WebPPictureImportRGBX 直编路径",
+      "重构 OfflineTurboPipeline 与 OrtQnnUpscaler 内存与会话预算：收紧在途 4K Bitmap 与缓冲池上限并改为先占许可再分配，修复 OfflineStaticAnchorCache 切页逐页销毁重建 Bug，动图超分前自动排空释放静态池；Workspace 升级 3-Slot LRU 复用消除 Auto 多倍率切换 DirectByteBuffer 堆积，QNN 会话收敛为 2/3-Slot 并新增 60s 温控迟滞与离线 onTrimMemory 协同降载",
+      "补齐 C++ JNI 全路径 std::bad_alloc 防护与 RAII 像素解锁守卫，修复 Mp4AnimEncoder 的 MediaMuxer 释放与 EGL14 线程清理（不再误销毁全局 EGL_DEFAULT_DISPLAY），超分区列表缩略图改为 8 MiB 有界 LruCache 并随视图销毁回收"
     ]
   }
 }

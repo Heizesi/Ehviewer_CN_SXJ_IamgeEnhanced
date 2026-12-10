@@ -25,14 +25,16 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-
 /**
  * Application-scoped singleton facade for on-device 2x NPU super-resolution.
  *
@@ -91,10 +93,17 @@ class ImageEnhanceManager internal constructor(
     )
 
     private val activeProviderCount = AtomicInteger(0)
+    private val offlineBatchActive = AtomicBoolean(false)
+    private val offlineMemoryTrimmers = CopyOnWriteArraySet<() -> Unit>()
+
+    @Volatile
+    private var thermalThrottled: Boolean = false
+
+    @Volatile
+    private var thermalThrottleUntilMs: Long = 0L
 
     @Volatile
     private var config: EnhanceConfig = EnhanceConfig().normalized()
-
     private val idleReleaseRunnable = Runnable {
         if (activeProviderCount.get() <= 0) {
             scheduler.postMaintenance {
@@ -611,7 +620,20 @@ class ImageEnhanceManager internal constructor(
     fun hasActiveReader(): Boolean = activeProviderCount.get() > 0
 
     fun setOfflineBatchMode(active: Boolean) {
+        offlineBatchActive.set(active)
+        if (!active) {
+            thermalThrottled = false
+            thermalThrottleUntilMs = 0L
+        }
         upscaler.setOfflineBatchMode(active)
+    }
+
+    fun registerOfflineMemoryTrimmer(trimmer: () -> Unit) {
+        offlineMemoryTrimmers.add(trimmer)
+    }
+
+    fun unregisterOfflineMemoryTrimmer(trimmer: () -> Unit) {
+        offlineMemoryTrimmers.remove(trimmer)
     }
 
     fun yieldForActiveReaderIfNeeded(
@@ -628,13 +650,39 @@ class ImageEnhanceManager internal constructor(
         if (configured == EnhanceConfig.PERF_MODE_BALANCED) {
             return EnhanceConfig.PERF_MODE_BALANCED
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                if (pm != null && pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
-                    return EnhanceConfig.PERF_MODE_BALANCED
-                }
+                pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
             } catch (_: Throwable) {
+                PowerManager.THERMAL_STATUS_NONE
+            }
+        } else {
+            PowerManager.THERMAL_STATUS_NONE
+        }
+        val nowMs = try {
+            val v = SystemClock.elapsedRealtime()
+            if (v > 0L) v else System.currentTimeMillis()
+        } catch (_: Throwable) {
+            System.currentTimeMillis()
+        }
+        return resolveOfflinePerfModeForThermal(thermalStatus, nowMs)
+    }
+
+    internal fun resolveOfflinePerfModeForThermal(thermalStatus: Int, nowMs: Long): String {
+        if (config.perfMode == EnhanceConfig.PERF_MODE_BALANCED) {
+            return EnhanceConfig.PERF_MODE_BALANCED
+        }
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
+            thermalThrottled = true
+            thermalThrottleUntilMs = nowMs + THERMAL_RECOVERY_COOLDOWN_MS
+            return EnhanceConfig.PERF_MODE_BALANCED
+        }
+        if (thermalThrottled) {
+            if (thermalStatus <= PowerManager.THERMAL_STATUS_NONE && nowMs >= thermalThrottleUntilMs) {
+                thermalThrottled = false
+            } else {
+                return EnhanceConfig.PERF_MODE_BALANCED
             }
         }
         return if (hasActiveReader()) {
@@ -845,12 +893,32 @@ class ImageEnhanceManager internal constructor(
 
     @Suppress("DEPRECATION")
     fun onTrimMemory(level: Int) {
+        val shouldTrimOfflinePools = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (shouldTrimOfflinePools && offlineMemoryTrimmers.isNotEmpty()) {
+            EnhanceLog.i("onTrimMemory(level=$level); trimming active offline pipeline pools")
+            for (trimmer in offlineMemoryTrimmers) {
+                try {
+                    trimmer.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
         if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         ) {
-            EnhanceLog.i("onTrimMemory(level=$level); releasing idle ORT session")
+            val keepActive = offlineBatchActive.get()
+            EnhanceLog.i(
+                if (keepActive) {
+                    "onTrimMemory(level=$level); trimming idle ORT/VFI sessions while preserving active offline session"
+                } else {
+                    "onTrimMemory(level=$level); releasing idle ORT session"
+                },
+            )
             scheduler.postMaintenance {
-                upscaler.releaseSession()
+                upscaler.trimMemory(keepActiveSession = keepActive)
                 vfiEngine.releaseSession()
             }
         }
@@ -865,6 +933,7 @@ class ImageEnhanceManager internal constructor(
     }
 
     companion object {
+        private const val THERMAL_RECOVERY_COOLDOWN_MS = 60_000L
         private const val IDLE_RELEASE_DELAY_MS = 60_000L
 
         @Volatile

@@ -17,23 +17,33 @@
 package com.hippo.ehviewer.enhance.offline
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.PowerManager
 import com.hippo.ehviewer.dao.DownloadInfo
 import com.hippo.ehviewer.enhance.AnimatedImageDetector
 import com.hippo.ehviewer.enhance.AnimatedUpscaleOutcome
 import com.hippo.ehviewer.enhance.EnhanceBackend
 import com.hippo.ehviewer.enhance.EnhanceConfig
+import com.hippo.ehviewer.enhance.EnhanceModelSpec
 import com.hippo.ehviewer.enhance.FrameExecutionPlan
+import com.hippo.ehviewer.enhance.ImageEnhanceManager
 import com.hippo.ehviewer.enhance.NativeAnimBridge
+import com.hippo.ehviewer.enhance.PageUpscaler
 import com.hippo.ehviewer.enhance.TileGeometry
 import com.hippo.ehviewer.enhance.UpscaleOutcome
 import com.hippo.lib.image.Image
 import com.hippo.unifile.UniFile
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
+import org.robolectric.RuntimeEnvironment
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.TimeUnit
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
@@ -463,6 +473,222 @@ class OfflineTurboPipelineTest {
             val decoded = Image.decodeAnimatedPreScaled(f)
             assertTrue(decoded != null && decoded.animated && decoded.width == 48 && decoded.height == 48)
             decoded?.recycle()
+        }
+    }
+
+    @Test
+    fun anchorCacheReusesSlotsInPlaceAcrossDistinctFullPagesAndBoundsMemory() {
+        val cache = OfflineStaticAnchorCache(
+            maxTotalBytes = 16L * 1024L * 1024L,
+            maxSingleSlotBytes = 8L * 1024L * 1024L,
+        )
+        val w = 128
+        val h = 128
+        val geo = TileGeometry(128, 16, 32, 2)
+        var prevSrc: Bitmap? = null
+        var lastSrc: Bitmap? = null
+        cache.use {
+            for (page in 0 until 20) {
+                val src = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                src.eraseColor(Color.rgb((page * 37) and 0xFF, (page * 73) and 0xFF, (page * 113) and 0xFF))
+                val out = Bitmap.createBitmap(w * 2, h * 2, Bitmap.Config.ARGB_8888)
+                out.eraseColor(src.getPixel(0, 0))
+                val lookup = cache.lookup(src, 2, "animevideo_v3", geo)
+                assertTrue(lookup is OfflineStaticAnchorCache.LookupOutcome.FullPage)
+                val fut = cache.recordCompletedPage(src, out, 2, "animevideo_v3", lookup)
+                fut?.complete(byteArrayOf(page.toByte()))
+                out.recycle()
+                prevSrc?.recycle()
+                prevSrc = lastSrc
+                lastSrc = src
+            }
+            // Only 2 slots x 2 bitmaps = 4 allocations total across all 20 distinct pages!
+            assertEquals(
+                "FullPage scene cuts must reuse existing slot bitmaps in-place",
+                4,
+                cache.bitmapAllocationCount.get(),
+            )
+            // Both the most recent page (slot 0) and previous page (slot 1) remain ExactDuplicate hits.
+            assertTrue(cache.lookup(lastSrc!!, 2, "animevideo_v3", geo) is OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate)
+            assertTrue(cache.lookup(prevSrc!!, 2, "animevideo_v3", geo) is OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate)
+
+            cache.trim()
+            assertEquals(0L, cache.totalAllocatedBytes())
+        }
+        prevSrc?.recycle()
+        lastSrc?.recycle()
+    }
+
+    @Test
+    fun boundedBitmapPoolTrimRecyclesIdleAndReleaseAfterCloseDoesNotLeak() {
+        val pool = BoundedBitmapPool(maxBytes = 2L * 1024L * 1024L, maxEntries = 2)
+        val b1 = pool.acquire(128, 128)
+        pool.release(b1)
+        assertEquals(1, pool.pooledCount())
+
+        pool.trim()
+        assertEquals(0, pool.pooledCount())
+        assertEquals(0L, pool.pooledBytes())
+        assertTrue(b1.isRecycled)
+
+        // Still usable after trim()
+        val b2 = pool.acquire(128, 128)
+        pool.release(b2)
+        assertEquals(1, pool.pooledCount())
+
+        val b3 = pool.acquire(128, 128)
+        pool.close()
+        // Releasing a late in-flight bitmap after close() must recycle it immediately instead of re-pooling.
+        pool.release(b3)
+        assertTrue(b3.isRecycled)
+        assertEquals(0, pool.pooledCount())
+        assertEquals(0L, pool.pooledBytes())
+    }
+
+    @Test
+    fun pipelineStrictlyCapsConcurrentOutputBitmapsHandlesEncodeOomAndMemoryTrim() {
+        val root = tempFolder.newFolder("turbo_mem_bounds")
+        val manager = OfflineEnhanceManager(
+            indexFile = File(root, "offline/index.json"),
+            outputRootProvider = { UniFile.fromFile(File(root, "ehviewer_enhanced").apply { mkdirs() }) },
+            serviceStarter = null,
+        )
+        val total = 6
+        val info = DownloadInfo(8001L).apply {
+            title = "Memory Bound Gallery"
+            this.total = total
+        }
+        val rec = manager.enqueueBatch(
+            infos = listOf(info),
+            scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            staticModelId = "animevideo_v3",
+            animatedModelId = "animejanai_ultracompact",
+        ).single()
+        val outputDir = manager.resolveOrCreateOutputDir(rec)!!
+        val outUriStr = outputDir.uri.toString()
+        manager.updateRecord(rec.gid, status = OfflineEnhanceStatus.RUNNING, outputDirUri = outUriStr)
+
+        val pages = List(total) { idx ->
+            val px = IntArray(64 * 64) { Color.argb(255, (idx * 40 + 10) and 0xFF, 80, 140) }
+            encodePng(64, 64, px)
+        }
+
+        val activeLiveOutputs = AtomicInteger(0)
+        val maxObservedLiveOutputs = AtomicInteger(0)
+        val encodeCallIdx = AtomicInteger(0)
+        val trimTrigger = AtomicReference<(() -> Unit)?>(null)
+        val unregistered = AtomicInteger(0)
+
+        val stats = OfflineTurboPipeline.execute(
+            manager = manager,
+            record = manager.getRecord(rec.gid)!!,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = total,
+            pageNameAt = { idx -> String.format("%04d.png", idx + 1) },
+            pageBytesAt = { idx -> pages[idx] },
+            trimCallbackRegistrar = { cb ->
+                trimTrigger.set(cb)
+                ({ unregistered.incrementAndGet(); Unit })
+            },
+            staticUpscaleHook = { src, dst, plan, modelId, scale, _ ->
+                val cur = activeLiveOutputs.incrementAndGet()
+                maxObservedLiveOutputs.updateAndGet { prev -> maxOf(prev, cur) }
+                val tiles = deterministicNearest2xWithPlan(src, dst, plan)
+                UpscaleOutcome.Success(dst, EnhanceBackend.ORT_CPU, 1L, tiles, modelId, scale)
+            },
+            webpEncodeHook = { _, _ ->
+                val n = encodeCallIdx.incrementAndGet()
+                if (n == 2) {
+                    trimTrigger.get()?.invoke()
+                }
+                Thread.sleep(25L)
+                activeLiveOutputs.decrementAndGet()
+                if (n == 3) {
+                    throw OutOfMemoryError("Simulated encode OOM on page 3")
+                }
+                "webp-$n".toByteArray(StandardCharsets.UTF_8)
+            },
+        )
+
+        assertEquals(OfflineEnhanceStatus.COMPLETED, manager.getRecord(rec.gid)!!.status)
+        assertEquals(total, manager.getRecord(rec.gid)!!.completedPages)
+        assertEquals("Simulated OOM page must fall back to original without failing batch", 1, stats.fallbackPages)
+        assertEquals(total - 1, stats.enhancedPages)
+        assertEquals(1, unregistered.get())
+        assertTrue(
+            "Live concurrent output bitmaps (${maxObservedLiveOutputs.get()}) must not exceed MAX_IN_FLIGHT_ENCODES (${OfflineTurboPipeline.MAX_IN_FLIGHT_ENCODES})",
+            maxObservedLiveOutputs.get() <= OfflineTurboPipeline.MAX_IN_FLIGHT_ENCODES,
+        )
+    }
+
+    @Test
+    fun enhanceManagerThermalHysteresisAndOfflineTrimMemoryPreserveActiveSession() {
+        val app = RuntimeEnvironment.getApplication()
+        val trimCalls = Collections.synchronizedList(ArrayList<Boolean>())
+        val releaseCount = AtomicInteger(0)
+        val trimLatch = CountDownLatch(1)
+        val fullReleaseLatch = CountDownLatch(1)
+
+        val stubUpscaler = object : PageUpscaler {
+            override fun upscale(
+                srcBitmap: Bitmap,
+                spec: EnhanceModelSpec,
+                perfMode: String,
+                isCancelled: () -> Boolean,
+                onFirstCompileNotice: (() -> Unit)?,
+                targetScale: Int,
+            ): UpscaleOutcome = UpscaleOutcome.Cancelled
+
+            override fun trimMemory(keepActiveSession: Boolean) {
+                trimCalls.add(keepActiveSession)
+                if (keepActiveSession) {
+                    trimLatch.countDown()
+                } else {
+                    releaseSession()
+                }
+            }
+
+            override fun releaseSession() {
+                releaseCount.incrementAndGet()
+                fullReleaseLatch.countDown()
+            }
+
+            override fun close() {}
+        }
+
+        val mgr = ImageEnhanceManager(app, stubUpscaler, null, null, null)
+        try {
+            mgr.updateConfig(EnhanceConfig(enabled = true, perfMode = EnhanceConfig.PERF_MODE_BURST))
+
+            // Thermal hysteresis: MODERATE triggers BALANCED; LIGHT or premature NONE stays BALANCED; recovers after NONE + 60s.
+            assertEquals(EnhanceConfig.PERF_MODE_BURST, mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_NONE, 1_000L))
+            assertEquals(EnhanceConfig.PERF_MODE_BALANCED, mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_MODERATE, 2_000L))
+            assertEquals(EnhanceConfig.PERF_MODE_BALANCED, mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_LIGHT, 10_000L))
+            assertEquals(EnhanceConfig.PERF_MODE_BALANCED, mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_NONE, 30_000L))
+            assertEquals(EnhanceConfig.PERF_MODE_BALANCED, mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_LIGHT, 70_000L))
+            assertEquals(EnhanceConfig.PERF_MODE_BURST, mgr.resolveOfflinePerfModeForThermal(PowerManager.THERMAL_STATUS_NONE, 70_000L))
+
+            // During offline batch mode, onTrimMemory invokes offline pool trimmer and trims without full releaseSession().
+            val poolTrimHits = AtomicInteger(0)
+            val trimmer: () -> Unit = { poolTrimHits.incrementAndGet() }
+            mgr.setOfflineBatchMode(true)
+            mgr.registerOfflineMemoryTrimmer(trimmer)
+            mgr.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+            assertTrue("Expected offline trimMemory callback", trimLatch.await(3L, TimeUnit.SECONDS))
+            assertEquals(1, poolTrimHits.get())
+            assertEquals(0, releaseCount.get())
+            assertTrue(trimCalls.contains(true))
+
+            // When offline batch mode ends, onTrimMemory performs full releaseSession().
+            mgr.unregisterOfflineMemoryTrimmer(trimmer)
+            mgr.setOfflineBatchMode(false)
+            mgr.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+            assertTrue("Expected full releaseSession after offline batch ends", fullReleaseLatch.await(3L, TimeUnit.SECONDS))
+            assertEquals(1, releaseCount.get())
+            assertFalse(trimCalls.last())
+        } finally {
+            mgr.shutdownForTest()
         }
     }
 

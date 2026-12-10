@@ -27,6 +27,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.collection.LruCache
 import androidx.core.view.ViewCompat
 import androidx.recyclerview.widget.RecyclerView
 import com.hippo.android.resource.AttrResources
@@ -61,7 +62,18 @@ class OfflineEnhanceAdapter(
     private val inflater: LayoutInflater = LayoutInflater.from(context)
     private val thumbWidth: Int
     private val thumbHeight: Int
-    private val thumbCache = HashMap<Long, Bitmap>()
+    private val thumbCache = object : LruCache<Long, Bitmap>(THUMB_CACHE_MAX_BYTES) {
+        override fun sizeOf(key: Long, value: Bitmap): Int {
+            if (value.isRecycled) return 1
+            val bytes = try {
+                value.allocationByteCount
+            } catch (_: Throwable) {
+                value.width * value.height * 4
+            }
+            return bytes.coerceAtLeast(1)
+        }
+    }
+    private val pendingThumbGids = HashSet<Long>()
     private val items = ArrayList<OfflineEnhanceRecord>()
 
     init {
@@ -77,6 +89,11 @@ class OfflineEnhanceAdapter(
         items.clear()
         items.addAll(newItems)
         notifyDataSetChanged()
+    }
+
+    fun releaseCache() {
+        pendingThumbGids.clear()
+        thumbCache.evictAll()
     }
 
     fun getItem(position: Int): OfflineEnhanceRecord? = items.getOrNull(position)
@@ -192,7 +209,7 @@ class OfflineEnhanceAdapter(
     }
 
     private fun bindThumb(thumbView: LoadImageView, rec: OfflineEnhanceRecord) {
-        val cached = thumbCache[rec.gid]
+        val cached = thumbCache.get(rec.gid)
         if (cached != null && !cached.isRecycled) {
             thumbView.setTag(R.id.thumb, rec.gid)
             thumbView.load(BitmapDrawable(context.resources, cached))
@@ -201,17 +218,24 @@ class OfflineEnhanceAdapter(
 
         if (rec.outputDirUri.isNotBlank()) {
             thumbView.setTag(R.id.thumb, rec.gid)
+            if (!pendingThumbGids.add(rec.gid)) {
+                return
+            }
+            val gid = rec.gid
+            val dirUri = rec.outputDirUri
+            val fallbackUrl = rec.thumb
             IoThreadPoolExecutor.instance.execute {
-                val bmp = decodeLocalThumb(rec.outputDirUri)
+                val bmp = decodeLocalThumb(dirUri)
                 SimpleHandler.getInstance().post {
+                    pendingThumbGids.remove(gid)
                     if (bmp != null && !bmp.isRecycled) {
-                        thumbCache[rec.gid] = bmp
-                        if (rec.gid == thumbView.getTag(R.id.thumb)) {
+                        thumbCache.put(gid, bmp)
+                        if (gid == thumbView.getTag(R.id.thumb)) {
                             thumbView.load(BitmapDrawable(context.resources, bmp))
                         }
-                    } else if (rec.thumb.startsWith("http")) {
-                        val key = EhCacheKeyFactory.getThumbKey(rec.gid)
-                        thumbView.load(key, rec.thumb)
+                    } else if (fallbackUrl.startsWith("http") && gid == thumbView.getTag(R.id.thumb)) {
+                        val key = EhCacheKeyFactory.getThumbKey(gid)
+                        thumbView.load(key, fallbackUrl)
                     }
                 }
             }
@@ -281,5 +305,9 @@ class OfflineEnhanceAdapter(
                 }
             }
         }
+    }
+
+    companion object {
+        private const val THUMB_CACHE_MAX_BYTES = 8 * 1024 * 1024
     }
 }

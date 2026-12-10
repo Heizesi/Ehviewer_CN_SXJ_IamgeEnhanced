@@ -907,10 +907,15 @@ private class HardwareMp4EncoderSession(
                 return -1L
             }
 
-            muxer = null
-            activeMuxer.stop()
-            activeMuxer.release()
-
+            try {
+                activeMuxer.stop()
+            } finally {
+                muxer = null
+                try {
+                    activeMuxer.release()
+                } catch (_: Throwable) {
+                }
+            }
             releaseCodecResources()
 
             Mp4VideoCodec.appendTrailerToFile(
@@ -1239,6 +1244,7 @@ private class EglEncoderSurface(
                 position(0)
             }
 
+        try {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay failed" }
         val version = IntArray(2)
@@ -1350,6 +1356,10 @@ private class EglEncoderSurface(
                     warpProgram = 0
                 }
             }
+        }
+        } catch (t: Throwable) {
+            close()
+            throw t
         }
     }
 
@@ -1585,8 +1595,9 @@ private class EglEncoderSurface(
                 }
             } catch (_: Throwable) {
             }
+            // Release per-thread EGL TLS state without calling eglTerminate on shared EGL_DEFAULT_DISPLAY.
             try {
-                EGL14.eglTerminate(eglDisplay)
+                EGL14.eglReleaseThread()
             } catch (_: Throwable) {
             }
         }

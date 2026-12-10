@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -428,6 +429,34 @@ struct BlockMaskSampler {
     }
 };
 
+struct ScopedBitmapUnlock {
+    JNIEnv *env = nullptr;
+    jobject bitmap = nullptr;
+    bool locked = false;
+
+    ScopedBitmapUnlock() = default;
+    ScopedBitmapUnlock(JNIEnv *e, jobject bmp) : env(e), bitmap(bmp), locked(bmp != nullptr) {}
+    ScopedBitmapUnlock(const ScopedBitmapUnlock &) = delete;
+    ScopedBitmapUnlock &operator=(const ScopedBitmapUnlock &) = delete;
+
+    void lock(JNIEnv *e, jobject bmp) {
+        env = e;
+        bitmap = bmp;
+        locked = (bmp != nullptr);
+    }
+
+    void unlock() {
+        if (locked && env != nullptr && bitmap != nullptr) {
+            AndroidBitmap_unlockPixels(env, bitmap);
+        }
+        locked = false;
+    }
+
+    ~ScopedBitmapUnlock() {
+        unlock();
+    }
+};
+
 } // namespace
 
 extern "C" {
@@ -439,12 +468,17 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeAllocStripBuffer(
         jint maxOutputWidth,
         jint tileOutSize,
         jint overlapOut) {
-    auto *ctx = new SrStripContext();
-    if (!ctx->ensureCapacity(maxOutputWidth, tileOutSize, overlapOut)) {
-        delete ctx;
+    try {
+        auto *ctx = new SrStripContext();
+        if (!ctx->ensureCapacity(maxOutputWidth, tileOutSize, overlapOut)) {
+            delete ctx;
+            return 0;
+        }
+        return reinterpret_cast<jlong>(ctx);
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeAllocStripBuffer: bad_alloc");
         return 0;
     }
-    return reinterpret_cast<jlong>(ctx);
 }
 
 JNIEXPORT void JNICALL
@@ -505,7 +539,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractTileToNchwFloat(
         LOGE("extractTile: AndroidBitmap_lockPixels failed");
         return JNI_FALSE;
     }
-
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
+    try {
     const int srcW = static_cast<int>(srcInfo.width);
     const int srcH = static_cast<int>(srcInfo.height);
     const uint32_t srcStride = srcInfo.stride;
@@ -645,8 +680,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractTileToNchwFloat(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, srcBitmap);
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeExtractTileToNchwFloat: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 namespace {
@@ -888,7 +927,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
         srcPixels == nullptr) {
         return kTileError;
     }
-
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
+    try {
     const int srcW = static_cast<int>(srcInfo.width);
     const int srcH = static_cast<int>(srcInfo.height);
     const uint32_t srcStride = srcInfo.stride;
@@ -986,7 +1026,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
 
     if (!earlyNeural) {
         if (unpremul && maxA == 0U) {
-            AndroidBitmap_unlockPixels(env, srcBitmap);
+            srcGuard.unlock();
             if (outSolidRgb != nullptr && env->GetArrayLength(outSolidRgb) >= 3) {
                 const jfloat zeros[3] = {0.0f, 0.0f, 0.0f};
                 env->SetFloatArrayRegion(outSolidRgb, 0, 3, zeros);
@@ -1005,7 +1045,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
                 clamp01(static_cast<float>(static_cast<double>(sumG) / denom)),
                 clamp01(static_cast<float>(static_cast<double>(sumB) / denom)),
             };
-            AndroidBitmap_unlockPixels(env, srcBitmap);
+            srcGuard.unlock();
             if (outSolidRgb != nullptr && env->GetArrayLength(outSolidRgb) >= 3) {
                 env->SetFloatArrayRegion(outSolidRgb, 0, 3, rgb);
             }
@@ -1016,7 +1056,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
                 static_cast<uint64_t>(tileSize - 2) * static_cast<uint64_t>(tileSize - 2);
         // Mean Laplacian <= 1.2 guarantees zero fine texture or halftone screentone dots.
         if ((!unpremul || minA == 255U) && lapSum * 5ULL <= interiorCount * 6ULL) {
-            AndroidBitmap_unlockPixels(env, srcBitmap);
+            srcGuard.unlock();
             return kTileSmooth;
         }
     }
@@ -1036,8 +1076,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeAndExtractIfNeural(
             tileSize,
             unpremul,
             writeFp16);
-    AndroidBitmap_unlockPixels(env, srcBitmap);
+    srcGuard.unlock();
     return kTileNeural;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeProbeAndExtractIfNeural: bad_alloc");
+        return kTileError;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1089,7 +1133,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeSynthesizeBypassTile(
         srcPixels == nullptr) {
         return JNI_FALSE;
     }
-
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
+    try {
     const int srcW = static_cast<int>(srcInfo.width);
     const int srcH = static_cast<int>(srcInfo.height);
     const uint32_t srcStride = srcInfo.stride;
@@ -1220,8 +1265,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeSynthesizeBypassTile(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, srcBitmap);
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeSynthesizeBypassTile: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1244,6 +1293,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
     if (rectLen < patchCount * 6) {
         return JNI_FALSE;
     }
+    try {
     std::vector<jint> rects(static_cast<size_t>(patchCount) * 6U);
     env->GetIntArrayRegion(patchRects, 0, patchCount * 6, rects.data());
     if (env->ExceptionCheck()) {
@@ -1274,7 +1324,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
         srcPixels == nullptr) {
         return JNI_FALSE;
     }
-
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
     // Zero-initialize background canvas in case fewer than 4 quadrants are occupied (e.g., K=3).
     std::memset(dstRaw, 0, static_cast<size_t>(requiredBytes));
 
@@ -1294,7 +1344,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
         const int cropSrcY = rects[base + 5U];
         if (slotX < 0 || slotY < 0 || slotW <= 0 || slotH <= 0 ||
             slotX + slotW > tileSize || slotY + slotH > tileSize) {
-            AndroidBitmap_unlockPixels(env, srcBitmap);
+            srcGuard.unlock();
             return JNI_FALSE;
         }
         extractLockedRectToPlanarSlot(
@@ -1314,8 +1364,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
                 writeFp16);
     }
 
-    AndroidBitmap_unlockPixels(env, srcBitmap);
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeExtractAtlasPatchesToNchw: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1351,6 +1405,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
         return JNI_FALSE;
     }
 
+    try {
     BlockMaskSampler mask{};
     if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
@@ -1423,7 +1478,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
 
     AndroidBitmapInfo srcInfo{};
     void *srcPixels = nullptr;
-    bool srcLocked = false;
+    ScopedBitmapUnlock srcGuard;
     if (applyAlphaFromSrc == JNI_TRUE) {
         if (srcBitmap == nullptr ||
             AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
@@ -1434,17 +1489,15 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
             srcPixels == nullptr) {
             return JNI_FALSE;
         }
-        srcLocked = true;
+        srcGuard.lock(env, srcBitmap);
     }
 
     void *dstPixels = nullptr;
     if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
         dstPixels == nullptr) {
-        if (srcLocked) {
-            AndroidBitmap_unlockPixels(env, srcBitmap);
-        }
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock dstGuard(env, dstBitmap);
 
     const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
     std::vector<float> fp16RowScratch;
@@ -1618,11 +1671,13 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendTileRowStripToBitmap
         }
     }
 
-    AndroidBitmap_unlockPixels(env, dstBitmap);
-    if (srcLocked) {
-        AndroidBitmap_unlockPixels(env, srcBitmap);
-    }
+    dstGuard.unlock();
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeBlendTileRowStripToBitmap: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1657,6 +1712,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
         return JNI_FALSE;
     }
 
+    try {
     BlockMaskSampler mask{};
     if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
@@ -1687,7 +1743,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
 
     AndroidBitmapInfo srcInfo{};
     void *srcPixels = nullptr;
-    bool srcLocked = false;
+    ScopedBitmapUnlock srcGuard;
     if (applyAlphaFromSrc == JNI_TRUE) {
         if (srcBitmap == nullptr ||
             AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
@@ -1698,17 +1754,15 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
             srcPixels == nullptr) {
             return JNI_FALSE;
         }
-        srcLocked = true;
+        srcGuard.lock(env, srcBitmap);
     }
 
     void *dstPixels = nullptr;
     if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
         dstPixels == nullptr) {
-        if (srcLocked) {
-            AndroidBitmap_unlockPixels(env, srcBitmap);
-        }
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock dstGuard(env, dstBitmap);
 
     const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
     std::vector<float> fp16RowScratch;
@@ -1802,11 +1856,13 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, dstBitmap);
-    if (srcLocked) {
-        AndroidBitmap_unlockPixels(env, srcBitmap);
-    }
+    dstGuard.unlock();
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeBlendRoiToBitmap: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1820,12 +1876,17 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResetPartialStripPass(
     if (stripHandle == 0) {
         return JNI_FALSE;
     }
-    auto *ctx = reinterpret_cast<SrStripContext *>(stripHandle);
-    if (!ctx->ensurePartialCapacity(dstWidth, tileOutSize, overlapOut)) {
+    try {
+        auto *ctx = reinterpret_cast<SrStripContext *>(stripHandle);
+        if (!ctx->ensurePartialCapacity(dstWidth, tileOutSize, overlapOut)) {
+            return JNI_FALSE;
+        }
+        ctx->resetPartialPass();
+        return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeResetPartialStripPass: bad_alloc");
         return JNI_FALSE;
     }
-    ctx->resetPartialPass();
-    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -1864,6 +1925,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
         return JNI_FALSE;
     }
 
+    try {
     BlockMaskSampler mask{};
     if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
@@ -1926,7 +1988,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
 
     AndroidBitmapInfo srcInfo{};
     void *srcPixels = nullptr;
-    bool srcLocked = false;
+    ScopedBitmapUnlock srcGuard;
     if (applyAlphaFromSrc == JNI_TRUE) {
         if (srcBitmap == nullptr ||
             AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
@@ -1937,17 +1999,15 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
             srcPixels == nullptr) {
             return JNI_FALSE;
         }
-        srcLocked = true;
+        srcGuard.lock(env, srcBitmap);
     }
 
     void *dstPixels = nullptr;
     if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
         dstPixels == nullptr) {
-        if (srcLocked) {
-            AndroidBitmap_unlockPixels(env, srcBitmap);
-        }
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock dstGuard(env, dstBitmap);
 
     const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
     auto *dstBase = static_cast<uint8_t *>(dstPixels);
@@ -2187,11 +2247,13 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendPartialGridTile(
         std::fill(ctx->colOverlap4.begin(), ctx->colOverlap4.end(), 0.0f);
     }
 
-    AndroidBitmap_unlockPixels(env, dstBitmap);
-    if (srcLocked) {
-        AndroidBitmap_unlockPixels(env, srcBitmap);
-    }
+    dstGuard.unlock();
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeBlendPartialGridTile: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -2246,6 +2308,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResampleTilePlanarChw(
         return JNI_FALSE;
     }
 
+    try {
     std::vector<float> srcPlaneBuf;
     if (readFp16) {
         srcPlaneBuf.resize(srcPlane);
@@ -2325,6 +2388,10 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeResampleTilePlanarChw(
         }
     }
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeResampleTilePlanarChw: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 namespace {
@@ -2452,6 +2519,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractSubTilePlanarBlurr
     const size_t dstPlane = static_cast<size_t>(dstSize) * static_cast<size_t>(dstSize);
     auto *dst32 = writeFp16 ? nullptr : static_cast<float *>(dstRaw);
     auto *dst16 = writeFp16 ? static_cast<uint16_t *>(dstRaw) : nullptr;
+    try {
     std::vector<float> srcRowTmp(readFp16 ? static_cast<size_t>(srcSize) : 0U);
     std::vector<float> dstRowTmp(writeFp16 ? static_cast<size_t>(dstSize) : 0U);
 
@@ -2543,6 +2611,10 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractSubTilePlanarBlurr
         }
     }
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeExtractSubTilePlanarBlurred: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -2570,7 +2642,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlurBitmapRegion(
         pixels == nullptr) {
         return JNI_FALSE;
     }
-
+    ScopedBitmapUnlock bmpGuard(env, bitmap);
+    try {
     const int imgW = static_cast<int>(info.width);
     const int imgH = static_cast<int>(info.height);
     const uint32_t stride = info.stride;
@@ -2581,7 +2654,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlurBitmapRegion(
     const int rw = x1 - x0;
     const int rh = y1 - y0;
     if (rw <= 0 || rh <= 0) {
-        AndroidBitmap_unlockPixels(env, bitmap);
+        bmpGuard.unlock();
         return JNI_TRUE;
     }
 
@@ -2661,8 +2734,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlurBitmapRegion(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, bitmap);
+    bmpGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeBlurBitmapRegion: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 JNIEXPORT jboolean JNICALL
@@ -2691,6 +2768,7 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
     }
 
     BlockMaskSampler mask{};
+    try {
     if (!mask.init(env, maskBlocks, maskBw, maskBh, blockOutSize)) {
         return JNI_FALSE;
     }
@@ -2711,11 +2789,12 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
         srcPixels == nullptr) {
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock srcGuard(env, srcBitmap);
     if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
         dstPixels == nullptr) {
-        AndroidBitmap_unlockPixels(env, srcBitmap);
         return JNI_FALSE;
     }
+    ScopedBitmapUnlock dstGuard(env, dstBitmap);
 
     const int srcW = static_cast<int>(srcInfo.width);
     const int srcH = static_cast<int>(srcInfo.height);
@@ -2732,8 +2811,8 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
     const int rw = x1 - x0;
     const int rh = y1 - y0;
     if (rw <= 0 || rh <= 0) {
-        AndroidBitmap_unlockPixels(env, dstBitmap);
-        AndroidBitmap_unlockPixels(env, srcBitmap);
+        dstGuard.unlock();
+        srcGuard.unlock();
         return JNI_TRUE;
     }
 
@@ -3242,9 +3321,13 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
         }
     }
 
-    AndroidBitmap_unlockPixels(env, dstBitmap);
-    AndroidBitmap_unlockPixels(env, srcBitmap);
+    dstGuard.unlock();
+    srcGuard.unlock();
     return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeApplyTwoPassPostRegion: bad_alloc");
+        return JNI_FALSE;
+    }
 }
 
 } // extern "C"

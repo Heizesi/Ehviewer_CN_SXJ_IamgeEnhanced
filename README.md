@@ -20,7 +20,7 @@
   - 采用 **原图先显 + 后台异步超分 + OpenGL 原地无缝热替换纹理**，不阻塞翻页，也不会重置当前的缩放比例与滚动偏移。
   - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并将产物持久化至磁盘缓存 `EnhanceDiskCache`。
 - **静态图 / 动图模型独立选择 + 视频编码级动图时序超分、60fps 智能补帧与硬件 MP4 / OES 零拷贝播放**：
-  - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **3-Slot LRU 会话缓存**（离线批处理自动扩至 **5-Slot**）减少切换开销；全管线内置零边缘守卫的 **纯色/平滑分块复杂度自适应旁路**。
+  - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **2-Slot LRU 会话缓存**（离线批处理自动扩至 **3-Slot**，配合 3-Slot Workspace LRU 与 60s 温控迟滞）减少切换与内存开销；全管线内置零边缘守卫的 **纯色/平滑分块复杂度自适应旁路**。
   - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` `mmap` 逐帧流式解码（不限总帧数，透明像素合成至纯白底 `#FFFFFF`），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`16×16` 菱形搜索宏块运动估计与切换式 OBMC Warp、膨胀块双线性写回掩膜（`WriteMask`）、`K≤4` 参考环零重算复用、全局平移补偿（GME）、跨缝单 Tile ROI 与 2–4 小脏簇静态图集拼装（`MultiTileRoiAtlas`）及 `TwoPass2x` 虚拟分块级联精修。
   - 默认开启 **双尺度 NPU 光流智能补帧（`Practical-RIFE v4.25-lite`，最高 60fps，极简单开关）**：在 `1×` 源图对上经 `QNN_HTP` 推理双向光流与遮挡掩膜（内置四重防伪影门控，自动跳过高帧率、刻意停顿与硬切镜并支持首尾循环桥接），由 OpenGL ES 3.0 双槽高分纹理着色器直接在 GPU 反向 Warp 合成 `2×–4×` 中间帧（**0 额外超分推理、0 额外 4K Bitmap**），在线与离线统一经硬件 **H.265 / HEVC**（自动降级 **H.264 / AVC**）流式封装为 `.mp4`，并由 `Mp4AnimPlayer` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝无撕裂播放。
 - **智能自适应倍率（`2× / 3× / 4×`）**：
@@ -74,6 +74,12 @@ APK 已内置 7 大超分模型家族共 **12 款拓扑感知混合精度（`SRV
 # Changelog
 
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
+
+## 2026/12/10
+### EhViewer Enhanced v2.0.2.10-enhance.12
+- **根治 2000+ 张大批量长时离线超分内存泄漏与崩溃**：修复 `sr_anim.cpp` 静/动图 `libwebp` 编码遗漏 `WebPPictureFree` 导致的每图 `9–40 MiB` 原生内存永久泄漏，不透明静图新增零中间缓冲 `WebPPictureImportRGBX` 直编路径
+- **离线管线与 NPU 会话内存收敛**：`OfflineTurboPipeline` 改为先申请许可再分配输出 Bitmap（并发上限降至 `2`）、修复 `OfflineStaticAnchorCache` 切页逐页销毁重建 Bug、混有动图前自动排空并释放静态池并接入 `onTrimMemory` 降载；`OrtQnnUpscaler` 新增 `Workspace` LRU 复用消除 `Auto` 倍率切换 `DirectByteBuffer` 堆积，收敛 QNN 会话至 `2/3-Slot` 并加入 `60 s` 温控迟滞与中断安全等待
+- **原生 OOM / EGL / UI 缓存加固**：补齐 `sr_tile.cpp` 与 `sr_anim.cpp` JNI `std::bad_alloc` 防护与 RAII 解锁守卫，修复 `Mp4AnimEncoder` 的 `MediaMuxer` 异常释放与 `EGL_DEFAULT_DISPLAY` 误销毁问题，超分区列表缩略图改为 `8 MiB` 有界 `LruCache`
 
 ## 2026/12/07
 ### EhViewer Enhanced v2.0.2.10-enhance.11

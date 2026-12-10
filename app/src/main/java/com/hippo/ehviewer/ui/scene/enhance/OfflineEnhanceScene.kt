@@ -175,6 +175,8 @@ class OfflineEnhanceScene : ToolbarScene(),
             recyclerView?.outOfCustomChoiceMode()
         }
         recyclerView?.stopScroll()
+        recyclerView?.adapter = null
+        adapter?.releaseCache()
         fabLayout?.let { removeAboveSnackView(it) }
         recyclerView = null
         fabLayout = null

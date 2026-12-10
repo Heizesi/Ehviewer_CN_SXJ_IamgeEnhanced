@@ -6,6 +6,29 @@
 
 ---
 
+## [v2.0.2.10-enhance.12] - 2026-12-10
+
+> `versionCode: 123` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.12)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.11` 覆盖升级）
+
+### 稳定性与内存修复（大批量 2000+ 张长时离线超分防崩溃）
+- **根治 `libwebp` 原生内存永久泄漏与大缓冲峰值（`sr_anim.cpp`）**：
+  - 修复 `nativeEncodeStaticWebp` 与 `encodeTightArgbToMemory` 在调用 `WebPEncode` 后未调用 `WebPPictureFree(&pic)` 导致每张 2K–4K 图片永久泄漏 `9–40 MiB` 内部 YUV/YUVA 平面内存的致命问题（2000+ 张场景累计泄漏可达十数 GB）。
+  - 不透明静图新增 NEON 快速 Alpha 探测（`scanAnyTransparentPixelFast`）与 `WebPPictureImportRGBX` 直入 YUV420 路径，省去 `4 B/px`（4K 单路 `64 MiB`）中间 ARGB 拷贝；含透明通道静图在 `WebPPictureARGBToYUVA` 后立即释放临时 `argb` 缓冲再编码。
+- **收紧 `OfflineTurboPipeline` 并发内存峰值并修复锚点复用失效与内存回调联动**：
+  - 将 `PREFETCH_QUEUE_CAPACITY` 调整为 `1`、`MAX_IN_FLIGHT_ENCODES` 调整为 `2`、`OUTPUT_POOL_MAX_BYTES` 降至 `64 MiB`、`SOURCE_POOL_MAX_BYTES` 降至 `24 MiB`、`OfflineStaticAnchorCache` 上限降至 `64 MiB`；Stage 2 改为先申请 `inFlightEncodes` 许可再分配 `dstBmp`（同时存活输出 Bitmap 严格 `<= 2`），并对 `>= 8 MP` 大图 WebP 编码串行化。
+  - 修复 `OfflineStaticAnchorCache.recordCompletedPage` 在 `FullPage` 场景切换时销毁 `slots[1]` 并置空 `slots[0]` 导致每页重复分配 `30–48 MiB` Bitmap 的 Bug，改为双槽交换原地复写像素，并补齐 OOM 保护与 `trim()`。
+  - 进入动图超分前排空静图编码并主动释放静态 `anchorCache / outputPool / sourcePool`；接入 `ImageEnhanceManager.onTrimMemory` 回调实现系统内存告急时即时释放闲置池；`BoundedBitmapPool` 新增 `trim()` 与 `closed` 防关闭后回池泄漏；`StaticWebpFastEncoder` 原生编码大图失败不再回退 `ByteArrayOutputStream` 压爆 Java 堆，单页编解码 OOM 优雅回退原图；修复 `prefetchThread` 暂停中断时未捕获 `InterruptedException` 隐患。
+- **`OrtQnnUpscaler` Workspace LRU 复用、QNN 会话收敛与温控/Trim 协同**：
+  - 将单实例 `workspace` 升级为 `2/3-Slot` LRU `workspaceCache`，避免 `Auto` 模式在 `2×/3×/4×` 间切换时反复丢弃并重建 `DirectByteBuffer`；在线/离线会话上限收敛为 `2 / 3` 槽，加载新 `perfMode` 会话前淘汰同模型旧 `perfMode` 槽位，补齐 `upscalePlanInto` 超阈 `cascadeMidBitmap` 回收，并将 `runTileGridPipeline` 的 `future.get()` 改为不可中断等待 NPU 线程结束以防并发释放 UAF。
+  - `ImageEnhanceManager.resolveOfflinePerfModeForThermal` 引入 `60 s` 温控迟滞避免 `burst ↔ balanced` 频繁抖动；离线批处理期间 `onTrimMemory` 改为保留 `1` 个活跃会话并清理离线缓存池/多余会话/闲置 RIFE 会话，消除“误杀活跃会话 → 下一页立刻重建”的恶性循环。
+- **C++ JNI `std::bad_alloc` 防护、MP4 EGL/Muxer 泄漏修复与超分区缩略图有界化**：
+  - `sr_tile.cpp` 全部动态分配 JNI 入口与 `sr_anim.cpp` 差分/运动估计入口统一加装 `ScopedBitmapUnlock` RAII 守卫与 `try/catch (std::bad_alloc)`，杜绝内存不足穿透 JNI 触发 `SIGABRT`。
+  - 修复 `Mp4AnimEncoder` 中 `activeMuxer.stop()` 抛异常泄漏 `MediaMuxer`、以及 `EglEncoderSurface.close()` 误对进程全局 `EGL_DEFAULT_DISPLAY` 调用 `eglTerminate` 的问题（改为 `EGL14.eglReleaseThread()` 并保护构造失败路径）。
+  - `OfflineEnhanceAdapter` 缩略图缓存由无上限 `HashMap` 改为 `8 MiB` `LruCache` 并去重并发解码，在 `OfflineEnhanceScene.onDestroyView` 解绑并释放。
+
+### 验证结果
+- **JVM 单元测试与构建校验**：扩展 `OfflineTurboPipelineTest` 覆盖锚点双槽原地复写、Bitmap 池 `trim/close` 守卫、并发输出上限 + 编码 OOM 回退 + `onTrimMemory` 协同及温控迟滞，全套增强/阅读器/版本单测全部通过；签名 Release APK 全部 `arm64-v8a` `.so` 均通过 `0x4000`（16KB）ELF 页对齐与签名校验。
+
 ## [v2.0.2.10-enhance.11] - 2026-12-07
 
 > `versionCode: 122` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.11)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.10` 覆盖升级）

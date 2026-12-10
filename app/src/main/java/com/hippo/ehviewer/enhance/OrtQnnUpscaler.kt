@@ -278,6 +278,12 @@ interface PageUpscaler : Closeable {
 
     fun setOfflineBatchMode(active: Boolean) {}
 
+    fun trimMemory(keepActiveSession: Boolean = false) {
+        if (!keepActiveSession) {
+            releaseSession()
+        }
+    }
+
     fun releaseSession()
 }
 
@@ -303,7 +309,20 @@ class OrtQnnUpscaler(
     @Volatile
     private var maxCachedSessions: Int = MAX_CACHED_SESSIONS_ONLINE
 
-    private val sessionCache = object : LinkedHashMap<String, OrtSessionHolder>(6, 0.75f, true) {
+    @Volatile
+    private var maxCachedWorkspaces: Int = MAX_CACHED_WORKSPACES_ONLINE
+
+    private data class WorkspaceKey(
+        val tileSize: Int,
+        val overlapOut: Int,
+        val scale: Int,
+        val rawNativeScale: Int,
+        val tileOutSize: Int,
+        val inputFp16: Boolean,
+        val rawOutputFp16: Boolean,
+    )
+
+    private val sessionCache = object : LinkedHashMap<String, OrtSessionHolder>(4, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OrtSessionHolder>?): Boolean {
             if (size > maxCachedSessions) {
                 eldest?.value?.close()
@@ -312,7 +331,15 @@ class OrtQnnUpscaler(
             return false
         }
     }
-    private var workspace: NativeTileBridge.Workspace? = null
+    private val workspaceCache = object : LinkedHashMap<WorkspaceKey, NativeTileBridge.Workspace>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<WorkspaceKey, NativeTileBridge.Workspace>?): Boolean {
+            if (size > maxCachedWorkspaces) {
+                eldest?.value?.let { detachAndCloseWorkspace(it) }
+                return true
+            }
+            return false
+        }
+    }
     private var cascadePass1Workspace: NativeTileBridge.Workspace? = null
     private var cascadeMidBitmap: Bitmap? = null
     private val npuExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -329,8 +356,10 @@ class OrtQnnUpscaler(
     }
 
     companion object {
-        private const val MAX_CACHED_SESSIONS_ONLINE = 3
-        private const val MAX_CACHED_SESSIONS_OFFLINE_BATCH = 5
+        private const val MAX_CACHED_SESSIONS_ONLINE = 2
+        private const val MAX_CACHED_SESSIONS_OFFLINE_BATCH = 3
+        private const val MAX_CACHED_WORKSPACES_ONLINE = 2
+        private const val MAX_CACHED_WORKSPACES_OFFLINE_BATCH = 3
         private const val STATIC_MID_BITMAP_RETAIN_MAX_PIXELS = 2_000_000L
     }
 
@@ -341,14 +370,27 @@ class OrtQnnUpscaler(
         } else {
             MAX_CACHED_SESSIONS_ONLINE
         }
-        if (!active && sessionCache.size > maxCachedSessions) {
-            val iter = sessionCache.entries.iterator()
-            while (sessionCache.size > maxCachedSessions && iter.hasNext()) {
-                val eldest = iter.next()
-                eldest.value.close()
-                iter.remove()
-            }
+        maxCachedWorkspaces = if (active) {
+            MAX_CACHED_WORKSPACES_OFFLINE_BATCH
+        } else {
+            MAX_CACHED_WORKSPACES_ONLINE
         }
+        if (!active) {
+            trimSessionCacheTo(maxCachedSessions)
+            trimWorkspaceCacheTo(maxCachedWorkspaces)
+            releaseCascadeScratch()
+        }
+    }
+
+    @Synchronized
+    override fun trimMemory(keepActiveSession: Boolean) {
+        if (!keepActiveSession) {
+            releaseSession()
+            return
+        }
+        trimSessionCacheTo(1)
+        trimWorkspaceCacheTo(1)
+        releaseCascadeScratch()
     }
 
     @Synchronized
@@ -495,6 +537,14 @@ class OrtQnnUpscaler(
                 EnhanceLog.e("Unexpected failure during temporal TwoPass ${outScale}x upscale", t)
                 diagnostics.recordPageFailure(t.message ?: t.javaClass.simpleName)
                 UpscaleOutcome.Failed(t.message ?: t.javaClass.simpleName, t)
+            } finally {
+                val mid = cascadeMidBitmap
+                if (mid != null && !mid.isRecycled &&
+                    mid.width.toLong() * mid.height.toLong() > STATIC_MID_BITMAP_RETAIN_MAX_PIXELS
+                ) {
+                    mid.recycle()
+                    cascadeMidBitmap = null
+                }
             }
         } else {
             UpscaleOutcome.Failed("ONNX Runtime requires Android 7.0 (API 24+)")
@@ -1715,13 +1765,25 @@ class OrtQnnUpscaler(
             }
 
             var npuThrowable: Throwable? = null
-            try {
-                future.get()
-            } catch (ee: ExecutionException) {
-                npuThrowable = ee.cause ?: ee
-            } catch (ie: InterruptedException) {
+            var interrupted = false
+            while (true) {
+                try {
+                    future.get()
+                    break
+                } catch (ee: ExecutionException) {
+                    npuThrowable = ee.cause ?: ee
+                    break
+                } catch (ie: InterruptedException) {
+                    // Wait uninterruptibly for EhEnhanceNpuPipe to finish native session.run()
+                    // before releasing OrtQnnUpscaler's monitor (prevents concurrent session close UAF).
+                    interrupted = true
+                    if (npuThrowable == null) {
+                        npuThrowable = ie
+                    }
+                }
+            }
+            if (interrupted) {
                 Thread.currentThread().interrupt()
-                npuThrowable = ie
             }
             if (npuThrowable != null) throw npuThrowable
             if (cpuThrowable != null) throw cpuThrowable
@@ -1778,24 +1840,18 @@ class OrtQnnUpscaler(
         inputFp16: Boolean = false,
         rawOutputFp16: Boolean = false,
     ): NativeTileBridge.Workspace {
-        val current = workspace
-        if (current != null &&
-            current.tileSize == tileSize &&
-            current.overlapOut == overlapOut &&
-            current.scale == scale &&
-            current.rawNativeScale == rawNativeScale &&
-            current.tileOutSize == effectiveTileOutSize &&
-            current.inputFp16 == inputFp16 &&
-            current.rawOutputFp16 == rawOutputFp16
-        ) {
-            current.ensureStripHandle(outputWidth)
-            return current
-        }
-        if (current != null) {
-            for (holder in sessionCache.values) {
-                holder.clearPinnedTensors()
-            }
-            current.close()
+        val key = WorkspaceKey(
+            tileSize = tileSize,
+            overlapOut = overlapOut,
+            scale = scale,
+            rawNativeScale = rawNativeScale,
+            tileOutSize = effectiveTileOutSize,
+            inputFp16 = inputFp16,
+            rawOutputFp16 = rawOutputFp16,
+        )
+        workspaceCache[key]?.let { cached ->
+            cached.ensureStripHandle(outputWidth)
+            return cached
         }
         val created = NativeTileBridge.Workspace(
             tileSize = tileSize,
@@ -1807,7 +1863,7 @@ class OrtQnnUpscaler(
             inputFp16 = inputFp16,
             rawOutputFp16 = rawOutputFp16,
         )
-        workspace = created
+        workspaceCache[key] = created
         return created
     }
 
@@ -1834,10 +1890,7 @@ class OrtQnnUpscaler(
             return current
         }
         if (current != null) {
-            for (holder in sessionCache.values) {
-                holder.clearPinnedTensors()
-            }
-            current.close()
+            detachAndCloseWorkspace(current)
         }
         val created = NativeTileBridge.Workspace(
             tileSize = tileSize,
@@ -1879,12 +1932,22 @@ class OrtQnnUpscaler(
         } else {
             EnhanceConfig.PERF_MODE_BURST
         }
-        val sessionKey = "${spec.id}|${spec.sha256}|$cleanPerf"
+        val modelPrefix = "${spec.id}|${spec.sha256}|"
+        val sessionKey = "$modelPrefix$cleanPerf"
 
         sessionCache[sessionKey]?.let { cached ->
             return cached
         }
 
+        // Never hold two simultaneous QNN/ORT sessions for the same model under different perfModes.
+        val stalePerfIter = sessionCache.entries.iterator()
+        while (stalePerfIter.hasNext()) {
+            val entry = stalePerfIter.next()
+            if (entry.key.startsWith(modelPrefix) && entry.key != sessionKey) {
+                entry.value.close()
+                stalePerfIter.remove()
+            }
+        }
         val initStart = try {
             SystemClock.elapsedRealtime()
         } catch (_: Throwable) {
@@ -2141,6 +2204,43 @@ class OrtQnnUpscaler(
         diagnostics.clearSession()
     }
 
+    private fun detachAndCloseWorkspace(ws: NativeTileBridge.Workspace) {
+        for (holder in sessionCache.values) {
+            if (holder.isBoundToWorkspace(ws)) {
+                holder.clearPinnedTensors()
+            }
+        }
+        ws.close()
+    }
+
+    private fun trimSessionCacheTo(targetMax: Int) {
+        val iter = sessionCache.entries.iterator()
+        while (sessionCache.size > targetMax && iter.hasNext()) {
+            val eldest = iter.next()
+            eldest.value.close()
+            iter.remove()
+        }
+    }
+
+    private fun trimWorkspaceCacheTo(targetMax: Int) {
+        val iter = workspaceCache.entries.iterator()
+        while (workspaceCache.size > targetMax && iter.hasNext()) {
+            val eldest = iter.next()
+            detachAndCloseWorkspace(eldest.value)
+            iter.remove()
+        }
+    }
+
+    private fun releaseCascadeScratch() {
+        cascadePass1Workspace?.let { detachAndCloseWorkspace(it) }
+        cascadePass1Workspace = null
+        val mid = cascadeMidBitmap
+        cascadeMidBitmap = null
+        if (mid != null && !mid.isRecycled) {
+            mid.recycle()
+        }
+    }
+
     private fun releaseSessionInternal(keepWorkspace: Boolean) {
         val values = sessionCache.values.toList()
         sessionCache.clear()
@@ -2148,15 +2248,12 @@ class OrtQnnUpscaler(
             holder.close()
         }
         if (!keepWorkspace) {
-            workspace?.close()
-            workspace = null
-            cascadePass1Workspace?.close()
-            cascadePass1Workspace = null
-            val mid = cascadeMidBitmap
-            cascadeMidBitmap = null
-            if (mid != null && !mid.isRecycled) {
-                mid.recycle()
+            val workspaces = workspaceCache.values.toList()
+            workspaceCache.clear()
+            for (ws in workspaces) {
+                ws.close()
             }
+            releaseCascadeScratch()
         }
     }
 
@@ -2178,6 +2275,7 @@ private interface OrtSessionHolder : Closeable {
     val outputFp16: Boolean
 
     fun bindWorkspaceBuffers(ws: NativeTileBridge.Workspace)
+    fun isBoundToWorkspace(ws: NativeTileBridge.Workspace): Boolean
     fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int = 0)
     fun runSingleTile(ws: NativeTileBridge.Workspace, slotIndex: Int = 0)
     fun clearPinnedTensors()
@@ -2282,6 +2380,7 @@ private class Api24OrtSessionHolder(
         boundWorkspace = ws
     }
 
+    override fun isBoundToWorkspace(ws: NativeTileBridge.Workspace): Boolean = boundWorkspace === ws
     override fun runSingleTileRawOnly(ws: NativeTileBridge.Workspace, slotIndex: Int) {
         val s = slotIndex and 1
         if (boundWorkspace !== ws || inputTensors[s] == null || outputTensors[s] == null) {
