@@ -26,6 +26,7 @@ import android.os.Build
 import androidx.annotation.RequiresApi
 import com.hippo.ehviewer.enhance.EnhanceLog
 import com.hippo.ehviewer.enhance.NativeAnimBridge
+import com.hippo.ehviewer.enhance.NativeEhimgBridge
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,24 +34,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal data class EncodedStaticImage(
     val bytes: ByteArray,
     val extension: String,
+    val sourcePageIdx: Int = -1,
 )
 
 /**
- * Multi-tier ultra-fast offline static image encoder eliminating the CPU `libwebp method=2`
- * Stage 3 encoding bottleneck on 8-20 MP super-resolved pages:
+ * Multi-tier ultra-fast offline static image encoder:
  *
- * - **Opaque images (`AUTO_FAST` default -> `SIMD_JPEG` q=92)**: Uses Android's ARM64 NEON
- *   `libjpeg-turbo` via `Bitmap.compress(JPEG, 92)` (~10-25 ms on 8-16 MP vs ~120-250 ms for
- *   `libwebp method=2`, higher 44-46 dB PSNR, 2-3x faster reader decode in `DirGalleryProvider`).
- * - **Hardware VPU HEIF (`HARDWARE_HEIF`, API 28+)**: Optional zero-CPU Qualcomm VPU HEIC encoder
- *   (`MediaCodec(image/vnd.android.heic)` + `Surface.lockHardwareCanvas` + `MediaMuxer(HEIF)`)
- *   with automatic fallback to `SIMD_JPEG`.
- * - **Transparent images (`hasAlpha == true`) & WebP fallback**: Native C++ `libwebp`
- *   (`method=0, q=90, thread_level=1`), ~2.5x faster than legacy `method=2`.
+ * - **`FAST_EHIMG_LZ4` (Wave 5 default)**: L2-cache strip-chunked ARM64 NEON + LZ4 lossless
+ *   local cache format (`.ehimg`): monochrome opaque -> `Luma8` (1 B/px, ~2 ms, 100% lossless),
+ *   color opaque -> `RGB24` (3 B/px, ~6-8 ms, 100% lossless, zero chroma bleeding), transparent ->
+ *   `RGBA32` (4 B/px, 100% lossless). Supports zero-Java-heap direct-to-file C++ writes and ~2-4 ms
+ *   `mmap` reader decoding.
+ * - **`AUTO_FAST` (`SIMD_JPEG` q=92 / WebP)**: Universal `.jpg` / `.webp` fallback.
+ * - **`HARDWARE_HEIF` / `FAST_WEBP_M0` / `FAST_WEBP_M1` / `LEGACY_WEBP_M2`**: Preserved for
+ *   compatibility and A/B benchmarking.
  */
 internal object OfflineFastImageEncoder {
 
     enum class CodecMode {
+        /** Wave 5 default: lossless L2-strip LZ4 `.ehimg` (`Luma8`/`RGB24`/`RGBA32`), fallback to SIMD JPEG. */
+        FAST_EHIMG_LZ4,
         /** Opaque -> NEON SIMD JPEG (q=92, `.jpg`); Transparent -> native `libwebp method=0` (`.webp`). */
         AUTO_FAST,
         /** Opaque -> Hardware VPU HEIC (API 28+, `.heic`) with fallback to SIMD JPEG; Transparent -> WebP. */
@@ -68,23 +71,55 @@ internal object OfflineFastImageEncoder {
     const val DEFAULT_FAST_WEBP_QUALITY = 90
 
     @Volatile
-    var activeCodecMode: CodecMode = CodecMode.AUTO_FAST
+    var activeCodecMode: CodecMode = CodecMode.FAST_EHIMG_LZ4
 
     private val hardwareHeicChecked = AtomicBoolean(false)
     @Volatile
     private var hardwareHeicEncoderName: String? = null
+
+    /**
+     * Direct-to-file zero-Java-heap fast path for [CodecMode.FAST_EHIMG_LZ4].
+     * Returns the extension (`"ehimg"`) when successfully written to [outFile], or `null` to fall back.
+     */
+    fun encodeToFileDirect(
+        bitmap: Bitmap,
+        outFile: File,
+        knownOpaque: Boolean = false,
+        knownMonochrome: Boolean = false,
+        mode: CodecMode = activeCodecMode,
+    ): String? {
+        if (mode != CodecMode.FAST_EHIMG_LZ4) return null
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+        val opaque = knownOpaque || !bitmap.hasAlpha() || NativeAnimBridge.isBitmapOpaque(bitmap)
+        val fmt = NativeEhimgBridge.selectPixelFormat(opaque, knownMonochrome)
+        val written = NativeEhimgBridge.encodeBitmapToFile(bitmap, outFile, fmt)
+        return if (written > 0L) NativeEhimgBridge.EXTENSION else null
+    }
 
     fun encode(
         bitmap: Bitmap,
         knownOpaque: Boolean = false,
         mode: CodecMode = activeCodecMode,
         tempDirForHeif: File? = null,
+        knownMonochrome: Boolean = false,
     ): EncodedStaticImage? {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
             return null
         }
         val opaque = knownOpaque || !bitmap.hasAlpha() || NativeAnimBridge.isBitmapOpaque(bitmap)
         return when (mode) {
+            CodecMode.FAST_EHIMG_LZ4 -> {
+                val fmt = NativeEhimgBridge.selectPixelFormat(opaque, knownMonochrome)
+                val bytes = NativeEhimgBridge.encodeBitmapToBytes(bitmap, fmt)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    EncodedStaticImage(bytes, NativeEhimgBridge.EXTENSION)
+                } else if (opaque) {
+                    encodeSimdJpeg(bitmap, DEFAULT_FAST_JPEG_QUALITY)
+                        ?: encodeWebp(bitmap, method = 0)
+                } else {
+                    encodeWebp(bitmap, method = 0)
+                }
+            }
             CodecMode.LEGACY_WEBP_M2 -> encodeWebp(bitmap, method = 2)
             CodecMode.FAST_WEBP_M1 -> encodeWebp(bitmap, method = 1)
             CodecMode.FAST_WEBP_M0 -> encodeWebp(bitmap, method = 0)
@@ -128,7 +163,6 @@ internal object OfflineFastImageEncoder {
             null
         }
     }
-
     internal fun encodeWebp(
         bitmap: Bitmap,
         method: Int,

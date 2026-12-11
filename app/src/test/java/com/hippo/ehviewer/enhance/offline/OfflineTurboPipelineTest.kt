@@ -824,7 +824,7 @@ class OfflineTurboPipelineTest {
                 val tiles = deterministicNearest2xWithPlan(src, dst, plan)
                 UpscaleOutcome.Success(dst, EnhanceBackend.ORT_CPU, 2L, tiles, modelId, scale)
             },
-            staticImageEncodeHook = { bmp, _ ->
+            staticImageEncodeHook = { bmp, _, _ ->
                 val baos = ByteArrayOutputStream()
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
                 EncodedStaticImage(baos.toByteArray(), "png")
@@ -889,6 +889,390 @@ class OfflineTurboPipelineTest {
         val webp = OfflineFastImageEncoder.encode(bmp, knownOpaque = false, mode = OfflineFastImageEncoder.CodecMode.AUTO_FAST)
         assertTrue(webp != null && webp.extension == "webp" && webp.bytes.isNotEmpty())
         bmp.recycle()
+    }
+
+    @Test
+    fun nativeEhimgBridgeSelectsExpectedFormatsAndValidatesMagic() {
+        assertEquals(
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.FMT_LUMA8,
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.selectPixelFormat(knownOpaque = true, knownMonochrome = true),
+        )
+        assertEquals(
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.FMT_RGB24,
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.selectPixelFormat(knownOpaque = true, knownMonochrome = false),
+        )
+        assertEquals(
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.FMT_RGBA32,
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.selectPixelFormat(knownOpaque = false, knownMonochrome = true),
+        )
+        assertEquals(
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.FMT_RGBA32,
+            com.hippo.ehviewer.enhance.NativeEhimgBridge.selectPixelFormat(knownOpaque = false, knownMonochrome = false),
+        )
+        assertTrue(com.hippo.ehviewer.enhance.NativeEhimgBridge.hasMagicHeader("EHIMG1\u0000\u0000".toByteArray()))
+        assertFalse(com.hippo.ehviewer.enhance.NativeEhimgBridge.hasMagicHeader("RIFFWEBP".toByteArray()))
+        assertFalse(com.hippo.ehviewer.enhance.NativeEhimgBridge.hasMagicHeader(byteArrayOf(1, 2, 3)))
+        assertTrue(com.hippo.ehviewer.enhance.NativeEhimgBridge.isEhimgFilename("00000001.ehimg"))
+        assertTrue(com.hippo.ehviewer.enhance.NativeEhimgBridge.isEhimgFilename("PAGE_02.EHIMG"))
+        assertFalse(com.hippo.ehviewer.enhance.NativeEhimgBridge.isEhimgFilename("00000001.jpg"))
+        assertFalse(com.hippo.ehviewer.enhance.NativeEhimgBridge.isEhimgFilename(null))
+    }
+
+    @Test
+    fun pipelineDirectToFileHookCommitsEhimgAndReusesCommittedFileForExactDuplicates() {
+        val root = tempFolder.newFolder("turbo_ehimg_direct")
+        val manager = OfflineEnhanceManager(
+            indexFile = File(root, "offline/index.json"),
+            outputRootProvider = { UniFile.fromFile(File(root, "ehviewer_enhanced").apply { mkdirs() }) },
+            serviceStarter = null,
+        )
+        val info = DownloadInfo(50505L).apply {
+            title = "DirectEhimgTest"
+            total = 3
+        }
+        val rec = manager.enqueueBatch(
+            infos = listOf(info),
+            scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            staticModelId = "animevideo_v3",
+            animatedModelId = "animejanai_ultracompact",
+        ).single()
+        val outputDir = manager.resolveOrCreateOutputDir(rec)!!
+        val outUriStr = outputDir.uri.toString()
+        val outDir = File(outputDir.uri.path!!)
+        manager.updateRecord(rec.gid, status = OfflineEnhanceStatus.RUNNING, outputDirUri = outUriStr)
+
+        val px0 = IntArray(48 * 48) { idx -> Color.argb(255, (idx * 3) and 0xFF, (idx * 5) and 0xFF, (idx * 7) and 0xFF) }
+        val px2 = IntArray(48 * 48) { idx -> Color.argb(255, 220 - (idx and 0x7F), 40 + (idx and 0x7F), 180) }
+        val p0 = encodePng(48, 48, px0)
+        val p1 = encodePng(48, 48, px0) // exact duplicate of page 0
+        val p2 = encodePng(48, 48, px2) // distinct page
+        val pages = listOf(p0, p1, p2)
+        val directWriteCount = AtomicInteger(0)
+        val npuCalls = AtomicInteger(0)
+
+        val stats = OfflineTurboPipeline.execute(
+            manager = manager,
+            record = manager.getRecord(rec.gid)!!,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = pages.size,
+            pageNameAt = { idx -> String.format("%08d.png", idx + 1) },
+            pageBytesAt = { idx ->
+                // Delay page 0 slightly to verify multi-thread Stage 1 decode preserves strict page order
+                if (idx == 0) Thread.sleep(25L)
+                pages[idx]
+            },
+            tileGeometryHook = { _, scale -> TileGeometry(256, 16, 16 * scale, scale) },
+            staticUpscaleHook = { src, dst, plan, modelId, scale, _ ->
+                npuCalls.incrementAndGet()
+                val tiles = deterministicNearest2xWithPlan(src, dst, plan)
+                UpscaleOutcome.Success(
+                    bitmap = dst,
+                    backend = EnhanceBackend.QNN_HTP,
+                    modelId = modelId,
+                    scale = scale,
+                    durationMs = 1L,
+                    tileCount = tiles,
+                )
+            },
+            staticImageFileEncodeHook = { bmp, outFile, _, _ ->
+                val n = directWriteCount.incrementAndGet()
+                outFile.writeBytes("EHIMG1\u0000\u0000_${bmp.width}x${bmp.height}_$n".toByteArray(StandardCharsets.UTF_8))
+                "ehimg"
+            },
+            groupCommitMaxPages = 1,
+        )
+
+        assertEquals(3, stats.enhancedPages)
+        assertEquals(1, stats.duplicateHits)
+        assertEquals(2, npuCalls.get())
+        assertEquals(2, directWriteCount.get())
+        val f0 = File(outDir, "00000001.ehimg")
+        val f1 = File(outDir, "00000002.ehimg")
+        val f2 = File(outDir, "00000003.ehimg")
+        assertTrue("Expected 00000001.ehimg", f0.isFile && f0.length() > 0L)
+        assertTrue("Expected 00000002.ehimg copied from exact dup", f1.isFile && f1.readBytes().contentEquals(f0.readBytes()))
+        assertTrue("Expected 00000003.ehimg", f2.isFile && f2.length() > 0L)
+        assertTrue(com.hippo.ehviewer.gallery.DirGalleryProvider.SUPPORT_LOCAL_READER_EXTENSIONS.contains(".ehimg"))
+    }
+
+    @Test
+    fun historicalEhimgRecallCompletesEncodeFutureEnforcesBudgetAndSupportsExactDuplicate() {
+        val w = 320
+        val h = 320
+        val outW = w * 2
+        val outH = h * 2
+        // Multi-tile grid (320x320 with tile=128 -> 3x3 tiles) so SingleTileRoi / IncrementalDiff activates
+        val singleSlotBytes = w.toLong() * h.toLong() * 4L + outW.toLong() * outH.toLong() * 4L
+        val tileGeo = TileGeometry(128, 8, 16, 2)
+
+        fun makeBmp(px: IntArray, bw: Int, bh: Int): Bitmap =
+            Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).apply { setPixels(px, 0, bw, 0, 0, bw, bh) }
+
+        val pxA0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, (x * 3 + 10) and 0xFF, (y * 5 + 20) and 0xFF, 120)
+        }
+        val pxA1 = pxA0.clone().also { paintRect(it, w, 120, 120, 16, 16, Color.rgb(240, 30, 30)) }
+        val pxB0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 220 - (x and 0x7F), 40 + (y and 0x7F), 180)
+        }
+        val pxC0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 30 + (x and 0x7F), 210 - (y and 0x7F), 60)
+        }
+
+        // Part A: Exact 1.5-slot budget (simulating 1200x1700 -> 2400x3400 40.8 MiB/slot under 64 MiB cap):
+        // promoteLoadedToRecentSlot evicts slots[0] -> recordCompletedPageZeroCopy sees slots[0] == null and MUST evict slots[1]
+        val tightCache = OfflineStaticAnchorCache(
+            maxSingleSlotBytes = singleSlotBytes,
+            maxTotalBytes = (singleSlotBytes * 3L) / 2L,
+            maxHistoryEntries = 16,
+        )
+        val loaderInvocations = AtomicInteger(0)
+        val tightLoader = OfflineStaticAnchorCache.HistoricalPageLoader { entry ->
+            if (entry.pageIdx == 0) {
+                loaderInvocations.incrementAndGet()
+                val s = makeBmp(pxA0, w, h)
+                val o = makeBmp(expectedNearest2x(pxA0, w, h), outW, outH)
+                OfflineStaticAnchorCache.LoadedHistoricalPage(s, o, encodedBytes = null, extension = "ehimg")
+            } else null
+        }
+        try {
+            for ((idx, px) in listOf(0 to pxA0, 1 to pxB0, 2 to pxC0)) {
+                val s = makeBmp(px, w, h)
+                val o = makeBmp(expectedNearest2x(px, w, h), outW, outH)
+                val ref = RefCountedBitmap(o) { it.recycle() }
+                val sig = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(s)
+                val coarse = OfflineStaticAnchorCache.computeCoarse4x4Luma(s)
+                val lookup = tightCache.lookup(s, 2, "ehsr_v4", tileGeo, tightLoader, sig, coarse)
+                val (fut, kept) = tightCache.recordCompletedPageZeroCopy(s, ref, 2, "ehsr_v4", lookup, idx, sig, coarse) { it.recycle() }
+                fut?.complete(EncodedStaticImage(ByteArray(0), "ehimg", sourcePageIdx = idx))
+                if (!kept) s.recycle()
+                ref.release()
+            }
+            // Page 3: A1 triggers historical IncrementalDiff on A0 (encodedBytes = null -> promoted to slots[1], slots[0] evicted!)
+            val sA1 = makeBmp(pxA1, w, h)
+            val sigA1 = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(sA1)
+            val coarseA1 = OfflineStaticAnchorCache.computeCoarse4x4Luma(sA1)
+            val diffLookup = tightCache.lookup(sA1, 2, "ehsr_v4", tileGeo, tightLoader, sigA1, coarseA1)
+            assertTrue("Expected historical IncrementalDiff for A1, got $diffLookup", diffLookup is OfflineStaticAnchorCache.LookupOutcome.IncrementalDiff)
+            val oA1 = makeBmp(expectedNearest2x(pxA1, w, h), outW, outH)
+            val refA1 = RefCountedBitmap(oA1) { it.recycle() }
+            val (futA1, keptA1) = tightCache.recordCompletedPageZeroCopy(sA1, refA1, 2, "ehsr_v4", diffLookup, 3, sigA1, coarseA1) { it.recycle() }
+            futA1?.complete(EncodedStaticImage(ByteArray(0), "ehimg", sourcePageIdx = 3))
+            if (!keptA1) sA1.recycle()
+            refA1.release()
+            // Under 1.5x budget, recordCompletedPageZeroCopy MUST have evicted promoted slots[1] (A0) when writing slots[0] (A1).
+            // Verify by inserting a scene cut C0 into slots[0], then recalling A0 -> must invoke tightLoader a 2nd time AND return ExactDuplicate!
+            val sC = makeBmp(pxC0, w, h)
+            val oC = makeBmp(expectedNearest2x(pxC0, w, h), outW, outH)
+            val refC = RefCountedBitmap(oC) { it.recycle() }
+            val sigC = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(sC)
+            val coarseC = OfflineStaticAnchorCache.computeCoarse4x4Luma(sC)
+            val cLookup = tightCache.lookup(sC, 2, "ehsr_v4", tileGeo, null, sigC, coarseC)
+            val (futC, keptC) = tightCache.recordCompletedPageZeroCopy(sC, refC, 2, "ehsr_v4", cLookup, 4, sigC, coarseC) { it.recycle() }
+            futC?.complete(EncodedStaticImage(ByteArray(0), "ehimg", sourcePageIdx = 4))
+            if (!keptC) sC.recycle()
+            refC.release()
+
+            val sA0Dup = makeBmp(pxA0, w, h)
+            val sigA0 = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(sA0Dup)
+            val coarseA0 = OfflineStaticAnchorCache.computeCoarse4x4Luma(sA0Dup)
+            // First confirm A0 is NOT lingering in slots[1] (null loader -> FullPage, proving budget eviction worked!)
+            val noLoaderLookup = tightCache.lookup(sA0Dup, 2, "ehsr_v4", tileGeo, null, sigA0, coarseA0)
+            assertTrue("slots[1] should have been evicted under 1.5x budget", noLoaderLookup is OfflineStaticAnchorCache.LookupOutcome.FullPage)
+            // Now recall A0 via historicalLoader -> historical ExactDuplicate with completed future (zero deadlock!)
+            val dupLookup = tightCache.lookup(sA0Dup, 2, "ehsr_v4", tileGeo, tightLoader, sigA0, coarseA0)
+            assertTrue("Expected historical ExactDuplicate for .ehimg with encodedBytes=null", dupLookup is OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate)
+            assertEquals("tightLoader should be called twice (A1 diff + A0 exact dup)", 2, loaderInvocations.get())
+            val reused = (dupLookup as OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate).encodeResult.await(1_000L)
+            assertTrue("Promoted .ehimg future must be completed immediately", reused != null && reused.sourcePageIdx == 0 && reused.extension == "ehimg")
+            sA0Dup.recycle()
+        } finally {
+            tightCache.close()
+        }
+
+        // Part B: 2-slot budget where promoted slots[1] stays alive after IncrementalDiff -> subsequent ExactDuplicate on slots[1] MUST NOT deadlock
+        val twoSlotCache = OfflineStaticAnchorCache(
+            maxSingleSlotBytes = singleSlotBytes,
+            maxTotalBytes = singleSlotBytes * 3L,
+            maxHistoryEntries = 16,
+        )
+        try {
+            for ((idx, px) in listOf(0 to pxA0, 1 to pxB0, 2 to pxC0)) {
+                val s = makeBmp(px, w, h)
+                val o = makeBmp(expectedNearest2x(px, w, h), outW, outH)
+                val ref = RefCountedBitmap(o) { it.recycle() }
+                val sig = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(s)
+                val coarse = OfflineStaticAnchorCache.computeCoarse4x4Luma(s)
+                val lookup = twoSlotCache.lookup(s, 2, "ehsr_v4", tileGeo, tightLoader, sig, coarse)
+                val (fut, kept) = twoSlotCache.recordCompletedPageZeroCopy(s, ref, 2, "ehsr_v4", lookup, idx, sig, coarse) { it.recycle() }
+                fut?.complete(EncodedStaticImage(ByteArray(0), "ehimg", sourcePageIdx = idx))
+                if (!kept) s.recycle()
+                ref.release()
+            }
+            val sA1 = makeBmp(pxA1, w, h)
+            val sigA1 = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(sA1)
+            val coarseA1 = OfflineStaticAnchorCache.computeCoarse4x4Luma(sA1)
+            val diffLookup = twoSlotCache.lookup(sA1, 2, "ehsr_v4", tileGeo, tightLoader, sigA1, coarseA1)
+            assertTrue(diffLookup is OfflineStaticAnchorCache.LookupOutcome.IncrementalDiff)
+            sA1.recycle()
+            // Now slots[1] holds promoted A0 (with encodedBytes=null); direct RAM ExactDuplicate hit MUST resolve immediately!
+            val sA0Again = makeBmp(pxA0, w, h)
+            val sigA0 = com.hippo.ehviewer.enhance.TemporalFrameAnalyzer.computeSignature(sA0Again)
+            val coarseA0 = OfflineStaticAnchorCache.computeCoarse4x4Luma(sA0Again)
+            val ramDup = twoSlotCache.lookup(sA0Again, 2, "ehsr_v4", tileGeo, null, sigA0, coarseA0)
+            assertTrue("Expected in-RAM ExactDuplicate hit on promoted slots[1]", ramDup is OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate)
+            val reused = (ramDup as OfflineStaticAnchorCache.LookupOutcome.ExactDuplicate).encodeResult.await(1_000L)
+            assertTrue("slots[1] promoted future must resolve without hanging", reused != null && reused.sourcePageIdx == 0 && reused.extension == "ehimg")
+            sA0Again.recycle()
+        } finally {
+            twoSlotCache.close()
+        }
+    }
+
+    @Test
+    fun interleavedCgPackDirectToFileRecallsHistoricalDiffAndExactDuplicateWithoutDeadlock() {
+        val root = tempFolder.newFolder("turbo_k64_direct_file")
+        val manager = OfflineEnhanceManager(
+            indexFile = File(root, "offline/index.json"),
+            outputRootProvider = { UniFile.fromFile(File(root, "ehviewer_enhanced").apply { mkdirs() }) },
+            serviceStarter = null,
+        )
+        val info = DownloadInfo(50606L).apply { title = "K64DirectFile"; total = 7 }
+        val rec = manager.enqueueBatch(
+            infos = listOf(info),
+            scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            staticModelId = "animevideo_v3",
+            animatedModelId = "animejanai_ultracompact",
+        ).single()
+        val outputDir = manager.resolveOrCreateOutputDir(rec)!!
+        val outUriStr = outputDir.uri.toString()
+        val outDir = File(outputDir.uri.path!!)
+        manager.updateRecord(rec.gid, status = OfflineEnhanceStatus.RUNNING, outputDirUri = outUriStr)
+
+        val w = 320; val h = 320
+        val pxA0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, (x * 3 + 20) and 0xFF, (y * 5 + 30) and 0xFF, 150)
+        }
+        val pxB0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 220 - (x % 120), 40 + (y % 90), 200)
+        }
+        val pxC0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 30 + (x % 80), 210 - (y % 100), 60)
+        }
+        val pxD0 = IntArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            Color.argb(255, 190 - (y % 110), 180 - (x % 90), 40 + ((x + y) % 100))
+        }
+        val pxA1 = pxA0.clone().also { paintRect(it, w, 120, 120, 16, 16, Color.rgb(245, 20, 40)) }
+        // A0, B0, C0, D0 (evicts A0 & B0 from 2-slot RAM)
+        // -> A1 (historical IncrementalDiff on A0)
+        // -> B0_dup (historical ExactDuplicate on B0 with encodedBytes=null -> promotes B0 to slots[1])
+        // -> B0_dup2 (in-RAM ExactDuplicate hitting promoted slots[1] -> MUST NOT deadlock!)
+        val pages = listOf(
+            encodePng(w, h, pxA0),
+            encodePng(w, h, pxB0),
+            encodePng(w, h, pxC0),
+            encodePng(w, h, pxD0),
+            encodePng(w, h, pxA1),
+            encodePng(w, h, pxB0),
+            encodePng(w, h, pxB0),
+        )
+        val stats = OfflineTurboPipeline.execute(
+            manager = manager,
+            record = manager.getRecord(rec.gid)!!,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = pages.size,
+            pageNameAt = { idx -> String.format("%04d.png", idx + 1) },
+            pageBytesAt = { idx -> pages[idx] },
+            tileGeometryHook = { _, scale -> TileGeometry(128, 8, 8 * scale, scale) },
+            staticUpscaleHook = { src, dst, plan, modelId, scale, _ ->
+                val tiles = deterministicNearest2xWithPlan(src, dst, plan)
+                UpscaleOutcome.Success(dst, EnhanceBackend.ORT_CPU, 1L, tiles, modelId, scale)
+            },
+            staticImageFileEncodeHook = { bmp, outFile, _, _ ->
+                outFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                "png"
+            },
+            groupCommitMaxPages = 1,
+        )
+
+        assertEquals(7, stats.enhancedPages)
+        assertEquals(2, stats.diskRecallHits)
+        assertEquals(1, stats.cgDiffHits)
+        assertEquals(2, stats.duplicateHits)
+        assertTrue(File(outDir, "00000006.png").readBytes().contentEquals(File(outDir, "00000002.png").readBytes()))
+        assertTrue(File(outDir, "00000007.png").readBytes().contentEquals(File(outDir, "00000002.png").readBytes()))
+    }
+
+    @Test
+    fun stage1ParallelDecodePauseCleansUpAllOwnedSourceTempFiles() {
+        val root = tempFolder.newFolder("turbo_stage1_pause_cleanup")
+        val tempStageDir = File(root, "staged").apply { mkdirs() }
+        val manager = OfflineEnhanceManager(
+            indexFile = File(root, "offline/index.json"),
+            outputRootProvider = { UniFile.fromFile(File(root, "ehviewer_enhanced").apply { mkdirs() }) },
+            serviceStarter = null,
+        )
+        val info = DownloadInfo(50707L).apply { title = "PauseCleanup"; total = 12 }
+        val rec = manager.enqueueBatch(
+            infos = listOf(info),
+            scaleMode = EnhanceConfig.SCALE_MODE_2X,
+            staticModelId = "animevideo_v3",
+            animatedModelId = "animejanai_ultracompact",
+        ).single()
+        val outputDir = manager.resolveOrCreateOutputDir(rec)!!
+        val outUriStr = outputDir.uri.toString()
+        manager.updateRecord(rec.gid, status = OfflineEnhanceStatus.RUNNING, outputDirUri = outUriStr)
+
+        val px = IntArray(48 * 48) { idx -> Color.argb(255, (idx * 5) and 0xFF, 100, 180) }
+        val pngBytes = encodePng(48, 48, px)
+        val createdTempFiles = Collections.synchronizedList(mutableListOf<File>())
+        val upscaleCount = AtomicInteger(0)
+
+        OfflineTurboPipeline.execute(
+            manager = manager,
+            record = manager.getRecord(rec.gid)!!,
+            outputDir = outputDir,
+            outUriStr = outUriStr,
+            total = 12,
+            pageNameAt = { idx -> String.format("%04d.png", idx + 1) },
+            pageBytesAt = { pngBytes },
+            pageInputAt = { idx ->
+                val f = File(tempStageDir, "owned_stage_$idx.png")
+                f.writeBytes(pngBytes)
+                createdTempFiles.add(f)
+                OfflineTurboPipeline.PrefetchedPageInput.OnDisk(
+                    OfflineTurboPipeline.PrefetchedSourceFile(f, deleteOnDone = true),
+                )
+            },
+            tileGeometryHook = { _, scale -> TileGeometry(256, 16, 16 * scale, scale) },
+            staticUpscaleHook = { src, dst, plan, modelId, scale, _ ->
+                val n = upscaleCount.incrementAndGet()
+                if (n == 2) {
+                    // Trigger pause while Stage 1 decode workers have queued/in-flight tasks
+                    manager.pauseTask(rec.gid)
+                }
+                Thread.sleep(15L)
+                val tiles = deterministicNearest2xWithPlan(src, dst, plan)
+                UpscaleOutcome.Success(dst, EnhanceBackend.ORT_CPU, 1L, tiles, modelId, scale)
+            },
+            staticImageFileEncodeHook = { bmp, outFile, _, _ ->
+                outFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                "png"
+            },
+            groupCommitMaxPages = 1,
+        )
+
+        val leaked = createdTempFiles.filter { it.exists() }
+        assertTrue("Expected zero leaked owned Stage 1 temp files on pause, found: $leaked", leaked.isEmpty())
     }
 
     private fun expectedNearest2x(srcPx: IntArray, w: Int, h: Int): IntArray {

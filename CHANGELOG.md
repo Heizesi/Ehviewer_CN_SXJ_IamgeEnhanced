@@ -6,6 +6,33 @@
 
 ---
 
+## [v2.0.2.10-enhance.15] - 2026-12-11
+
+> `versionCode: 126` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.15)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.14` 覆盖升级）
+
+### Wave 5 离线无损极速编码格式（`.ehimg` RGB24/Luma8 + Planar Sub-Up + LZ4）与三线程并行解码重构
+- **L2 缓存分条无损本地缓存格式 `.ehimg`（`sr_ehimg.cpp` + BSD-2-Clause `lz4 v1.10.0` + `NativeEhimgBridge.kt`）**：
+  - 采用 32 字节 `EHIMG1\0\0` 定长头 + `64` 行 L2 缓存友好条带 + 不可压缩条带 `0x80000000` 零开销回退原始负载。
+  - ARM64 NEON 单遍打包与解包：黑白不透明自动选用 `Luma8`（`1 B/px`），彩色不透明自动选用 **`RGB24`（`3 B/px`，无色度子采样、100% 数学无损、零红蓝细线溢色）**，透明图选用 `RGBA32`（`4 B/px`）；`Luma8` / `RGB24` 启用 `kFlagPlanarSubUp`（`vld4q_u8 → vsubq_u8 → vst1q_u8` 平面化垂直差分 + `LZ4_compress_fast(..., accel=8)`），兼顾 100% 逐像素无损与约 14–19% 体积压缩。
+  - `OfflineFastImageEncoder` 默认切换至 `FAST_EHIMG_LZ4`，本地目录通过 `StaticImageFileEncodeHook` C++ 零 Java 堆直写临时文件并原子重命名，消除 `ByteArrayOutputStream` 堆分配与二次拷贝。
+- **Stage 1 三线程保序并行解码 + 单遍 NEON 融合探测（`sr_tile.cpp` + `OfflineTurboPipeline.kt`）**：
+  - 新增无除法 ARM64 NEON `nativeProbeSourceBitmap`，将不透明检测、黑白检测、`dHash` 感知签名与 `4×4` 粗粒度亮度 4 遍全图扫描融合为单遍（SM8750 实测 `6.04 ms → 0.91 ms`，提速 **`6.64×`**，四项结果 100% 逐位一致），并透传 `knownMonochrome` 免去输出图二次扫描。
+  - Stage 1 升级为 `3` 线程有界保序并发解码（附无锁原子状态机 `PendingDecodeTask`，确保暂停/取消时零临时文件与 Bitmap 泄漏），并将 `MAX_IN_FLIGHT_ENCODE_BYTES` 提升至 `160 MiB`、`OUTPUT_POOL_MAX_BYTES` 提升至 `144 MiB`，释放 8.16 MP 全 4 编码线程满并发。
+  - 修复 `OfflineStaticAnchorCache` 在 `.ehimg`/本地直写路径下的 `K=64` 历史锚点召回 `OneShotValue` 未完成潜在死锁、历史 `ExactDuplicate` 回退及 `slots[0] == null` 超预算驱逐边界。
+- **阅读器 `mmap` 零拷贝直读与无感 PNG 导出（`DirGalleryProvider.java` + `Image.kt`）**：
+  - `SUPPORT_LOCAL_READER_EXTENSIONS` 新增 `.ehimg`，阅读器自动嗅探 `EHIMG1\0\0` 后经 `mmap` + NEON 直接解压进 `ARGB_8888 Bitmap` 走 `TILE_FULL` 单次 `glTexImage2D` 渲染；用户触发保存/分享图片时 `DirGalleryProvider.save()` 自动无损转码导出标准 `.png`（实测 `pngDiffPx = 0`）。
+
+### 验证结果
+- **骁龙 8 Elite（`HONOR PTP-AN70 / SM8750`，`direct_qnn_ion`，真实未见漫画/动漫图集 `dup=0, cg=0, fb=0`）真机实测**：
+  - 单核 `2400×3400`（8.16 MP）编解码与无损核验：`Luma8` 编码 **`7.94 ms`** / `mmap` 解码 **`5.72 ms`**（`3.21 MiB`，较 JPEG 编码快 `4.07×`、解码快 `3.06×`）；`RGB24` 编码 **`20.13 ms`** / `mmap` 解码 **`11.70 ms`**（`8.37 MiB`，较 JPEG 编码快 `1.54×`、解码快 `1.33×`）；`LUMA8 / RGB24 / RGBA32` 及 `.ehimg → .png` 导出全部实测 **`diffPx = 0 / maxDiff = 0`**（100% 数学无损）。
+  - 端到端离线批处理（`EhSR Turbo v4`）：
+    - **24 页黑白漫 `1200×1700 → 2400×3400`（8.16 MP）**：总耗时 **`397 ms`**（**`16.5 ms/p`, `60.45 p/s`**，NPU 占比 **`85.1%`**，较 Wave 4 `1,692 ms` 再提速 **`4.26×`**，均重 `4.05 MiB/p`）
+    - **24 页全彩图 `1200×1700 → 2400×3400`（8.16 MP）**：总耗时 **`477 ms`**（**`19.9 ms/p`, `50.31 p/s`**，NPU 占比 **`82.8%`**，较 Wave 4 `1,903 ms` 再提速 **`3.99×`**，均重 `12.73 MiB/p`）
+    - **12 页黑白漫 `480×704 → 1920×2816`（4×）**：总耗时 **`93 ms`**（**`7.8 ms/p`, `129.03 p/s`**，较 Wave 4 再提速 **`2.58×`**）
+    - **12 页全彩图 `480×704 → 1920×2816`（4×）**：总耗时 **`150 ms`**（**`12.5 ms/p`, `80.00 p/s`**，较 Wave 4 再提速 **`2.47×`**）
+    - **24 页全彩图（`AnimeVideo v3 2×`）**：总耗时 **`4,595 ms`**（NPU 饱和度 **`97.6%`**，编码 CPU 耗时降 `23%`）
+  - 全套 `93 / 93` 增强与离线流水线 JVM 单测通过；签名 Release APK 全部 AArch64 `.so` 通过 `0x4000`（16KB）页对齐与签名校验。
+
 ## [v2.0.2.10-enhance.14] - 2026-12-10
 
 > `versionCode: 125` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.14)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.13` 覆盖升级）

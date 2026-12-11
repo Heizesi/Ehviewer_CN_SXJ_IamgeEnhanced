@@ -587,7 +587,7 @@ internal class OfflineStaticAnchorCache(
                             rfMargin = tileGeo.overlapIn,
                         )
                         if (diff.isIdentical && exactBitmapsEqual(srcBitmap, loaded.srcBitmap) &&
-                            loaded.encodedBytes != null && loaded.encodedBytes.isNotEmpty()
+                            ((loaded.encodedBytes != null && loaded.encodedBytes.isNotEmpty()) || entry.pageIdx >= 0)
                         ) {
                             val promoted = promoteLoadedToRecentSlot(entry, loaded)
                             if (promoted != null) {
@@ -744,8 +744,16 @@ internal class OfflineStaticAnchorCache(
         val bytesNeeded = BoundedBitmapPool.bitmapByteSize(srcBmp) + BoundedBitmapPool.bitmapByteSize(outBmp)
         if (bytesNeeded > maxSingleSlotBytes || bytesNeeded > maxTotalBytes) return null
         val fut = OneShotValue<EncodedStaticImage>()
-        if (loaded.encodedBytes != null && loaded.encodedBytes.isNotEmpty()) {
-            fut.complete(EncodedStaticImage(loaded.encodedBytes, loaded.extension))
+        when {
+            loaded.encodedBytes != null && loaded.encodedBytes.isNotEmpty() -> {
+                fut.complete(EncodedStaticImage(loaded.encodedBytes, loaded.extension, sourcePageIdx = entry.pageIdx))
+            }
+            entry.pageIdx >= 0 -> {
+                fut.complete(EncodedStaticImage(ByteArray(0), loaded.extension, sourcePageIdx = entry.pageIdx))
+            }
+            else -> {
+                fut.complete(null)
+            }
         }
         val s0 = slots[0]
         if (s0 != null && s0.byteFootprint + bytesNeeded > maxTotalBytes) {
@@ -810,7 +818,20 @@ internal class OfflineStaticAnchorCache(
             clearSlots()
         }
         val targetIdx = when {
-            slots[0] == null -> 0
+            slots[0] == null -> {
+                val s1 = slots[1]
+                if (s1 != null && (
+                        s1.byteFootprint + neededBytes > maxTotalBytes ||
+                            s1.width != srcBitmap.width ||
+                            s1.height != srcBitmap.height ||
+                            s1.scale != scale
+                        )
+                ) {
+                    s1.close()
+                    slots[1] = null
+                }
+                0
+            }
             lookup is LookupOutcome.IncrementalDiff -> {
                 if (slots[0]!!.byteFootprint + neededBytes <= maxTotalBytes) 1 else 0
             }
@@ -1113,11 +1134,11 @@ internal class OfflineStaticAnchorCache(
  */
 internal object OfflineTurboPipeline {
 
-    const val PREFETCH_QUEUE_CAPACITY = 2
+    const val PREFETCH_QUEUE_CAPACITY = 3
     const val MAX_IN_FLIGHT_ENCODES = 4
-    const val MAX_IN_FLIGHT_ENCODE_BYTES = 128L * 1024L * 1024L
-    const val OUTPUT_POOL_MAX_BYTES = 96L * 1024L * 1024L
-    const val SOURCE_POOL_MAX_BYTES = 32L * 1024L * 1024L
+    const val MAX_IN_FLIGHT_ENCODE_BYTES = 160L * 1024L * 1024L
+    const val OUTPUT_POOL_MAX_BYTES = 144L * 1024L * 1024L
+    const val SOURCE_POOL_MAX_BYTES = 48L * 1024L * 1024L
     const val GROUP_COMMIT_MAX_PAGES = 8
     const val GROUP_COMMIT_MAX_INTERVAL_MS = 1_500L
     const val NOTIFICATION_MIN_INTERVAL_MS = 250L
@@ -1134,6 +1155,14 @@ internal object OfflineTurboPipeline {
         return (cpus / 2).coerceIn(2, 4)
     }
 
+    private fun resolveDecodeWorkerThreads(): Int {
+        val cpus = try {
+            Runtime.getRuntime().availableProcessors()
+        } catch (_: Throwable) {
+            4
+        }
+        return (cpus / 2).coerceIn(2, 3)
+    }
     private fun applyAdaptiveThreadPriority(readerActive: Boolean) {
         val desired = if (readerActive) {
             Process.THREAD_PRIORITY_BACKGROUND
@@ -1207,9 +1236,17 @@ internal object OfflineTurboPipeline {
     }
 
     internal fun interface StaticImageEncodeHook {
-        fun encode(bitmap: Bitmap, knownOpaque: Boolean): EncodedStaticImage?
+        fun encode(bitmap: Bitmap, knownOpaque: Boolean, knownMonochrome: Boolean): EncodedStaticImage?
     }
 
+    internal fun interface StaticImageFileEncodeHook {
+        fun encodeToFile(
+            bitmap: Bitmap,
+            outFile: File,
+            knownOpaque: Boolean,
+            knownMonochrome: Boolean,
+        ): String?
+    }
     internal data class PipelineStats(
         val enhancedPages: Int,
         val duplicateHits: Int,
@@ -1233,9 +1270,11 @@ internal object OfflineTurboPipeline {
             val srcBitmap: Bitmap,
             val targetScale: Int,
             val knownOpaque: Boolean = false,
+            val knownMonochrome: Boolean = false,
             val signature: Long = 0L,
             val coarseLuma4x4: ByteArray? = null,
         ) : PrefetchedItem
+
         data class AnimatedEnhance(
             val idx: Int,
             val rawName: String,
@@ -1381,12 +1420,21 @@ internal object OfflineTurboPipeline {
                         enhanceManager.createTempAnimatedOutputFile("eh_off_anim_${record.gid}_${pageIdx}_")
                     }
                 },
-                staticImageEncodeHook = { bmp, knownOpaque ->
+                staticImageEncodeHook = { bmp, knownOpaque, knownMonochrome ->
                     val localDir = OfflineEnhanceService.resolveLocalFileOrNull(outputDir)
                     OfflineFastImageEncoder.encode(
                         bitmap = bmp,
                         knownOpaque = knownOpaque,
                         tempDirForHeif = localDir,
+                        knownMonochrome = knownMonochrome,
+                    )
+                },
+                staticImageFileEncodeHook = { bmp, outFile, knownOpaque, knownMonochrome ->
+                    OfflineFastImageEncoder.encodeToFileDirect(
+                        bitmap = bmp,
+                        outFile = outFile,
+                        knownOpaque = knownOpaque,
+                        knownMonochrome = knownMonochrome,
                     )
                 },
                 trimCallbackRegistrar = { callback ->
@@ -1424,6 +1472,7 @@ internal object OfflineTurboPipeline {
             StaticWebpFastEncoder.encode(bmp, q)
         },
         staticImageEncodeHook: StaticImageEncodeHook? = null,
+        staticImageFileEncodeHook: StaticImageFileEncodeHook? = null,
         groupCommitMaxPages: Int = GROUP_COMMIT_MAX_PAGES,
         groupCommitMaxIntervalMs: Long = GROUP_COMMIT_MAX_INTERVAL_MS,
         notificationMinIntervalMs: Long = NOTIFICATION_MIN_INTERVAL_MS,
@@ -1493,8 +1542,8 @@ internal object OfflineTurboPipeline {
         ).normalized()
         val normStaticFamily = normalizeModelFamily(record.staticModelId)
 
-        val sourcePool = BoundedBitmapPool(maxBytes = SOURCE_POOL_MAX_BYTES, maxEntries = 3)
-        val outputPool = BoundedBitmapPool(maxBytes = OUTPUT_POOL_MAX_BYTES, maxEntries = 4)
+        val sourcePool = BoundedBitmapPool(maxBytes = SOURCE_POOL_MAX_BYTES, maxEntries = 6)
+        val outputPool = BoundedBitmapPool(maxBytes = OUTPUT_POOL_MAX_BYTES, maxEntries = 5)
         val anchorCache = OfflineStaticAnchorCache()
         val anchorTrimRequested = AtomicBoolean(false)
         val unregisterTrimmer = trimCallbackRegistrar?.invoke {
@@ -1558,26 +1607,47 @@ internal object OfflineTurboPipeline {
                 null
             } ?: return@HistoricalPageLoader null
 
-            val encodedBytes: ByteArray? = try {
-                outUniFile.openInputStream().use { it.readBytes() }
-            } catch (_: Throwable) {
-                null
-            }
-            val outBmp: Bitmap? = if (encodedBytes != null && encodedBytes.isNotEmpty()) {
+            val localOutFile = OfflineEnhanceService.resolveLocalFileOrNull(outUniFile)
+            val isEhimg = outExt.equals(com.hippo.ehviewer.enhance.NativeEhimgBridge.EXTENSION, ignoreCase = true)
+            val encodedBytes: ByteArray? = if (localOutFile == null) {
                 try {
-                    val opts = BitmapFactory.Options().apply {
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                        inMutable = true
-                        inScaled = false
-                    }
-                    BitmapFactory.decodeByteArray(encodedBytes, 0, encodedBytes.size, opts)
+                    outUniFile.openInputStream().use { it.readBytes() }
                 } catch (_: Throwable) {
                     null
                 }
             } else {
                 null
             }
-            if (outBmp == null && encodedBytes == null) {
+            val outBmp: Bitmap? = when {
+                isEhimg && localOutFile != null -> com.hippo.ehviewer.enhance.NativeEhimgBridge.decodeFile(localOutFile)
+                isEhimg && encodedBytes != null -> com.hippo.ehviewer.enhance.NativeEhimgBridge.decodeBytes(encodedBytes)
+                localOutFile != null -> {
+                    try {
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                            inMutable = true
+                            inScaled = false
+                        }
+                        BitmapFactory.decodeFile(localOutFile.absolutePath, opts)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                encodedBytes != null && encodedBytes.isNotEmpty() -> {
+                    try {
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                            inMutable = true
+                            inScaled = false
+                        }
+                        BitmapFactory.decodeByteArray(encodedBytes, 0, encodedBytes.size, opts)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+                else -> null
+            }
+            if (outBmp == null) {
                 srcBmp.recycle()
                 return@HistoricalPageLoader null
             }
@@ -1630,6 +1700,126 @@ internal object OfflineTurboPipeline {
                     return true
                 }
 
+                val decWorkers = resolveDecodeWorkerThreads()
+                val decSeq = AtomicInteger(0)
+                val decodeExecutor: ExecutorService = Executors.newFixedThreadPool(decWorkers) { r ->
+                    Thread(
+                        {
+                            applyAdaptiveThreadPriority(isReaderActive())
+                            r.run()
+                        },
+                        "EhOfflineDec-${decSeq.incrementAndGet()}",
+                    ).apply { isDaemon = true }
+                }
+                fun releasePrefetchedItem(item: PrefetchedItem?) {
+                    if (item == null) return
+                    if (item is PrefetchedItem.StaticEnhance) {
+                        sourcePool.release(item.srcBitmap)
+                    }
+                    cleanupPrefetchedItemSource(item)
+                }
+
+                // State machine per queued decode task: 0=QUEUED, 1=RUNNING, 2=READY, 3=CANCELLED, 4=CONSUMED
+                class PendingDecodeTask(val pageInput: PrefetchedPageInput?) {
+                    val state = AtomicInteger(0)
+                    val resultSlot = AtomicReference<PrefetchedItem?>(null)
+                    lateinit var future: Future<Unit>
+                }
+
+                val maxPendingDecodes = (decWorkers + 1).coerceAtLeast(3)
+                val pendingDecodes = ArrayDeque<PendingDecodeTask>()
+                fun decodeSinglePage(idx: Int, rawName: String, pageInput: PrefetchedPageInput?): PrefetchedItem? {
+                    if (isCancelledOrPaused()) {
+                        if (pageInput is PrefetchedPageInput.OnDisk) pageInput.sourceFile.cleanupIfOwned()
+                        return null
+                    }
+                    return when (pageInput) {
+                        is PrefetchedPageInput.OnDisk -> {
+                            val srcFileObj = pageInput.sourceFile
+                            val probe = AnimatedImageDetector.inspectAnimatedFile(srcFileObj.file)
+                            if (probe != null && probe.animatedGifOrWebp) {
+                                PrefetchedItem.AnimatedEnhance(idx, rawName, null, srcFileObj)
+                            } else {
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeFile(srcFileObj.file.absolutePath, bounds)
+                                val decision = ImageSizeGuard.evaluate(
+                                    config = offlineStaticCfg,
+                                    width = bounds.outWidth,
+                                    height = bounds.outHeight,
+                                    animated = false,
+                                    wasDownsampled = false,
+                                    maxCacheBytes = 0L,
+                                )
+                                if (decision.allowed && bounds.outWidth > 0 && bounds.outHeight > 0) {
+                                    val decoded = decodeArgb8888FromFileWithPool(
+                                        srcFile = srcFileObj.file,
+                                        width = bounds.outWidth,
+                                        height = bounds.outHeight,
+                                        sourcePool = sourcePool,
+                                    )
+                                    if (decoded != null) {
+                                        val fused = com.hippo.ehviewer.enhance.NativeTileBridge.probeSourceBitmap(decoded, 4)
+                                        val opaque = fused?.opaque ?: com.hippo.ehviewer.enhance.NativeAnimBridge.isBitmapOpaque(decoded)
+                                        val mono = fused?.monochrome ?: false
+                                        val sig = fused?.signature ?: TemporalFrameAnalyzer.computeSignature(decoded)
+                                        val coarse = fused?.coarseLuma4x4 ?: OfflineStaticAnchorCache.computeCoarse4x4Luma(decoded)
+                                        PrefetchedItem.StaticEnhance(
+                                            idx = idx,
+                                            rawName = rawName,
+                                            rawBytes = null,
+                                            srcFile = srcFileObj,
+                                            srcBitmap = decoded,
+                                            targetScale = decision.resolvedScale,
+                                            knownOpaque = opaque,
+                                            knownMonochrome = mono,
+                                            signature = sig,
+                                            coarseLuma4x4 = coarse,
+                                        )
+                                    } else {
+                                        PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
+                                    }
+                                } else {
+                                    PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
+                                }
+                            }
+                        }
+                        is PrefetchedPageInput.InMemory -> {
+                            buildItemFromBytes(idx, rawName, pageInput.bytes, offlineStaticCfg, sourcePool)
+                        }
+                        null -> {
+                            val rawBytes = try {
+                                pageBytesAt(idx)
+                            } catch (t: Throwable) {
+                                EnhanceLog.w("Failed reading page $idx of gid=${record.gid}", t)
+                                null
+                            }
+                            if (rawBytes == null || rawBytes.isEmpty()) {
+                                null
+                            } else {
+                                buildItemFromBytes(idx, rawName, rawBytes, offlineStaticCfg, sourcePool)
+                            }
+                        }
+                    }
+                }
+
+                fun emitDecodedItem(builtItem: PrefetchedItem?): Boolean {
+                    if (builtItem == null) return true
+                    if (builtItem is PrefetchedItem.AnimatedEnhance && builtItem.idx > 0 && staticSinceLastAnimFlush > 0 && deferredAnims.size < 4) {
+                        deferredAnims.addLast(builtItem)
+                        return true
+                    }
+                    if (builtItem is PrefetchedItem.StaticEnhance) {
+                        staticSinceLastAnimFlush++
+                    }
+                    if (!offerPrefetchedItem(builtItem)) {
+                        return false
+                    }
+                    if (deferredAnims.isNotEmpty() && staticSinceLastAnimFlush >= DEFERRED_ANIM_WINDOW) {
+                        if (!flushDeferredAnims()) return false
+                    }
+                    return true
+                }
+
                 try {
                     for (idx in 0 until total) {
                         if (isCancelledOrPaused()) break
@@ -1653,93 +1843,58 @@ internal object OfflineTurboPipeline {
                             else -> null
                         }
 
-                        val builtItem: PrefetchedItem? = when (pageInput) {
-                            is PrefetchedPageInput.OnDisk -> {
-                                val srcFileObj = pageInput.sourceFile
-                                val probe = AnimatedImageDetector.inspectAnimatedFile(srcFileObj.file)
-                                if (probe != null && probe.animatedGifOrWebp) {
-                                    PrefetchedItem.AnimatedEnhance(
-                                        idx = idx,
-                                        rawName = rawName,
-                                        rawBytes = null,
-                                        srcFile = srcFileObj,
-                                    )
-                                } else {
-                                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                    BitmapFactory.decodeFile(srcFileObj.file.absolutePath, bounds)
-                                    val decision = ImageSizeGuard.evaluate(
-                                        config = offlineStaticCfg,
-                                        width = bounds.outWidth,
-                                        height = bounds.outHeight,
-                                        animated = false,
-                                        wasDownsampled = false,
-                                        maxCacheBytes = 0L,
-                                    )
-                                    if (decision.allowed && bounds.outWidth > 0 && bounds.outHeight > 0) {
-                                        val decoded = decodeArgb8888FromFileWithPool(
-                                            srcFile = srcFileObj.file,
-                                            width = bounds.outWidth,
-                                            height = bounds.outHeight,
-                                            sourcePool = sourcePool,
-                                        )
-                                        if (decoded != null) {
-                                            val opaque = com.hippo.ehviewer.enhance.NativeAnimBridge.isBitmapOpaque(decoded)
-                                            val sig = TemporalFrameAnalyzer.computeSignature(decoded)
-                                            val coarse = OfflineStaticAnchorCache.computeCoarse4x4Luma(decoded)
-                                            PrefetchedItem.StaticEnhance(
-                                                idx = idx,
-                                                rawName = rawName,
-                                                rawBytes = null,
-                                                srcFile = srcFileObj,
-                                                srcBitmap = decoded,
-                                                targetScale = decision.resolvedScale,
-                                                knownOpaque = opaque,
-                                                signature = sig,
-                                                coarseLuma4x4 = coarse,
-                                            )
-                                        } else {
-                                            PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
-                                        }
+                        val task = PendingDecodeTask(pageInput)
+                        task.future = decodeExecutor.submit(
+                            Callable {
+                                if (!task.state.compareAndSet(0, 1)) {
+                                    return@Callable Unit
+                                }
+                                var built: PrefetchedItem? = null
+                                try {
+                                    built = decodeSinglePage(idx, rawName, pageInput)
+                                    task.resultSlot.set(built)
+                                    if (task.state.compareAndSet(1, 2)) {
+                                        built = null
                                     } else {
-                                        PrefetchedItem.FallbackOriginal(idx, rawName, null, srcFileObj)
+                                        val owned = task.resultSlot.getAndSet(null)
+                                        releasePrefetchedItem(owned)
+                                        if (owned == null && built == null && pageInput is PrefetchedPageInput.OnDisk) {
+                                            pageInput.sourceFile.cleanupIfOwned()
+                                        }
+                                        built = null
+                                    }
+                                } catch (t: Throwable) {
+                                    task.state.set(3)
+                                    if (built != null) {
+                                        releasePrefetchedItem(built)
+                                        built = null
+                                    } else if (pageInput is PrefetchedPageInput.OnDisk) {
+                                        pageInput.sourceFile.cleanupIfOwned()
+                                    }
+                                    throw t
+                                } finally {
+                                    if (built != null) {
+                                        releasePrefetchedItem(built)
                                     }
                                 }
-                            }
-                            is PrefetchedPageInput.InMemory -> {
-                                buildItemFromBytes(idx, rawName, pageInput.bytes, offlineStaticCfg, sourcePool)
-                            }
-                            null -> {
-                                val rawBytes = try {
-                                    pageBytesAt(idx)
-                                } catch (t: Throwable) {
-                                    EnhanceLog.w("Failed reading page $idx of gid=${record.gid}", t)
-                                    null
-                                }
-                                if (rawBytes == null || rawBytes.isEmpty()) {
-                                    null
-                                } else {
-                                    buildItemFromBytes(idx, rawName, rawBytes, offlineStaticCfg, sourcePool)
-                                }
-                            }
+                                Unit
+                            },
+                        )
+                        pendingDecodes.addLast(task)
+                        if (pendingDecodes.size >= maxPendingDecodes) {
+                            val oldest = pendingDecodes.first()
+                            oldest.future.get()
+                            pendingDecodes.removeFirst()
+                            val nextItem = if (oldest.state.compareAndSet(2, 4)) oldest.resultSlot.getAndSet(null) else null
+                            if (!emitDecodedItem(nextItem)) break
                         }
-
-                        if (builtItem == null) continue
-
-                        // Keep page 0 immediate for instant reader entry; defer mid-gallery interleaved
-                        // animations up to DEFERRED_ANIM_WINDOW static pages so static caches stay warm.
-                        if (builtItem is PrefetchedItem.AnimatedEnhance && idx > 0 && staticSinceLastAnimFlush > 0 && deferredAnims.size < 4) {
-                            deferredAnims.addLast(builtItem)
-                            continue
-                        }
-                        if (builtItem is PrefetchedItem.StaticEnhance) {
-                            staticSinceLastAnimFlush++
-                        }
-                        if (!offerPrefetchedItem(builtItem)) {
-                            break
-                        }
-                        if (deferredAnims.isNotEmpty() && staticSinceLastAnimFlush >= DEFERRED_ANIM_WINDOW) {
-                            if (!flushDeferredAnims()) break
-                        }
+                    }
+                    while (!isCancelledOrPaused() && pendingDecodes.isNotEmpty()) {
+                        val oldest = pendingDecodes.first()
+                        oldest.future.get()
+                        pendingDecodes.removeFirst()
+                        val nextItem = if (oldest.state.compareAndSet(2, 4)) oldest.resultSlot.getAndSet(null) else null
+                        if (!emitDecodedItem(nextItem)) break
                     }
                     if (!isCancelledOrPaused() && deferredAnims.isNotEmpty()) {
                         flushDeferredAnims()
@@ -1753,6 +1908,39 @@ internal object OfflineTurboPipeline {
                     fatalError.compareAndSet(null, t)
                     abortSignal.set(true)
                 } finally {
+                    while (pendingDecodes.isNotEmpty()) {
+                        val task = pendingDecodes.removeFirst()
+                        while (true) {
+                            when (task.state.get()) {
+                                0 -> {
+                                    if (task.state.compareAndSet(0, 3)) {
+                                        task.future.cancel(false)
+                                        (task.pageInput as? PrefetchedPageInput.OnDisk)?.sourceFile?.cleanupIfOwned()
+                                        break
+                                    }
+                                }
+                                1 -> {
+                                    if (task.state.compareAndSet(1, 3)) {
+                                        task.future.cancel(true)
+                                        break
+                                    }
+                                }
+                                2 -> {
+                                    if (task.state.compareAndSet(2, 4)) {
+                                        releasePrefetchedItem(task.resultSlot.getAndSet(null))
+                                        break
+                                    }
+                                }
+                                else -> break
+                            }
+                        }
+                    }
+                    decodeExecutor.shutdownNow()
+                    try {
+                        decodeExecutor.awaitTermination(2_000L, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
                     while (deferredAnims.isNotEmpty()) {
                         cleanupPrefetchedItemSource(deferredAnims.removeFirst())
                     }
@@ -2022,11 +2210,27 @@ internal object OfflineTurboPipeline {
                                                 return@Callable EncodedArtifact.Cancelled
                                             }
                                             val reused = lookup.encodeResult.await()
-                                            if (reused != null && reused.bytes.isNotEmpty()) {
+                                            val reusedBytes: ByteArray? = when {
+                                                reused == null -> null
+                                                reused.bytes.isNotEmpty() -> reused.bytes
+                                                reused.sourcePageIdx >= 0 -> {
+                                                    val committed = committedFilesByIdx[reused.sourcePageIdx]
+                                                        ?: commitSignalsByIdx[reused.sourcePageIdx]?.await(5_000L)
+                                                    committed?.first?.let { uf ->
+                                                        try {
+                                                            uf.openInputStream().use { it.readBytes() }
+                                                        } catch (_: Throwable) {
+                                                            null
+                                                        }
+                                                    }
+                                                }
+                                                else -> null
+                                            }
+                                            if (reused != null && reusedBytes != null && reusedBytes.isNotEmpty()) {
                                                 srcFileRef?.cleanupIfOwned()
                                                 EncodedArtifact.Enhanced(
                                                     idx = item.idx,
-                                                    webpBytes = reused.bytes,
+                                                    webpBytes = reusedBytes,
                                                     modelId = lookup.modelId,
                                                     scale = lookup.scale,
                                                     thumbBytes = thumbSnap,
@@ -2152,6 +2356,8 @@ internal object OfflineTurboPipeline {
                                         val rawNameRef = item.rawName
                                         val pageIdx = item.idx
                                         val knownOpaque = item.knownOpaque
+                                        val knownMono = item.knownMonochrome
+                                        val localOutDirForDirect = OfflineEnhanceService.resolveLocalFileOrNull(outputDir)
                                         val fut = encodeExecutor.submit(
                                             Callable {
                                                 applyAdaptiveThreadPriority(isReaderActive())
@@ -2162,9 +2368,57 @@ internal object OfflineTurboPipeline {
                                                         return@Callable EncodedArtifact.Cancelled
                                                     }
                                                     val encT0 = monotonicMs()
+                                                    // Zero-Java-heap direct-to-file fast path (Wave 5 EHIMG1-LZ4)
+                                                    var directTempFile: File? = null
+                                                    var directExt: String? = null
+                                                    if (staticImageFileEncodeHook != null &&
+                                                        localOutDirForDirect != null &&
+                                                        (localOutDirForDirect.isDirectory || localOutDirForDirect.mkdirs())
+                                                    ) {
+                                                        val tmp = File(
+                                                            localOutDirForDirect,
+                                                            String.format(Locale.US, ".ehimg_%08d.tmp", pageIdx + 1),
+                                                        )
+                                                        val ext = try {
+                                                            staticImageFileEncodeHook.encodeToFile(
+                                                                dstBmp, tmp, knownOpaque, knownMono,
+                                                            )
+                                                        } catch (_: Throwable) {
+                                                            null
+                                                        }
+                                                        if (ext != null && tmp.isFile && tmp.length() > 0L) {
+                                                            directTempFile = tmp
+                                                            directExt = ext
+                                                        } else {
+                                                            tmp.delete()
+                                                        }
+                                                    }
+
+                                                    if (directTempFile != null && directExt != null) {
+                                                        totalEncodeMs.addAndGet((monotonicMs() - encT0).coerceAtLeast(0L))
+                                                        anchorEncodeFuture?.complete(
+                                                            EncodedStaticImage(ByteArray(0), directExt, sourcePageIdx = pageIdx),
+                                                        )
+                                                        val thumb = if (needThumb) {
+                                                            OfflineEnhanceService.encodeThumbFromBitmap(dstBmp)
+                                                                ?: encodeSourceThumb(rawBytesRef, srcFileRef?.file)
+                                                        } else {
+                                                            null
+                                                        }
+                                                        srcFileRef?.cleanupIfOwned()
+                                                        return@Callable EncodedArtifact.EnhancedFile(
+                                                            idx = pageIdx,
+                                                            tempWebpFile = directTempFile,
+                                                            modelId = outcome.modelId,
+                                                            scale = outcome.scale,
+                                                            thumbBytes = thumb,
+                                                            extension = directExt,
+                                                        )
+                                                    }
+
                                                     val encoded: EncodedStaticImage? = try {
                                                         if (staticImageEncodeHook != null) {
-                                                            staticImageEncodeHook.encode(dstBmp, knownOpaque)
+                                                            staticImageEncodeHook.encode(dstBmp, knownOpaque, knownMono)
                                                         } else {
                                                             webpEncodeHook.encode(
                                                                 dstBmp,
@@ -2557,9 +2811,11 @@ internal object OfflineTurboPipeline {
                 sourcePool = sourcePool,
             )
             if (decoded != null) {
-                val opaque = com.hippo.ehviewer.enhance.NativeAnimBridge.isBitmapOpaque(decoded)
-                val sig = TemporalFrameAnalyzer.computeSignature(decoded)
-                val coarse = OfflineStaticAnchorCache.computeCoarse4x4Luma(decoded)
+                val fused = com.hippo.ehviewer.enhance.NativeTileBridge.probeSourceBitmap(decoded, 4)
+                val opaque = fused?.opaque ?: com.hippo.ehviewer.enhance.NativeAnimBridge.isBitmapOpaque(decoded)
+                val mono = fused?.monochrome ?: false
+                val sig = fused?.signature ?: TemporalFrameAnalyzer.computeSignature(decoded)
+                val coarse = fused?.coarseLuma4x4 ?: OfflineStaticAnchorCache.computeCoarse4x4Luma(decoded)
                 return PrefetchedItem.StaticEnhance(
                     idx = idx,
                     rawName = rawName,
@@ -2568,6 +2824,7 @@ internal object OfflineTurboPipeline {
                     srcBitmap = decoded,
                     targetScale = decision.resolvedScale,
                     knownOpaque = opaque,
+                    knownMonochrome = mono,
                     signature = sig,
                     coarseLuma4x4 = coarse,
                 )

@@ -25,6 +25,7 @@ import com.hippo.ehviewer.enhance.ImageSizeGuard
 import com.hippo.ehviewer.enhance.Mp4AnimPlayer
 import com.hippo.ehviewer.enhance.Mp4VideoCodec
 import com.hippo.ehviewer.enhance.NativeAnimBridge
+import com.hippo.ehviewer.enhance.NativeEhimgBridge
 import com.hippo.ehviewer.enhance.VideoAnimPlayerSession
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -60,6 +61,25 @@ class Image private constructor(
 
     init {
         if (mVideoAnimPlayer == null && mNativeAnimPlayer == null && source != null && !hardware) {
+            try {
+                val magic = ByteArray(8)
+                val readMagic = source.read(magic)
+                source.channel.position(0)
+                if (readMagic == 8 && NativeEhimgBridge.hasMagicHeader(magic)) {
+                    val ehBmp = NativeEhimgBridge.decodeFileStream(source)
+                    if (ehBmp != null) {
+                        mObtainedDrawable = ehBmp.toDrawable(Resources.getSystem())
+                    }
+                }
+            } catch (_: Throwable) {
+                try {
+                    source.channel.position(0)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        if (mVideoAnimPlayer == null && mNativeAnimPlayer == null && mObtainedDrawable == null && source != null && !hardware) {
             try {
                 val probe = AnimatedImageDetector.inspectAnimatedStream(source)
                 if (probe != null && probe.isMp4Video) {

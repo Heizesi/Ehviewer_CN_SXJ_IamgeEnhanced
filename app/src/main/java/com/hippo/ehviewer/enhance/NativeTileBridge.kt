@@ -859,4 +859,40 @@ object NativeTileBridge {
         srcBitmap: Bitmap,
         maxChromaDiff: Int,
     ): Boolean
+
+    data class FusedSourceProbe(
+        val signature: Long,
+        val opaque: Boolean,
+        val monochrome: Boolean,
+        val coarseLuma4x4: ByteArray,
+    )
+
+    @JvmStatic
+    fun probeSourceBitmap(src: Bitmap, maxChromaDiff: Int = 4): FusedSourceProbe? {
+        return try {
+            ensureLoaded()
+            val meta = LongArray(2)
+            val coarse = ByteArray(16)
+            if (nativeProbeSourceBitmap(src, maxChromaDiff, meta, coarse)) {
+                FusedSourceProbe(
+                    signature = meta[0],
+                    opaque = (meta[1] and 1L) != 0L,
+                    monochrome = (meta[1] and 2L) != 0L,
+                    coarseLuma4x4 = coarse,
+                )
+            } else {
+                null
+            }
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        }
+    }
+
+    @JvmStatic
+    external fun nativeProbeSourceBitmap(
+        srcBitmap: Bitmap,
+        maxChromaDiff: Int,
+        outMeta2: LongArray,
+        outCoarse16: ByteArray,
+    ): Boolean
 }

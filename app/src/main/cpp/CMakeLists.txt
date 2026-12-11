@@ -27,12 +27,13 @@ add_library( # Sets the name of the library.
         sr_tile.cpp
         sr_qnn.cpp
         sr_anim.cpp
+        sr_ehimg.cpp
+        lz4/lz4.c
         gif/native-lib.cpp
         gif/dgif_lib.c
         gif/gifalloc.c)
 
-set_source_files_properties(sr_tile.cpp sr_qnn.cpp sr_anim.cpp PROPERTIES COMPILE_OPTIONS "-O3")
-
+set_source_files_properties(sr_tile.cpp sr_qnn.cpp sr_anim.cpp sr_ehimg.cpp lz4/lz4.c PROPERTIES COMPILE_OPTIONS "-O3")
 # Ensure generated binary aligns segments for 16KB page size devices.
 target_link_options(
         ehviewer

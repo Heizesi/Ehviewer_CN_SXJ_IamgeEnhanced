@@ -313,3 +313,44 @@ flowchart LR
   - **24 页全彩图 `1200×1700 → 2400×3400`（8.16 MP）**：总耗时 **`1,903 ms`**（**`79.3 ms/p`, `12.61 p/s`**；总 NPU **`351 ms` = `14.6 ms/p`**）
   - **12 页黑白漫 `480×704 → 1920×2816`（4×, 5.4 MP）**：总耗时 **`240 ms`**（**`20.0 ms/p`, `50.00 p/s`**；总 NPU 仅 **`70 ms` = `5.8 ms/p`**，相对 Wave 2 `cugan_x4` 提速 **`8.4×`**、相对 `a6b_x4` 提速 **`22.7×`**！）
   - **12 页全彩图 `480×704 → 1920×2816`（4×, 5.4 MP）**：总耗时 **`370 ms`**（**`30.8 ms/p`, `32.43 p/s`**；总 NPU 仅 **`80 ms` = `6.7 ms/p`**）
+
+---
+
+## 11. Wave 5 落地实施与 SM8750 真机实测验收（2026-12-10）
+
+### 11.1 瓶颈剖析与三位一体架构改造
+
+Wave 4 将 `EhSR Turbo v4` 8.16 MP 单页 NPU 推理压至 `12.4–14.6 ms` 后，整条离线流水线 82% 以上耗时全部转移至非 NPU 环节：Stage 1 单线程 JPEG 解码 + 4 遍全图扫描、Stage 3 `Bitmap.compress(JPEG)` 编码及两次堆拷贝、`MAX_IN_FLIGHT_ENCODE_BYTES = 128 MiB` 限制 8.16 MP 并发编码至 3 槽。Wave 5 通过三项零损改造彻底打穿瓶颈：
+
+1. **L2 分条无损本地缓存格式 `.ehimg`（`EHIMG1` + Planar Sub-Up + 官方 BSD-2-Clause `LZ4`，`app/src/main/cpp/sr_ehimg.cpp` + `lz4/` + `NativeEhimgBridge.kt`）**：
+   - 32 字节定长头 + `64` 行 L2 缓存友好条带（每条带 `< 500 KiB`，常驻 Oryon L2 缓存）+ 每条带 4 字节小端负载长度（最高位 `0x80000000` 标记不可压缩条带零开销回退原始负载）。
+   - ARM64 NEON 单遍打包与解包：黑白不透明自动选用 `Luma8`（`1 B/px`，`vrhaddq_u8`），彩色不透明自动选用 **`RGB24`（`3 B/px`，零色度子采样、100% 数学无损、零红蓝细线溢色）**，含透明通道选用 `RGBA32`（`4 B/px`）；`Luma8` 与 `RGB24` 启用 `kFlagPlanarSubUp`（`vld4q_u8 -> vsubq_u8 -> vst1q_u8` 平面化 + 垂直差分预测，搭配 `LZ4_compress_fast(..., accel=8)`），较交错 `RGB24` 体积再降 ~14–19% 且保持 100% 逐像素无损。
+   - **C++ 零堆直写文件**：`OfflineTurboPipeline` 在本地目录通过 `StaticImageFileEncodeHook` 调用 `NativeEhimgBridge.encodeBitmapToFile` 直写临时文件 `.ehimg_%08d.tmp` 后原子重命名，彻底消除 `ByteArrayOutputStream` 堆分配与二次拷贝；`ExactDuplicate` 命中时直接复用已提交的 `.ehimg` 文件。
+   - **阅读器零拷贝 `mmap` 解码与无感导出**：`DirGalleryProvider.SUPPORT_LOCAL_READER_EXTENSIONS` 新增 `.ehimg`，`DirGalleryProvider.decodePreEnhancedFileStream` 与 `Image.kt` 嗅探 8 字节魔数 `EHIMG1\0\0` 后通过 `mmap` + NEON 直接解压进 `ARGB_8888 Bitmap`（复用既有 `TILE_FULL` 单次 `glTexImage2D` 直传）；用户触发保存/导出时 `DirGalleryProvider.save()` 自动无损转码为标准 `.png`（实测 `pngDiffPx = 0`），不向外部暴露私有格式。
+2. **Stage 1 三线程保序并行解码 + 单遍 NEON 融合探测（`sr_tile.cpp` `nativeProbeSourceBitmap`）**：
+   - 将原先 4 遍全图扫（`isBitmapOpaque` + `isBitmapMonochrome` + `nativeComputeFrameSignature` + `computeCoarse4x4Luma`）融合为单遍无除法 ARM64 NEON 内核，单帧耗时从 `6.04 ms` 压降至 **`0.91 ms`**（**`6.64×`** 提速，四项结果 100% 逐位一致），并将 `knownMonochrome` 透传至 Stage 3，免去 8.16 MP 输出图的二次灰度扫描。
+   - Stage 1 升级为 `resolveDecodeWorkerThreads()`（8 核 `3` 线程）有界 `ArrayDeque<Future>` 保序提交，彻底喂饱 NPU 队列；`MAX_IN_FLIGHT_ENCODE_BYTES` 提升至 `160 MiB`、`OUTPUT_POOL_MAX_BYTES` 提升至 `144 MiB`，确保 8.16 MP 全 4 编码线程满并发零阻塞。
+
+### 11.2 SM8750 真机实测数据（真实未见动漫/漫画图集，`dup=0, cg=0, fb=0`）
+
+#### 单核编解码与无损一致性微基准（`2400×3400` = `8.16 MP`，真实图）
+
+| 格式 / 场景 | 单页体积 | 单核编码 (`1T`) | 阅读器解码 (`1T`) | 像素最大误差 (`diffPx / maxDiff`) |
+| :--- | :-: | :-: | :-: | :-: |
+| **`.ehimg` `Luma8 + SubUp + LZ4`**（黑白漫） | `3.21 MiB` (`9.69×`) | **`7.94 ms`**（`4.07×` vs JPG） | **`5.72 ms`**（`3.06×` vs JPG） | **`0 / 0`（100% 数学无损）** |
+| **`.ehimg` `RGB24 + PlanarSubUp + LZ4`**（全彩图） | `8.37 MiB` (`3.72×`) | **`20.13 ms`**（`1.54×` vs JPG） | **`11.70 ms`**（`1.33×` vs JPG） | **`0 / 0`（100% 数学无损）** |
+| **`.ehimg` `RGBA32 + LZ4`**（`512×512` 透明图） | `0.51 MiB` (`1.94×`) | **`0.69 ms`** | **`0.42 ms`** | **`0 / 0`（100% 数学无损）** |
+| 对照：`SIMD JPEG q=92`（黑白 / 彩图） | `1.02` / `0.94 MiB` | `32.28` / `30.94 ms` | `17.49` / `15.54 ms` | 有损（YUV420 子采样 + DCT） |
+| 对照：`WebP m0 q=90`（黑白 / 彩图） | `0.57` / `0.58 MiB` | `135.51` / `121.09 ms` | `35.35` / `36.07 ms` | 有损 |
+
+#### 端到端离线批处理吞吐对比（SM8750 `direct_qnn_ion`）
+
+| 评测集与模型 | Wave 4 基线 (`AUTO_FAST` JPG) | Wave 5 `SIMD JPEG`（3T 解码+融合探测） | Wave 5 `WebP m0` | **Wave 5 默认 `EHIMG1-LZ4`（无损）** | 相对 Wave 4 提速 / NPU 占比 |
+| :--- | :-: | :-: | :-: | :-: | :--- |
+| **24 页黑白漫 `1200×1700 → 2400×3400`** (`EhSR v4`) | `1,692 ms` (`14.18 p/s`) | `547 ms` (`43.88 p/s`) | `1,599 ms` (`15.01 p/s`) | **`397 ms` (`16.5 ms/p`, `60.45 p/s`)** | **`4.26×`**，NPU 占比 **`85.1%`**（`338 ms`），均重 `4.05 MiB/p` |
+| **24 页全彩图 `1200×1700 → 2400×3400`** (`EhSR v4`) | `1,903 ms` (`12.61 p/s`) | `536 ms` (`44.78 p/s`) | `1,378 ms` (`17.42 p/s`) | **`477 ms` (`19.9 ms/p`, `50.31 p/s`)** | **`3.99×`**，NPU 占比 **`82.8%`**（`395 ms`），均重 `12.73 MiB/p` |
+| **12 页黑白漫 `480×704 → 1920×2816` (`4×`)** (`EhSR v4`) | `240 ms` (`50.00 p/s`) | `217 ms` (`55.30 p/s`) | — | **`93 ms` (`7.8 ms/p`, `129.03 p/s`)** | **`2.58×`**，突破 **129 页/秒**，均重 `2.92 MiB/p` |
+| **12 页全彩图 `480×704 → 1920×2816` (`4×`)** (`EhSR v4`) | `370 ms` (`32.43 p/s`) | `195 ms` (`61.54 p/s`) | — | **`150 ms` (`12.5 ms/p`, `80.00 p/s`)** | **`2.47×`**，达 **80 页/秒**，均重 `10.32 MiB/p` |
+| **24 页全彩图 `1200×1700 → 2400×3400`** (`AnimeVideo v3 2×`) | — | `4,844 ms` (`4.95 p/s`) | — | **`4,595 ms` (`191.5 ms/p`, `5.22 p/s`)** | NPU 饱和度 **`97.6%`**（`4,483 ms`），编码 CPU 耗时降 `23%` |
+
+- **真机阅读器与导出实测**：`GalleryActivity` `dir` 模式直开 24 页彩色与黑白 `.ehimg` 目录渲染清晰、无色偏/无错位/无 GL 报错；`DirGalleryProvider.save()` 无损转码 `.ehimg → .png` 实测 `pngDiffPx = 0`（`2400×3400` 逐像素完全一致）。

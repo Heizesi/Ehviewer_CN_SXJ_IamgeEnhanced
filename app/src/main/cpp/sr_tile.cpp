@@ -4626,4 +4626,178 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeIsBitmapMonochrome(
     return JNI_TRUE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeProbeSourceBitmap(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jint maxChromaDiff,
+        jlongArray outMeta2,
+        jbyteArray outCoarse16) {
+    if (!srcBitmap || !outMeta2 || env->GetArrayLength(outMeta2) < 2) {
+        return JNI_FALSE;
+    }
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, srcBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width == 0 || info.height == 0 || info.stride < info.width * 4U) {
+        return JNI_FALSE;
+    }
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return JNI_FALSE;
+    }
+    ScopedBitmapUnlock guard(env, srcBitmap);
+
+    const int w = static_cast<int>(info.width);
+    const int h = static_cast<int>(info.height);
+    const uint32_t stride = info.stride;
+    const auto *base = static_cast<const uint8_t *>(pixels);
+    const int thr = clampInt(maxChromaDiff, 0, 255);
+    const int64_t totalPx = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+    const int64_t maxOutliers = std::max<int64_t>(0, totalPx / 2000LL);
+
+    // Exact cell boundaries for cx = (x * 16) / w (zero divisions in inner loop!)
+    int xBounds[17];
+    xBounds[0] = 0;
+    for (int c = 1; c < 16; ++c) {
+        xBounds[c] = (c * w + 15) / 16;
+    }
+    xBounds[16] = w;
+
+    uint64_t cellSum[256]{};
+    uint32_t cellCount[256]{};
+    bool opaque = true;
+    int64_t chromaOutliers = 0;
+
+#if SR_USE_NEON
+    const uint8x16_t vThr = vdupq_n_u8(static_cast<uint8_t>(thr));
+    const uint8x8_t vW77 = vdup_n_u8(77U);
+    const uint8x8_t vW150 = vdup_n_u8(150U);
+    const uint8x8_t vW29 = vdup_n_u8(29U);
+    const uint16x8_t v128 = vdupq_n_u16(128U);
+    const uint8x16_t vOne = vdupq_n_u8(1U);
+#endif
+
+    for (int y = 0; y < h; ++y) {
+        const int cy = (y * 16) / h;
+        const int rowCellBase = cy * 16;
+        const uint8_t *row = base + static_cast<size_t>(y) * stride;
+        for (int c = 0; c < 16; ++c) {
+            const int x0 = xBounds[c];
+            const int x1 = xBounds[c + 1];
+            if (x0 >= x1) continue;
+            uint64_t segSum = 0ULL;
+            int x = x0;
+#if SR_USE_NEON
+            uint8x16_t vMinA = vdupq_n_u8(255U);
+            for (; x + 16 <= x1; x += 16) {
+                const uint8x16x4_t rgba = vld4q_u8(row + static_cast<size_t>(x) * 4U);
+                vMinA = vminq_u8(vMinA, rgba.val[3]);
+                if (chromaOutliers <= maxOutliers) {
+                    const uint8x16_t dRG = vabdq_u8(rgba.val[0], rgba.val[1]);
+                    const uint8x16_t dGB = vabdq_u8(rgba.val[1], rgba.val[2]);
+                    const uint8x16_t dRB = vabdq_u8(rgba.val[0], rgba.val[2]);
+                    const uint8x16_t gt = vcgtq_u8(vmaxq_u8(vmaxq_u8(dRG, dGB), dRB), vThr);
+                    if (vmaxvq_u8(gt) != 0U) {
+                        chromaOutliers += static_cast<int64_t>(vaddvq_u8(vandq_u8(gt, vOne)));
+                    }
+                }
+                // Exact Rec.601 luma = (77*r + 150*g + 29*b + 128) >> 8, val = (luma * 3 + a) >> 2
+                uint16x8_t lo = vmlal_u8(v128, vget_low_u8(rgba.val[0]), vW77);
+                lo = vmlal_u8(lo, vget_low_u8(rgba.val[1]), vW150);
+                lo = vmlal_u8(lo, vget_low_u8(rgba.val[2]), vW29);
+                const uint16x8_t lumaLo = vshrq_n_u16(lo, 8);
+                const uint16x8_t aLo = vmovl_u8(vget_low_u8(rgba.val[3]));
+                const uint16x8_t valLo = vshrq_n_u16(vaddq_u16(vaddq_u16(lumaLo, vshlq_n_u16(lumaLo, 1)), aLo), 2);
+
+                uint16x8_t hi = vmlal_u8(v128, vget_high_u8(rgba.val[0]), vW77);
+                hi = vmlal_u8(hi, vget_high_u8(rgba.val[1]), vW150);
+                hi = vmlal_u8(hi, vget_high_u8(rgba.val[2]), vW29);
+                const uint16x8_t lumaHi = vshrq_n_u16(hi, 8);
+                const uint16x8_t aHi = vmovl_u8(vget_high_u8(rgba.val[3]));
+                const uint16x8_t valHi = vshrq_n_u16(vaddq_u16(vaddq_u16(lumaHi, vshlq_n_u16(lumaHi, 1)), aHi), 2);
+
+                segSum += static_cast<uint64_t>(vaddvq_u16(vaddq_u16(valLo, valHi)));
+            }
+            if (opaque && vminvq_u8(vMinA) < 255U) {
+                opaque = false;
+            }
+#endif
+            for (; x < x1; ++x) {
+                const uint8_t *p = row + static_cast<size_t>(x) * 4U;
+                const int r = static_cast<int>(p[0]);
+                const int g = static_cast<int>(p[1]);
+                const int b = static_cast<int>(p[2]);
+                const int a = static_cast<int>(p[3]);
+                if (a < 255) opaque = false;
+                if (chromaOutliers <= maxOutliers) {
+                    const int drg = std::abs(r - g);
+                    const int dgb = std::abs(g - b);
+                    const int drb = std::abs(r - b);
+                    if (drg > thr || dgb > thr || drb > thr) ++chromaOutliers;
+                }
+                const int luma = (77 * r + 150 * g + 29 * b + 128) >> 8;
+                segSum += static_cast<uint64_t>((luma * 3 + a) >> 2);
+            }
+            cellSum[rowCellBase + c] += segSum;
+            cellCount[rowCellBase + c] += static_cast<uint32_t>(x1 - x0);
+        }
+    }
+
+    if (outCoarse16 != nullptr && env->GetArrayLength(outCoarse16) >= 16) {
+        jbyte coarse[16];
+        for (int gy = 0; gy < 4; ++gy) {
+            const int y = clampInt(((gy * 2 + 1) * h) / 8, 0, h - 1);
+            const uint8_t *row = base + static_cast<size_t>(y) * stride;
+            for (int gx = 0; gx < 4; ++gx) {
+                const int x = clampInt(((gx * 2 + 1) * w) / 8, 0, w - 1);
+                const uint8_t *p = row + static_cast<size_t>(x) * 4U;
+                const int luma = (77 * static_cast<int>(p[0]) +
+                                  150 * static_cast<int>(p[1]) +
+                                  29 * static_cast<int>(p[2]) + 128) >> 8;
+                coarse[gy * 4 + gx] = static_cast<jbyte>(luma);
+            }
+        }
+        env->SetByteArrayRegion(outCoarse16, 0, 16, coarse);
+    }
+    guard.unlock();
+
+    uint32_t q16[256]{};
+    for (int i = 0; i < 256; ++i) {
+        q16[i] = cellCount[i] > 0U ? static_cast<uint32_t>(cellSum[i] / cellCount[i]) : 0U;
+    }
+    uint32_t q8[64]{};
+    uint32_t globalSum = 0U;
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int b0 = (r * 2) * 16 + (c * 2);
+            const uint32_t v = (q16[b0] + q16[b0 + 1] + q16[b0 + 16] + q16[b0 + 17]) >> 2U;
+            q8[r * 8 + c] = v;
+            globalSum += v;
+        }
+    }
+    const uint32_t globalMean = globalSum / 64U;
+    uint64_t sig = 0ULL;
+    for (int r = 0; r < 8; ++r) {
+        uint32_t rowMin = 255U, rowMax = 0U, rowSum = 0U;
+        for (int c = 0; c < 8; ++c) {
+            const uint32_t v = q8[r * 8 + c];
+            rowMin = std::min(rowMin, v);
+            rowMax = std::max(rowMax, v);
+            rowSum += v;
+        }
+        const uint32_t thresh = ((rowMax - rowMin) >= 4U) ? (rowSum / 8U) : globalMean;
+        for (int c = 0; c < 8; ++c) {
+            if (q8[r * 8 + c] >= thresh) {
+                sig |= (1ULL << static_cast<unsigned>(r * 8 + c));
+            }
+        }
+    }
+    const jlong flags = (opaque ? 1LL : 0LL) | ((chromaOutliers <= maxOutliers) ? 2LL : 0LL);
+    const jlong meta[2] = {static_cast<jlong>(sig), flags};
+    env->SetLongArrayRegion(outMeta2, 0, 2, meta);
+    return JNI_TRUE;
+}
+
 }  // extern "C"

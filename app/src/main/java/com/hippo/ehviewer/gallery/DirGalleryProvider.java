@@ -26,6 +26,7 @@ import com.hippo.ehviewer.GetText;
 import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.enhance.AnimatedImageDetector;
 import com.hippo.ehviewer.enhance.AnimatedStreamProbe;
+import com.hippo.ehviewer.enhance.NativeEhimgBridge;
 import com.hippo.ehviewer.enhance.offline.OfflineEnhanceRecord;
 import com.hippo.ehviewer.enhance.offline.PageEnhanceMeta;
 import com.hippo.lib.glgallery.GalleryPageView;
@@ -62,6 +63,7 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
             ".gif",
             ".webp",
             ".heic",
+            ".ehimg",
             ".mp4"
     };
     private static final String TAG = DirGalleryProvider.class.getSimpleName();
@@ -146,10 +148,14 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
             return false;
         }
 
+        UniFile src = fileList[index];
+        if (NativeEhimgBridge.isEhimgFilename(src.getName())) {
+            return transcodeEhimgToPng(src, file);
+        }
         InputStream is = null;
         OutputStream os = null;
         try {
-            is = fileList[index].openInputStream();
+            is = src.openInputStream();
             os = file.openOutputStream();
             IOUtils.copy(is, os);
             return true;
@@ -170,6 +176,13 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         }
 
         UniFile src = fileList[index];
+        if (NativeEhimgBridge.isEhimgFilename(src.getName())) {
+            UniFile dst = dir.subFile(filename + ".png");
+            if (null == dst) {
+                return null;
+            }
+            return transcodeEhimgToPng(src, dst) ? dst : null;
+        }
         String extension = FileUtils.getExtensionFromFilename(src.getName());
         UniFile dst = dir.subFile(null != extension ? filename + "." + extension : filename);
         if (null == dst) {
@@ -188,6 +201,35 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
         } finally {
             IOUtils.closeQuietly(is);
             IOUtils.closeQuietly(os);
+        }
+    }
+
+    private static boolean transcodeEhimgToPng(@NonNull UniFile src, @NonNull UniFile dst) {
+        InputStream is = null;
+        OutputStream os = null;
+        Bitmap bmp = null;
+        try {
+            is = src.openInputStream();
+            if (is instanceof FileInputStream) {
+                bmp = NativeEhimgBridge.decodeFileStream((FileInputStream) is);
+            } else {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(256 * 1024);
+                IOUtils.copy(is, baos);
+                bmp = NativeEhimgBridge.decodeBytes(baos.toByteArray());
+            }
+            if (bmp == null) {
+                return false;
+            }
+            os = dst.openOutputStream();
+            return bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
+        } catch (IOException | OutOfMemoryError e) {
+            return false;
+        } finally {
+            IOUtils.closeQuietly(is);
+            IOUtils.closeQuietly(os);
+            if (bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
         }
     }
 
@@ -336,6 +378,20 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
 
     @Nullable
     private static Image decodePreEnhancedFileStream(@NonNull FileInputStream fis) throws IOException {
+        byte[] magic = new byte[8];
+        int n = fis.read(magic);
+        fis.getChannel().position(0L);
+        if (n == 8 && NativeEhimgBridge.hasMagicHeader(magic)) {
+            Bitmap ehBmp = NativeEhimgBridge.decodeFileStream(fis);
+            if (ehBmp == null) {
+                return null;
+            }
+            Image enhancedImage = Image.Companion.create(ehBmp);
+            if (enhancedImage == null && !ehBmp.isRecycled()) {
+                ehBmp.recycle();
+            }
+            return enhancedImage;
+        }
         AnimatedStreamProbe probe = AnimatedImageDetector.inspectAnimatedStream(fis);
         if (probe != null && probe.getAnimatedOrVideo()) {
             return Image.Companion.decodeAnimatedPreScaled(fis);
