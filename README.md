@@ -35,11 +35,11 @@
 
 ## 内置模型矩阵（8 大可见家族共 18 款超分模型 + 1 款 RIFE 光流补帧模型全量打包于 APK）
 
-APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超分模型**（`27.95 MiB`，含 6 款 Wave 4 Hexagon v79 原生 `EhSR Turbo v4` 彩图/1通道黑白漫 `W8A8` 模型、3 款 `AnimeJaNai V3` `W8A8` QAT 模型、6 款 `SRVGG/RRDB` `W8A16` NHWC `UINT8` 模型与 3 款 `Real-CUGAN` 原生 NHWC `FP16` 模型）以及 **1 款内置 `Practical-RIFE v4.25-lite`（`384×384` 原生 `FP16`，`11.35 MiB`）光流补帧模型**（全部通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape NCHW/NHWC FP32 / FP16 / QDQ `.onnx` 超分模型：
+APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超分模型**（`27.38 MiB`，含 6 款 Wave 4.5 全分辨率感知蒸馏 `EhSR Turbo v4.5` 彩图/1通道黑白漫 `W8A8` 模型、3 款 `AnimeJaNai V3` `W8A8` QAT 模型、6 款 `SRVGG/RRDB` `W8A16` NHWC `UINT8` 模型与 3 款 `Real-CUGAN` 原生 NHWC `FP16` 模型）以及 **1 款内置 `Practical-RIFE v4.25-lite`（`384×384` 原生 `FP16`，`11.35 MiB`）光流补帧模型**（全部通过 `rank <= 5` QNN HTP 契约校验），同时支持在设置中通过系统文件选择器导入自定义标准静态 Shape NCHW/NHWC FP32 / FP16 / QDQ `.onnx` 超分模型：
 
 | 模型家族 | 档位 / 资产 | 适用场景 | 开源协议 |
 | :--- | :--- | :--- | :--- |
-| **EhSR Turbo v4（Wave 4 NPU 原生）** | 2× (`Tile 384`) / 3× / 4× + 内置 1-Ch 黑白漫专模 | Hexagon v79 `W8A8` 极速蒸馏模型，黑白漫自动切 1 通道专模，兼顾顶尖速度与画质 | Apache-2.0 |
+| **EhSR Turbo v4.5（Wave 4.5 Anime-6B 感知蒸馏）** | 2× (`Tile 256`) / 3× & 4× (`Tile 192`) + 内置 1-Ch 黑白漫专模 | 全分辨率 Hexagon v79 `W8A8` 极速感知蒸馏模型（二阶盲退化 + VGG19/GAN），黑白漫自动切 1 通道专模，4× 观感逼近 Anime 6B 且提速 30×+ | Apache-2.0 |
 | **AnimeVideo v3**（默认静图） | 2× / 3× / 4× | 推理快，漫图线条、网点与对白文字均衡 | BSD-3-Clause |
 | **Real-CUGAN 保守版** | 2× / 3× / 4× | 对细小日漫笔画保守，极低振铃伪影（离线支持混合 `ENAF` 提速） | MIT |
 | **APISR RRDB** | 2× / 4× | 6-RRDB 网络，擅长重建手绘线稿与修复压缩伪影（离线支持 `ENAF` 提速） | MIT |
@@ -76,6 +76,11 @@ APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超�
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
 
 ## 2026/12/11
+### EhViewer Enhanced v2.0.2.10-enhance.16
+- **Wave 4.5 全分辨率感知重构 `EhSR Turbo v4.5`（6 模型总重再降至 `2.38 MiB`）**：取消 `S2D(2)` 空间砍半，全部 `2×/3×/4×` 彩图与 1 通道黑白漫专模升级为全分辨率 `EhSRFullRes`（`C=64, B=8/10/12`，`Tile 256/192/192`）与每 4 块周期残差跳连，根治低清压缩图 4× 肉眼发糊问题并保持旧 `ehsr_v4` 配置无缝兼容
+- **`Real-ESRGAN Anime 6B` 全倍率感知蒸馏 + 二阶盲退化 + UNet-SN GAN + 感知 W8A8 QAT**：引入 35% Real-ESRGAN 二阶盲退化（双阶段高斯/2D sinc 振铃滤波 + 双重压缩）、4 层 VGG19 与 `UNetDiscriminatorSN` GAN 精修，搭配残差链 `SmoothQuant` 与 100% 冻结 FP32 感知 QAT（6 款模型 `W8A8 vs FP32 = 42.83–48.49 dB`）
+- **骁龙 8 Elite (`SM8750`) 真机实测**：`ehsr_v4_rgb_x4` / `luma_x4` 单页稳态 **`12.0 ms` / `11.3 ms`**（较 `Anime 6B` 提速 **`30.6×`–`32.5×`**、较 `AnimeVideo v3` 提速 **`3.5×`–`3.7×`**），二阶盲退化 `EdgeRatio` 显著超越旧 `EhSR v4` 与 `AnimeVideo v3` 并逼近 `Anime 6B`；搭配 Wave 5 `.ehimg` 无损离线批处理达 **`31.83 p/s`**（24 页 8.16 MP 彩图 `754 ms`）与 **`71.01 p/s`**（12 页 4× 黑白漫 `169 ms`）
+
 ### EhViewer Enhanced v2.0.2.10-enhance.15
 - **Wave 5 无损极速本地格式 `.ehimg`（`RGB24/Luma8 + Planar Sub-Up + LZ4`）**：`sr_ehimg.cpp` + 官方 BSD-2-Clause `LZ4` 实现 L2 缓存分条 100% 数学无损本地缓存，黑白自动 `Luma8`、彩色自动 `RGB24`（无色度子采样、零红蓝细线溢色），C++ 零堆直写文件并支持阅读器 `mmap` 零拷贝直读；保存/导出图片时自动无损转码标准 `.png`（实测 `0` 像素误差）
 - **Stage 1 三线程保序解码 + 单遍 NEON 融合探测**：`nativeProbeSourceBitmap` 将 4 遍全图扫描合为单遍无除法 NEON（`6.04 ms → 0.91 ms`，提速 `6.64×`），配合 3 线程并行解码与 `160 MiB` 4 线程满并发编码扩容，同步加固 `K=64` 历史直写召回与暂停清理边界

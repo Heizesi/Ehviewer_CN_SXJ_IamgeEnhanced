@@ -88,12 +88,12 @@ class EnhanceModelRegistryTest {
             "animejanai_compact_x2" to (2 to 256),
             "animejanai_hd_v3_ultracompact_x2" to (2 to 256),
             "animejanai_hd_v3_suc_x2" to (2 to 256),
-            "ehsr_v4_rgb_x2" to (2 to 384),
-            "ehsr_v4_rgb_x3" to (3 to 256),
-            "ehsr_v4_rgb_x4" to (4 to 256),
-            "ehsr_v4_luma_x2" to (2 to 384),
-            "ehsr_v4_luma_x3" to (3 to 256),
-            "ehsr_v4_luma_x4" to (4 to 256),
+            "ehsr_v4_rgb_x2" to (2 to 256),
+            "ehsr_v4_rgb_x3" to (3 to 192),
+            "ehsr_v4_rgb_x4" to (4 to 192),
+            "ehsr_v4_luma_x2" to (2 to 256),
+            "ehsr_v4_luma_x3" to (3 to 192),
+            "ehsr_v4_luma_x4" to (4 to 192),
         )
         assertEquals(expectedSpecs.keys, models.map { it.id }.toSet())
 

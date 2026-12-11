@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.15",
-  "versionCode": 126,
+  "version": "2.0.2.10-enhance.16",
+  "versionCode": 127,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.15/EhViewer-Enhanced-v2.0.2.10-enhance.15-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.15",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.16/EhViewer-Enhanced-v2.0.2.10-enhance.16-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.16",
     "content": [
-      "Wave 5 离线无损极速编码格式 .ehimg（EHIMG1 + RGB24/Luma8 Planar Sub-Up + LZ4）：黑白自动 Luma8、彩色自动 RGB24（无色度子采样、100% 数学无损、零红蓝溢色），C++ 零堆直写文件并由阅读器 mmap 零拷贝直读（8.16 MP 翻页解码低至 5.7–11.7 ms）；用户保存/分享图片时自动无损转码导出标准 .png",
-      "Stage 1 三线程保序并行解码 + 单遍 NEON 融合探测（nativeProbeSourceBitmap 6.64× 提速至 0.91 ms）+ 160 MiB 编码并发扩容，彻底消除非 NPU 瓶颈；同步修复离线 K=64 历史锚点直写召回潜在死锁与暂停资源清理边界",
-      "骁龙 8 Elite (SM8750) 实测：EhSR Turbo v4 24 页 8.16 MP 黑白漫总耗时从 1,692 ms 压缩至 397 ms（60.45 p/s，提速 4.26×，NPU 饱和度 85.1%）、全彩图从 1,903 ms 压缩至 477 ms（50.31 p/s，提速 3.99×）、12 页 4× 黑白漫突破 129 p/s（93 ms）"
+      "Wave 4.5 感知重构全系 6 款 EhSR Turbo v4.5（2×/3×/4× 彩图 + 1 通道黑白漫专模，总重再降至 2.38 MiB）：取消 S2D(2) 空间砍半，升级全分辨率 EhSRFullRes（C=64, B=8/10/12，Tile 256/192/192）与周期残差跳连，根治低清压缩图 4× 肉眼发糊问题",
+      "Real-ESRGAN Anime 6B 全倍率感知蒸馏 + 二阶盲退化 + UNet-SN GAN + 100% FP32 感知 W8A8 QAT：引入 35% 二阶盲退化（双阶段高斯/2D sinc 振铃滤波 + 双重压缩）与 VGG19/GAN 精修，残差链 SmoothQuant 对齐 Concat 动态范围，6 模型 W8A8 vs FP32 达 42.83–48.49 dB",
+      "骁龙 8 Elite (SM8750) 真机实测：EhSR v4.5 4× 彩图/黑白漫单页稳态 12.0 / 11.3 ms（较 Anime 6B 提速 30.6×–32.5×，较 AnimeVideo v3 提速 3.5×–3.7×），二阶盲退化 EdgeRatio 逼近 Anime 6B；搭配 .ehimg 无损离线批处理达 31.8 p/s（24 页 8.16 MP 彩图）与 71.0 p/s（12 页 4× 黑白漫）"
     ]
   }
 }

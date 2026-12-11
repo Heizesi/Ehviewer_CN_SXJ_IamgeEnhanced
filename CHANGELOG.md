@@ -6,6 +6,30 @@
 
 ---
 
+## [v2.0.2.10-enhance.16] - 2026-12-11
+
+> `versionCode: 127` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.16)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.15` 覆盖升级）
+
+### Wave 4.5 感知重训：全分辨率 `EhSR Turbo v4.5`（`Real-ESRGAN Anime 6B` 感知/GAN 蒸馏）
+- **全分辨率 `EhSRFullRes` 架构升级（根治 4× 肉眼发糊，总体积再降 `19.5%` 至 `2.38 MiB`）**：
+  - 取消 Wave 4 初版的 `S2D(2)` 空间砍半，全部 6 款 `2× / 3× / 4×`（RGB + 隐藏伴生 1-Ch Luma 黑白漫专模）切换为全分辨率 `EhSRFullRes`（`C=64`，`2×: B=8 / Tile 256`、`3×: B=10 / Tile 192 (overlap 12)`、`4×: B=12 / Tile 192 (overlap 16)`），新增每 4 块周期残差跳连（`f = f + f0`）+ 7 分支 `EcbRepConv` 可微融合 + 折叠尾跳 + 训练期激活封顶正则，6 模型总重由 `2.96 MiB` 降至 **`2.38 MiB`**（全系内置 18 款超分模型总计 `27.38 MiB`），保留既有 `ehsr_v4` / `ehsr_v4_luma` 家族 ID 兼容已有用户配置。
+- **`Real-ESRGAN Anime 6B` 全倍率感知蒸馏 + Real-ESRGAN 二阶盲退化 + UNet-SN GAN**：
+  - 教师统一升级为冻结 `RealESRGAN_x4plus_anime_6B.pth`（`4×` 直出，`3×/2×` 由 `4×` 锐利输出抗锯齿双三次下采样获得），高权重（`0.70`）蒸馏彻底消除纯 L1 条件均值模糊。
+  - 退化管线升级为 `20%` 干净 + `45%` 一阶压缩 + `35%` **Real-ESRGAN 二阶盲退化**（两次高斯 / 2D circular windowed sinc 振铃滤波 + 中间尺度缩放 + 双重 JPEG/WebP 压缩 + 噪声）。
+  - 两阶段训练：前 65% 采用 `Charbonnier + Sobel/Laplacian 边缘 + 4 层 VGG19 预激活感知损失`，后 35% 接入 `UNetDiscriminatorSN`（`λ_gan = 0.03`）精修动漫线条与日漫网点，并以感知综合指标选优。
+- **残差链 `SmoothQuant` + 100% FP32 感知 `W8A8` QAT（`tools/wave4_sr/`）**：
+  - 新增 `equalize_fullres_smoothquant` 对残差骨架（`stem` + 每 4 块出口）统一缩放以将 `Concat([f, x])` 特征峰值对齐至 `1.0`；随后 1,500 步 `LSQ/STE` W8A8 QAT **100% 监督于冻结锐利 FP32 EMA 模型**（`L1 + 1.5*MSE + 0.35*Edge + 0.12*VGG19`），防止量化微调回退模糊；6 款模型 `ORT W8A8 vs FP32 = 42.83–48.49 dB`，`edgeKeep ≈ 1.00`。
+  - 新增 `tools/wave4_sr/visual_compare_v45.py` 六列肉眼画质对比拼图工具，同步更新 `manifest.json`、`THIRD_PARTY_NOTICES.md`、`EnhanceModelRegistryTest.kt` 与 `DESIGN_OFFLINE_TURBO_V2.md`。
+
+### 验证结果
+- **骁龙 8 Elite（`HONOR PTP-AN70 / SM8750`，100% 单 `EPContext` `direct_qnn_ion`）真机实测与肉眼验收**：
+  - **`ehsr_v4_rgb_x4`**（彩图 4×, `480×704 → 1920×2816`, `502 KB` / `Tile 192`）：单页稳态 **`12.0 ms`**（最快 `11 ms`，较 `Anime 6B` 提速 **`30.6×`**、较 `AnimeVideo v3` 提速 **`3.50×`**），二阶盲退化 `EdgeRatio` 由旧 v4 `0.52–0.69` 跃升至 **`0.64–0.95`**（`W8A8 vs FP32: 46.75 dB`）。
+  - **`ehsr_v4_luma_x4`**（黑白 4×, `480×704 → 1920×2816`, `481 KB` / `Tile 192`）：单页稳态 **`11.3 ms`**（最快 `9 ms`，较 `Anime 6B` 提速 **`32.5×`**、较 `AnimeVideo v3` 提速 **`3.72×`**），二阶盲退化 `EdgeRatio` 由 `0.60` 跃升至 **`0.94`**（逼近 `Anime 6B` `0.99`）。
+  - **`ehsr_v4_rgb_x3` / `luma_x3`**（`480×704 → 1440×2112`, `Tile 192`）：单页稳态 **`17.0 ms` / `8.0 ms`**（较 `AnimeVideo v3 3×` 提速 **`2.7×` / `5.8×`**，`W8A8 vs FP32: 48.49 / 43.40 dB`）。
+  - **`ehsr_v4_rgb_x2` / `luma_x2`**（`1200×1700 → 2400×3400`, `Tile 256`）：单页稳态 **`31.3 ms` / `29.0 ms`**（较 `AnimeVideo v3 2×` 提速 **`6.4×` / `6.9×`**，`W8A8 vs FP32: 47.56 / 47.41 dB`）。
+  - **实拍出图核验与 Wave 5 `.ehimg` 离线端到端吞吐（全独立页 `dup=0, cg=0`）**：4× 实机输出相对 `Anime 6B` `best_shift = (0, 0)`、零接缝与色偏，观感在动漫插画、彩漫对白与黑白日漫网点细字上显著超越旧 `EhSR v4` 与 `AnimeVideo v3`；24 页 8.16 MP 彩图 **`754 ms` (`31.83 p/s`, NPU `89.8%`)**、24 页 8.16 MP 黑白漫 **`793 ms` (`30.26 p/s`, NPU `90.4%`)**、12 页 4× 黑白漫 **`169 ms` (`71.01 p/s`)**、12 页 4× 彩图 **`204 ms` (`58.82 p/s`)**。
+  - 全套 `17` 个测试套件 / `102` 个增强、阅读器与版本 JVM 单测全部通过（0 失败，0 跳过）；签名 Release APK 全部 AArch64 `.so` 通过 `0x4000`（16KB）页对齐与签名校验。
+
 ## [v2.0.2.10-enhance.15] - 2026-12-11
 
 > `versionCode: 126` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.15)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.14` 覆盖升级）

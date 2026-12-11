@@ -219,8 +219,10 @@ class EhSRFullResDeploy(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         f0 = F.relu(self.stem(x))
         f = f0
-        for blk in self.blocks:
+        for idx, blk in enumerate(self.blocks):
             f = F.relu(blk(f))
+            if self.use_residual_skip and (idx + 1) % 4 == 0 and (idx + 1) < len(self.blocks):
+                f = f + f0
         if self.use_residual_skip:
             f = f + f0
         out = self.tail_conv(torch.cat([f, x], dim=1))
@@ -248,18 +250,29 @@ class EhSRFullResTrain(nn.Module):
         self.tail_delta.conv3x3.weight.data.mul_(0.1)
         self.tail_delta.conv1x1.weight.data.mul_(0.1)
         self.tail_delta.seq_3x3.weight.data.mul_(0.1)
+        self.last_act_reg: torch.Tensor | None = None
+        self.last_u1_active: float = 1.0
+        self.last_f_max: float = 0.0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         f0 = F.relu(self.stem(x))
         f = f0
-        for blk in self.blocks:
+        act_reg = F.relu(f0 - 6.0).pow(2).mean() if self.training else None
+        for idx, blk in enumerate(self.blocks):
             f = F.relu(blk(f))
+            if self.use_residual_skip and (idx + 1) % 4 == 0 and (idx + 1) < len(self.blocks):
+                f = f + f0
+            if act_reg is not None:
+                act_reg = act_reg + F.relu(f - 6.0).pow(2).mean()
         if self.use_residual_skip:
             f = f + f0
+            if act_reg is not None:
+                act_reg = act_reg + F.relu(f - 6.0).pow(2).mean()
+        self.last_f_max = float(f.detach().max().item())
+        self.last_act_reg = act_reg
         delta = F.pixel_shuffle(self.tail_delta(f), self.scale)
         base = F.interpolate(x, scale_factor=self.scale, mode="nearest")
         return delta + base
-
     @torch.no_grad()
     def collapse_to_deploy(self) -> EhSRFullResDeploy:
         deploy = EhSRFullResDeploy(
