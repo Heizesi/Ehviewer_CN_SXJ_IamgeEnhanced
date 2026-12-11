@@ -66,9 +66,9 @@ native `NHWC FP16` for multi-branch `UpCunet`; zero chip-bound precompiled binar
 - `animejanai_compact_x2_256.onnx` (`animejanai_compact_x2`): scale=2x, tile=256, overlap=16, size=666015 bytes, sha256=`a781b9d246ae8e6217f3da845d254ab2c25618790898daca53e22db282295006`
 - `animejanai_hd_v3_ultracompact_x2.onnx` (`animejanai_hd_v3_ultracompact_x2`): scale=2x, tile=256, overlap=16, size=341020 bytes, sha256=`90f734ee2546cece7809665a802077803b83723f4af36d85e6239b9d548e878c`
 - `animejanai_hd_v3_suc_x2.onnx` (`animejanai_hd_v3_suc_x2`): scale=2x, tile=256, overlap=16, size=75630 bytes, sha256=`5d4bd4ab8633cc861f843c71c658eb4e1184f5efafc6cd6196e15196342d50d0`
-- `ehsr_v4_rgb_x2.onnx` (`ehsr_v4_rgb_x2`): scale=2x, tile=256, overlap=16, size=332622 bytes, sha256=`591be42d801687ee6af56035ad6b48f5cf69c9bbb9c14c372c6e147690d3adc8`
-- `ehsr_v4_rgb_x3.onnx` (`ehsr_v4_rgb_x3`): scale=3x, tile=192, overlap=12, size=421623 bytes, sha256=`2035dbaa3b13650d45a5393556935201dd9927ea21e0d98d4c72d8f6291cb181`
-- `ehsr_v4_rgb_x4.onnx` (`ehsr_v4_rgb_x4`): scale=4x, tile=192, overlap=16, size=513699 bytes, sha256=`9bd0fbce9716ea91c97ac03a54f1fff485afc49dafc18bcfc601a130bf762020`
-- `ehsr_v4_luma_x2.onnx` (`ehsr_v4_luma_x2`): scale=2x, tile=256, overlap=16, size=326438 bytes, sha256=`33e74cd6e40652c5f3c5d2f3c7a6eade2f815df1bc45eeac9849f90e4d5974f5`
-- `ehsr_v4_luma_x3.onnx` (`ehsr_v4_luma_x3`): scale=3x, tile=192, overlap=12, size=409145 bytes, sha256=`3ae6f1d7fba8dc1fcd8d4e684d76bfd2217fa52d3d9b512d46bebe402e5e50fd`
-- `ehsr_v4_luma_x4.onnx` (`ehsr_v4_luma_x4`): scale=4x, tile=192, overlap=16, size=492409 bytes, sha256=`af0f1e490ef2eabe98d5a1c6eda35f99035001a204aaaefd6eb129200a5f90c0`
+- `ehsr_v4_rgb_x2.onnx` (`ehsr_v4_rgb_x2`): scale=2x, tile=320, overlap=10, size=332524 bytes, sha256=`de7f13d48e4fc250498bb5542a24aed9f96bb9780611399f3a1df96cd450811d`
+- `ehsr_v4_rgb_x3.onnx` (`ehsr_v4_rgb_x3`): scale=3x, tile=256, overlap=10, size=421525 bytes, sha256=`ac72d5e3778300850629a4b128c68b358bad4cc838cdec4e4b9ee47ae9ec31cd`
+- `ehsr_v4_rgb_x4.onnx` (`ehsr_v4_rgb_x4`): scale=4x, tile=256, overlap=10, size=513601 bytes, sha256=`be11b0b112876a73e258863f3e39dedd84bd96800d427007c59f473266ad8679`
+- `ehsr_v4_luma_x2.onnx` (`ehsr_v4_luma_x2`): scale=2x, tile=320, overlap=10, size=326340 bytes, sha256=`91b5bc87abb1feac2f3211337205a4b9a9d4453981b09f91ad0b990af12c4718`
+- `ehsr_v4_luma_x3.onnx` (`ehsr_v4_luma_x3`): scale=3x, tile=256, overlap=10, size=409047 bytes, sha256=`74e17ec4165feb056e56a9725681228ac22e3b42331ea96cb456dc843b8dd1eb`
+- `ehsr_v4_luma_x4.onnx` (`ehsr_v4_luma_x4`): scale=4x, tile=256, overlap=10, size=492311 bytes, sha256=`3e738670fa91d2f1a86810527f77d7d42f541e16336459cdfa4969629ef0a9e1`

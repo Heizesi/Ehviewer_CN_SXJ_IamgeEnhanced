@@ -385,3 +385,16 @@ Wave 4 将 `EhSR Turbo v4` 8.16 MP 单页 NPU 推理压至 `12.4–14.6 ms` 后�
 
 - **SM8750 真机实拍出图核验**：实机 NPU 4× 输出相对实机 `Anime 6B` `best_shift = (0, 0)`，零分块接缝与色偏，肉眼观感在动漫插画、彩漫日文对白与黑白日漫网点/细字上均显著超越旧 `EhSR v4` 与 `AnimeVideo v3`，逼近 `Real-ESRGAN Anime 6B` 教师。
 - **Wave 5 (`.ehimg` 无损) 离线批处理端到端吞吐（全独立页 `dup=0, cg=0`）**：24 页 8.16 MP 彩图 **`754 ms` (`31.83 p/s`, NPU `89.8%`)**、24 页 8.16 MP 黑白漫 **`793 ms` (`30.26 p/s`, NPU `90.4%`)**、12 页 4× 黑白漫 **`169 ms` (`71.01 p/s`)**、12 页 4× 彩图 **`204 ms` (`58.82 p/s`)**。
+
+### 12.3 Wave 6A（优化 1）：VTCM 分块几何寻优（`Tile 320 / 256` + `overlap = 10`）与在线阅读 `EnhanceDiskCache` 无损 `.ehimg` 升级（2026-12-11）
+
+1. **零重训静态 Tile 无损重设与跨缝 PSNR 审计（`tools/wave4_sr/retarget_tile_wave4.py`）**：
+   - `EhSRFullRes` 全图仅含 7 类空间尺寸无关算子（`Transpose / DequantizeLinear / Conv / Add / Concat / DepthToSpace / QuantizeLinear`），重设静态 `[1, T, T, C]` 形状并清理孤立 I/O 初始值后，与原 ONNX 内部像素 **`0` 比特漂移**（`bit_exact_interior_diff = 0`）。
+   - 在 SM8750 Hexagon v79（`8 MB VTCM`）真机对 `Tile 192 / 224 / 256 / 320 / 384` 与 `overlap = 8 / 10 / 12 / 16` 执行三轮硅片横评：
+     - `2×`：`Tile 384` 单层 `384²×64 = 9.44 MB > 8 MB VTCM` 触发 DDR Spill（`1200×1700` 回退至 `38–42 ms`），而 **`Tile 320, overlap = 10`**（`6.55 MB < 8 MB VTCM`）稳驻片上并将分块数从 `48` 减半至 **`24`**，`ehsr_v4_rgb_x2` 最快降至 **`24 ms`**（较 `31.3 ms` 提速 **`~23%`**），`ehsr_v4_luma_x2` 降至 **`26 ms`**；
+     - `3× / 4×`：**`Tile 256, overlap = 10`** 稳驻 VTCM 并将 `480×704` 分块数从 `15` 骤降至 **`6`**（`-60%`），`ehsr_v4_rgb_x4` 与 `luma_x4` 最快双双突破个位数至 **`9 ms`**（较 `Real-ESRGAN Anime 6B` 提速 **`40.8×`**、较 `AnimeVideo v3 4×` 提速 **`4.67×`**），`ehsr_v4_luma_x3` 降至 **`5 ms`**，`ehsr_v4_rgb_x3` 降至 **`16 ms`**；
+     - `overlap = 10` 与 `overlap = 8` 具有相同的分块数，同时接缝带 PSNR 提升 `+3.6~+5.1 dB`（全图相对整图单遍直出 PSNR 差 `≤ 0.03 dB`，接缝 `MAE = 0.019–0.140 / 255`）。
+2. **在线阅读 `EnhanceDiskCache` 升级为无损 `EHIMG1-LZ4`（`sr_ehimg.cpp` + `NativeEhimgBridge.kt` + `EnhanceDiskCache.kt` + `GalleryProvider.java`）**：
+   - `sr_ehimg.cpp` 新增 `kFmtAuto = 0` 单遍 ARM64 NEON 早退无损格式检测（严格 `A==255 && R==G==B` 自动走 `Luma8`，否则不透明走 `RGB24`、含透明走 `RGBA32`，100% 保证 `0` 像素误差）与 `nativeEncodeBitmapToStream`（`256 KiB` 定长分块流式写入 `DiskLruCache`，彻底消除 `8–15 MiB` Java 大 `ByteArray` 分配）。
+   - 读取侧通过 `FileInputStream` `pread` 探测 + `ImageSizeGuard` 前置门禁 + `mmap` 零拷贝直解，并在 `GalleryProvider.tryLoadFromEnhanceDiskCacheAsync` 命中缓存解码期间临时提权至大核 `THREAD_PRIORITY_DEFAULT`，同时 100% 兼容既有 `.webp / .png / .mp4` 缓存条目，默认缓存上限扩至 `512–1536 MiB`。
+   - SM8750 在线阅读器实测：`1920×2816 (4×)` 黑白页落盘仅 **`10.6–12.3 ms`**（`3.2 MiB`）、`1440×2112 (3×)` 黑白页落盘 **`6.0–7.2 ms`**（`1.5 MiB`）、`2400×3400 (8.16 MP)` 黑白页落盘 **`9.7–15.5 ms`**（`3.3 MiB`）且双页并发 `mmap` 回读仅 **`18.6 ms`**，在线预超分缓存由 WebP 有损升级为 **100% 数学无损**。

@@ -18,7 +18,7 @@
   - 统一加载标准静态 Shape `.onnx` 模型（无芯片绑定离线 `.dlc/.bin`），保持多机型迁移能力。
 - **阅读无感原地替换 + 向后预超分**：
   - 采用 **原图先显 + 后台异步超分 + OpenGL 零中转单纹理直传（`<=4096px` `TILE_FULL`）原地无缝热替换**，搭配 `72 MiB` 静态输出 Bitmap 复用池，不阻塞翻页，也不会重置当前的缩放比例与滚动偏移。
-  - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并通过原生 `libwebp` 异步线程池落盘至 `EnhanceDiskCache`，NPU 连续推理零阻塞。
+  - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并通过无损极速 `.ehimg`（`EHIMG1-LZ4`）异步流式落盘至 `EnhanceDiskCache`（`mmap` 零拷贝回读），NPU 连续推理零阻塞。
 - **静态图 / 动图模型独立选择 + 视频编码级动图时序超分、60fps 智能补帧与硬件 MP4 / OES 零拷贝播放**：
   - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **2-Slot LRU 会话缓存**（离线批处理自动扩至 **3-Slot**，配合 3-Slot Workspace LRU 与 60s 温控迟滞）减少切换与内存开销；全管线内置零边缘守卫的 **纯色/平滑分块复杂度自适应旁路**。
   - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` `mmap` 逐帧流式解码（不限总帧数，透明像素合成至纯白底 `#FFFFFF`），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`16×16` 菱形搜索宏块运动估计与切换式 OBMC Warp、膨胀块双线性写回掩膜（`WriteMask`）、`K≤4` 参考环零重算复用、全局平移补偿（GME）、跨缝单 Tile ROI 与 2–4 小脏簇静态图集拼装（`MultiTileRoiAtlas`）及 `TwoPass2x` 虚拟分块级联精修。
@@ -39,7 +39,7 @@ APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超�
 
 | 模型家族 | 档位 / 资产 | 适用场景 | 开源协议 |
 | :--- | :--- | :--- | :--- |
-| **EhSR Turbo v4.5（Wave 4.5 Anime-6B 感知蒸馏）** | 2× (`Tile 256`) / 3× & 4× (`Tile 192`) + 内置 1-Ch 黑白漫专模 | 全分辨率 Hexagon v79 `W8A8` 极速感知蒸馏模型（二阶盲退化 + VGG19/GAN），黑白漫自动切 1 通道专模，4× 观感逼近 Anime 6B 且提速 30×+ | Apache-2.0 |
+| **EhSR Turbo v4.5（Wave 4.5 Anime-6B 感知蒸馏）** | 2× (`Tile 320`) / 3× & 4× (`Tile 256`, `ov=10`) + 内置 1-Ch 黑白漫专模 | 全分辨率 Hexagon v79 `W8A8` 极速感知蒸馏模型（二阶盲退化 + VGG19/GAN），黑白漫自动切 1 通道专模，4× 观感逼近 Anime 6B 且提速 40×+ | Apache-2.0 |
 | **AnimeVideo v3**（默认静图） | 2× / 3× / 4× | 推理快，漫图线条、网点与对白文字均衡 | BSD-3-Clause |
 | **Real-CUGAN 保守版** | 2× / 3× / 4× | 对细小日漫笔画保守，极低振铃伪影（离线支持混合 `ENAF` 提速） | MIT |
 | **APISR RRDB** | 2× / 4× | 6-RRDB 网络，擅长重建手绘线稿与修复压缩伪影（离线支持 `ENAF` 提速） | MIT |
@@ -76,6 +76,10 @@ APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超�
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
 
 ## 2026/12/11
+### EhViewer Enhanced v2.0.2.10-enhance.17
+- **`EhSR Turbo v4.5` Hexagon v79 VTCM 分块几何寻优（0 画质损失）**：经 SM8750 8 MB VTCM 三轮硅片横评，将 `2×` 升级至 **`Tile 320, overlap = 10`**（`1200×1700` 分块 `48 → 24` 减半）、`3× / 4×` 升级至 **`Tile 256, overlap = 10`**（`480×704` 分块 `15 → 6` 减少 60%），重设静态形状 `0` 比特漂移、全图 PSNR 差距 `≤ 0.03 dB`；真机 `rgb_x4 / luma_x4` 最快双双突破 **`9 ms`**（较 `Anime 6B` 提速 **`40.8×`**）、`luma_x3` 降至 **`5 ms`**、`rgb_x2` 降至 **`24 ms`**（提速 `~23%`）
+- **在线阅读缓存 `EnhanceDiskCache` 升级 100% 数学无损极速 `.ehimg`**：`sr_ehimg.cpp` 新增 `FMT_AUTO` 单遍 NEON 早退无损探测（黑白自动 `Luma8`、彩图 `RGB24`、透明 `RGBA32`）与 `256 KiB` 定长分块流式写入（零大 `ByteArray` 分配），读取侧采用 `pread` + `ImageSizeGuard` + `mmap` 零拷贝大核直解并兼容既有缓存，消除在线预加载 `WebP q92` 二次有损压缩与 `120+ ms` 编码开销（8.16 MP 黑白页落盘低至 `9.7–15.5 ms`、并发回读 `18–23 ms`）
+
 ### EhViewer Enhanced v2.0.2.10-enhance.16
 - **Wave 4.5 全分辨率感知重构 `EhSR Turbo v4.5`（6 模型总重再降至 `2.38 MiB`）**：取消 `S2D(2)` 空间砍半，全部 `2×/3×/4×` 彩图与 1 通道黑白漫专模升级为全分辨率 `EhSRFullRes`（`C=64, B=8/10/12`，`Tile 256/192/192`）与每 4 块周期残差跳连，根治低清压缩图 4× 肉眼发糊问题并保持旧 `ehsr_v4` 配置无缝兼容
 - **`Real-ESRGAN Anime 6B` 全倍率感知蒸馏 + 二阶盲退化 + UNet-SN GAN + 感知 W8A8 QAT**：引入 35% Real-ESRGAN 二阶盲退化（双阶段高斯/2D sinc 振铃滤波 + 双重压缩）、4 层 VGG19 与 `UNetDiscriminatorSN` GAN 精修，搭配残差链 `SmoothQuant` 与 100% 冻结 FP32 感知 QAT（6 款模型 `W8A8 vs FP32 = 42.83–48.49 dB`）

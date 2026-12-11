@@ -1030,7 +1030,16 @@ public abstract class GalleryProvider {
         manager.submitDiskIo(() -> {
             Image cachedImg = null;
             boolean delivered = false;
+            int prevPrio = android.os.Process.THREAD_PRIORITY_BACKGROUND;
+            boolean prioRaised = false;
             try {
+                try {
+                    prevPrio = android.os.Process.getThreadPriority(android.os.Process.myTid());
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
+                    prioRaised = true;
+                } catch (Throwable ignored) {
+                    // Ignored in pure JVM unit tests.
+                }
                 if (isEnhanceJobStale(manager, submitGen, targetModelId, animatedHint, targetScaleMode, effHintVfi, cancelFlag, null)) {
                     return;
                 }
@@ -1069,6 +1078,12 @@ public abstract class GalleryProvider {
                     handleDiskCacheDecodeMiss(index, targetModelId, targetScale, notifyAsEnhanced, manager);
                 }
             } finally {
+                if (prioRaised) {
+                    try {
+                        android.os.Process.setThreadPriority(prevPrio);
+                    } catch (Throwable ignored) {
+                    }
+                }
                 mPendingDiskDecodes.remove(index, cancelFlag);
                 if (cachedImg != null && !cachedImg.isRecycled()) {
                     cachedImg.recycle();

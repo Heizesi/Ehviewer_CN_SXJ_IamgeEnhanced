@@ -6,6 +6,29 @@
 
 ---
 
+## [v2.0.2.10-enhance.17] - 2026-12-11
+
+> `versionCode: 128` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.17)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.16` 覆盖升级）
+
+### Wave 6A：`EhSR Turbo v4.5` Hexagon v79 VTCM 分块几何寻优与在线阅读缓存无损 `.ehimg` 升级
+- **`EhSR Turbo v4.5` 零重训 VTCM 分块几何寻优（`Tile 320 / 256` + `overlap = 10`）**：
+  - 新增 `tools/wave4_sr/retarget_tile_wave4.py` 无损重设全卷积 QDQ ONNX 静态 Tile 尺寸并清理孤立 I/O 初始值，经 ORT 核验与原模型内部像素 **`0` 比特误差**（`bit_exact_interior_diff = 0`）。
+  - 在骁龙 8 Elite（Hexagon v79 `8 MB VTCM`）真机完成 `Tile 192 / 224 / 256 / 320 / 384` 与 `overlap = 8 / 10 / 12 / 16` 三轮硅片横评：
+    - **`2×` 锁定 `Tile 320, overlap = 10`**：规避全分辨率 `C=64` 在 `Tile 384`（单层 `9.44 MB > 8 MB VTCM`）触发的 DDR Spill，稳驻片上 VTCM 并将 `1200×1700` 分块数由 `48` 减半至 **`24`**；
+    - **`3× / 4×` 锁定 `Tile 256, overlap = 10`**：稳驻片上 VTCM 并将 `480×704` 分块数由 `15` 骤降至 **`6`**（`-60%`）；
+    - **`overlap = 10` 黄金重叠度**：与 `overlap = 8` 分块数完全一致，同时跨缝带 PSNR 高出 **`3.6–5.1 dB`**（接缝 `MAE = 0.019–0.140 / 255`，全图相对整图单遍直出 PSNR 差距 `≤ 0.03 dB`）。
+- **在线阅读 `EnhanceDiskCache` 升级为 100% 数学无损极速 `.ehimg`（`sr_ehimg.cpp` + `NativeEhimgBridge.kt` + `EnhanceDiskCache.kt` + `GalleryProvider.java`）**：
+  - `sr_ehimg.cpp` 新增 `kFmtAuto = 0` 单遍 ARM64 NEON 早退无损探测（全图严格 `A == 255 && R == G == B` 自动采用 `Luma8 1 B/px`，遇彩色像素早退切 `RGB24 3 B/px`，含透明像素早退切 `RGBA32 4 B/px`，`0` 像素误差）与 `nativeEncodeBitmapToStream`（`256 KiB` 定长分块直写 `DiskLruCache` 输出流，消除 `8–15 MiB` 大 `ByteArray` Java 堆分配）。
+  - 读取侧采用 `FileInputStream` `pread` 32B 头探测 + `ImageSizeGuard` 前置门禁 + `mmap` 零拷贝直解，命中缓存解码期间临时将后台 I/O 线程提权至 `THREAD_PRIORITY_DEFAULT`，100% 向后兼容既有 `.webp / .png / .mp4` 缓存条目，并将默认在线磁盘缓存配额扩展至 `512–1536 MiB`。
+
+### 验证结果
+- **骁龙 8 Elite（`HONOR PTP-AN70 / SM8750`，`direct_qnn_ion`）真机实测**：
+  - **`ehsr_v4_rgb_x4` & `ehsr_v4_luma_x4`**（`480×704 → 1920×2816`，`Tile 256, ov=10`，6 tiles）：单页最快双双突破个位数至 **`9 ms`**（较 `Real-ESRGAN Anime 6B` 提速 **`40.8×`**、较 `AnimeVideo v3 4×` 提速 **`4.67×`**）。
+  - **`ehsr_v4_luma_x3` & `ehsr_v4_rgb_x3`**（`480×704 → 1440×2112`，`Tile 256, ov=10`，6 tiles）：单页最快降至 **`5 ms`**（原 `8.0 ms`）与 **`16 ms`**（原 `17.0 ms`）。
+  - **`ehsr_v4_rgb_x2` & `ehsr_v4_luma_x2`**（`1200×1700 → 2400×3400`，`Tile 320, ov=10`，24 tiles）：单页最快降至 **`24 ms`**（原 `31.3 ms`，提速 **`~23%`**）与 **`26 ms`**（原 `29.0 ms`）。
+  - **在线 `.ehimg` 无损缓存读写**：`1440×2112` 黑白页落盘 **`6.0–7.2 ms`**（`1.5 MiB`）、`1920×2816 (4×)` 黑白页落盘 **`10.6–12.3 ms`**（`3.2 MiB`）、`2400×3400 (8.16 MP)` 黑白页落盘 **`9.7–15.5 ms`**（`3.3 MiB`）且双页并发 `mmap` 回读 **`18.0–23.0 ms`**，彻底消除此前在线预超分 `WebP q92` 的二次有损压缩与 `120+ ms` 编码延迟。
+  - 全套 `18` 个测试套件 / `105` 个增强、阅读器与版本 JVM 单测全部通过（新增 `EnhanceDiskCacheEhimgTest`）；签名 Release APK 全部 `18 / 18` 个 Android AArch64 `.so` 通过 `0x4000`（16KB）页对齐与签名校验。
+
 ## [v2.0.2.10-enhance.16] - 2026-12-11
 
 > `versionCode: 127` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.16)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.15` 覆盖升级）

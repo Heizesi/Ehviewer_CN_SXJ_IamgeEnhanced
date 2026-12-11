@@ -47,6 +47,7 @@ namespace {
 
 constexpr uint8_t kMagic[8] = {'E', 'H', 'I', 'M', 'G', '1', 0, 0};
 constexpr size_t kHeaderSize = 32;
+constexpr uint32_t kFmtAuto = 0U;
 constexpr uint32_t kFmtLuma8 = 1U;
 constexpr uint32_t kFmtRgb24 = 2U;
 constexpr uint32_t kFmtRgba32 = 3U;
@@ -667,6 +668,83 @@ static std::string jstringToStr(JNIEnv *env, jstring s) {
     return out;
 }
 
+/**
+ * Bit-exact lossless pixel format detector with NEON early-exit:
+ * - Returns kFmtRgba32 immediately upon seeing any alpha != 255 (when !knownOpaque).
+ * - Returns kFmtRgb24 immediately when knownOpaque && any pixel has R != G || G != B.
+ * - Returns kFmtLuma8 iff every pixel satisfies A == 255 && R == G == B (0 bit error on Luma8 roundtrip).
+ */
+static uint32_t detectLosslessPixelFormat(
+        const uint8_t *srcBase,
+        uint32_t srcStride,
+        uint32_t width,
+        uint32_t height,
+        bool knownOpaque) {
+    bool stillMono = true;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t *row = srcBase + static_cast<size_t>(y) * srcStride;
+        uint32_t x = 0;
+#if EHIMG_USE_NEON
+        if (stillMono) {
+            for (; x + 16U <= width; x += 16U) {
+                const uint8x16x4_t rgba = vld4q_u8(row + static_cast<size_t>(x) * 4U);
+                if (!knownOpaque && vminvq_u8(rgba.val[3]) != 255U) {
+                    return kFmtRgba32;
+                }
+                const uint8x16_t diff = vorrq_u8(
+                        veorq_u8(rgba.val[0], rgba.val[1]),
+                        veorq_u8(rgba.val[1], rgba.val[2]));
+                if (vmaxvq_u8(diff) != 0U) {
+                    stillMono = false;
+                    if (knownOpaque) {
+                        return kFmtRgb24;
+                    }
+                    x += 16U;
+                    break;
+                }
+            }
+        }
+        if (!stillMono && !knownOpaque) {
+            for (; x + 16U <= width; x += 16U) {
+                const uint8x16x4_t rgba = vld4q_u8(row + static_cast<size_t>(x) * 4U);
+                if (vminvq_u8(rgba.val[3]) != 255U) {
+                    return kFmtRgba32;
+                }
+            }
+        }
+#endif
+        for (; x < width; ++x) {
+            const uint8_t *p = row + static_cast<size_t>(x) * 4U;
+            if (!knownOpaque && p[3] != 255U) {
+                return kFmtRgba32;
+            }
+            if (stillMono && (p[0] != p[1] || p[1] != p[2])) {
+                stillMono = false;
+                if (knownOpaque) {
+                    return kFmtRgb24;
+                }
+            }
+        }
+        if (!stillMono && knownOpaque) {
+            return kFmtRgb24;
+        }
+    }
+    return stillMono ? kFmtLuma8 : kFmtRgb24;
+}
+
+static inline uint32_t resolveEffectiveFormat(
+        uint32_t requestedFormat,
+        const uint8_t *pixels,
+        uint32_t stride,
+        uint32_t width,
+        uint32_t height,
+        bool knownOpaque) {
+    if (requestedFormat == kFmtAuto) {
+        return detectLosslessPixelFormat(pixels, stride, width, height, knownOpaque);
+    }
+    return requestedFormat;
+}
+
 }  // namespace
 
 extern "C" {
@@ -678,7 +756,8 @@ Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToFile(
         jobject srcBitmap,
         jstring outPathObj,
         jint pixelFormat) {
-    if (!srcBitmap || !outPathObj || bppForFormat(static_cast<uint32_t>(pixelFormat)) == 0U) {
+    const uint32_t reqFmt = static_cast<uint32_t>(pixelFormat);
+    if (!srcBitmap || !outPathObj || (reqFmt != kFmtAuto && bppForFormat(reqFmt) == 0U)) {
         return -1L;
     }
     const std::string outPath = jstringToStr(env, outPathObj);
@@ -686,6 +765,13 @@ Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToFile(
 
     ScopedBitmapLock lock;
     if (!lock.lock(env, srcBitmap)) return -1L;
+    const uint32_t effFmt = resolveEffectiveFormat(
+            reqFmt,
+            static_cast<const uint8_t *>(lock.pixels),
+            lock.info.stride,
+            lock.info.width,
+            lock.info.height,
+            /*knownOpaque=*/false);
 
     FILE *fp = std::fopen(outPath.c_str(), "wb");
     if (!fp) return -1L;
@@ -703,7 +789,7 @@ Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToFile(
             lock.info.stride,
             lock.info.width,
             lock.info.height,
-            static_cast<uint32_t>(pixelFormat),
+            effFmt,
             [&](const uint8_t *ptr, size_t n) -> bool {
                 if (std::fwrite(ptr, 1, n, fp) != n) return false;
                 writtenTotal += static_cast<int64_t>(n);
@@ -720,17 +806,125 @@ Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToFile(
     return static_cast<jlong>(writtenTotal);
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToStream(
+        JNIEnv *env,
+        jclass,
+        jobject srcBitmap,
+        jobject outStreamObj,
+        jint pixelFormat,
+        jboolean knownOpaque) {
+    const uint32_t reqFmt = static_cast<uint32_t>(pixelFormat);
+    if (!srcBitmap || !outStreamObj || (reqFmt != kFmtAuto && bppForFormat(reqFmt) == 0U)) {
+        return JNI_FALSE;
+    }
+    jclass streamCls = env->GetObjectClass(outStreamObj);
+    if (!streamCls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return JNI_FALSE;
+    }
+    const jmethodID midWrite = env->GetMethodID(streamCls, "write", "([BII)V");
+    env->DeleteLocalRef(streamCls);
+    if (!midWrite || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return JNI_FALSE;
+    }
+
+    constexpr size_t kChunkCap = 256U * 1024U;
+    std::vector<uint8_t> stageBuf;
+    try {
+        stageBuf.resize(kChunkCap);
+    } catch (const std::bad_alloc &) {
+        return JNI_FALSE;
+    }
+    jbyteArray jChunk = env->NewByteArray(static_cast<jsize>(kChunkCap));
+    if (!jChunk || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return JNI_FALSE;
+    }
+
+    ScopedBitmapLock lock;
+    if (!lock.lock(env, srcBitmap)) {
+        env->DeleteLocalRef(jChunk);
+        return JNI_FALSE;
+    }
+    const uint32_t effFmt = resolveEffectiveFormat(
+            reqFmt,
+            static_cast<const uint8_t *>(lock.pixels),
+            lock.info.stride,
+            lock.info.width,
+            lock.info.height,
+            knownOpaque == JNI_TRUE);
+
+    size_t staged = 0;
+    int64_t writtenTotal = 0;
+    auto flushStaged = [&]() -> bool {
+        if (staged == 0) return true;
+        env->SetByteArrayRegion(
+                jChunk, 0, static_cast<jsize>(staged),
+                reinterpret_cast<const jbyte *>(stageBuf.data()));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        env->CallVoidMethod(outStreamObj, midWrite, jChunk, 0, static_cast<jint>(staged));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        writtenTotal += static_cast<int64_t>(staged);
+        staged = 0;
+        return true;
+    };
+
+    bool ok = encodeBitmapToSink(
+            static_cast<const uint8_t *>(lock.pixels),
+            lock.info.stride,
+            lock.info.width,
+            lock.info.height,
+            effFmt,
+            [&](const uint8_t *ptr, size_t n) -> bool {
+                size_t off = 0;
+                while (off < n) {
+                    const size_t avail = kChunkCap - staged;
+                    const size_t copyN = std::min(avail, n - off);
+                    std::memcpy(stageBuf.data() + staged, ptr + off, copyN);
+                    staged += copyN;
+                    off += copyN;
+                    if (staged == kChunkCap && !flushStaged()) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+    lock.unlock();
+
+    if (ok) {
+        ok = flushStaged();
+    }
+    env->DeleteLocalRef(jChunk);
+    return (ok && writtenTotal >= static_cast<int64_t>(kHeaderSize)) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToBytes(
         JNIEnv *env,
         jclass,
         jobject srcBitmap,
         jint pixelFormat) {
-    if (!srcBitmap || bppForFormat(static_cast<uint32_t>(pixelFormat)) == 0U) {
+    const uint32_t reqFmt = static_cast<uint32_t>(pixelFormat);
+    if (!srcBitmap || (reqFmt != kFmtAuto && bppForFormat(reqFmt) == 0U)) {
         return nullptr;
     }
     ScopedBitmapLock lock;
     if (!lock.lock(env, srcBitmap)) return nullptr;
+    const uint32_t effFmt = resolveEffectiveFormat(
+            reqFmt,
+            static_cast<const uint8_t *>(lock.pixels),
+            lock.info.stride,
+            lock.info.width,
+            lock.info.height,
+            /*knownOpaque=*/false);
 
     std::vector<uint8_t> outBytes;
     try {
@@ -742,7 +936,7 @@ Java_com_hippo_ehviewer_enhance_NativeEhimgBridge_nativeEncodeBitmapToBytes(
             lock.info.stride,
             lock.info.width,
             lock.info.height,
-            static_cast<uint32_t>(pixelFormat),
+            effFmt,
             [&](const uint8_t *ptr, size_t n) -> bool {
                 try {
                     outBytes.insert(outBytes.end(), ptr, ptr + n);

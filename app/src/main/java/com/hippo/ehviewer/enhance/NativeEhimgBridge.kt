@@ -20,6 +20,7 @@ import android.graphics.Bitmap
 import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.FileInputStream
+import java.io.OutputStream
 
 /**
  * JNI bridge for the Wave 5 ultra-fast lossless `EHIMG1` local offline cache format
@@ -33,9 +34,20 @@ import java.io.FileInputStream
 object NativeEhimgBridge {
 
     const val EXTENSION = "ehimg"
+    const val FMT_AUTO = 0
     const val FMT_LUMA8 = 1
     const val FMT_RGB24 = 2
     const val FMT_RGBA32 = 3
+    private const val HEADER_SIZE = 32
+
+    @Volatile
+    private var nativeProbeState: Int = 0 // 0=unknown, 1=available, -1=unavailable
+
+    sealed class StreamDecodeResult {
+        object NotEhimg : StreamDecodeResult()
+        object RejectedOrFailed : StreamDecodeResult()
+        data class Decoded(val bitmap: Bitmap) : StreamDecodeResult()
+    }
 
     private val MAGIC = byteArrayOf(
         'E'.code.toByte(),
@@ -55,6 +67,53 @@ object NativeEhimgBridge {
             if (bytes[i] != MAGIC[i]) return false
         }
         return true
+    }
+
+    /**
+     * Pure-JVM parser for the 32-byte `EHIMG1` header returning `[width, height, pixelFormat]`,
+     * or `null` if [bytes] is not a valid `EHIMG1` header.
+     */
+    @JvmStatic
+    fun parseHeaderMeta(bytes: ByteArray?): IntArray? {
+        if (bytes == null || bytes.size < HEADER_SIZE || !hasMagicHeader(bytes)) return null
+        val w = readLe32(bytes, 8)
+        val h = readLe32(bytes, 12)
+        val fmt = readLe32(bytes, 16)
+        val sh = readLe32(bytes, 20)
+        val sc = readLe32(bytes, 24)
+        val flags = readLe32(bytes, 28)
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return null
+        if (fmt !in FMT_LUMA8..FMT_RGBA32) return null
+        if (sh <= 0 || sh > h) return null
+        val expectedStrips = (h + sh - 1) / sh
+        if (sc != expectedStrips) return null
+        if ((flags and 1.inv()) != 0) return null
+        return intArrayOf(w, h, fmt)
+    }
+
+    private fun readLe32(b: ByteArray, off: Int): Int {
+        return (b[off].toInt() and 0xFF) or
+            ((b[off + 1].toInt() and 0xFF) shl 8) or
+            ((b[off + 2].toInt() and 0xFF) shl 16) or
+            ((b[off + 3].toInt() and 0xFF) shl 24)
+    }
+
+    @JvmStatic
+    fun isAvailable(): Boolean {
+        val st = nativeProbeState
+        if (st != 0) return st > 0
+        return try {
+            NativeTileBridge.ensureLoaded()
+            nativeProbeFdHeader(-1, IntArray(3))
+            nativeProbeState = 1
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            nativeProbeState = -1
+            false
+        } catch (_: Throwable) {
+            nativeProbeState = -1
+            false
+        }
     }
 
     @JvmStatic
@@ -95,6 +154,63 @@ object NativeEhimgBridge {
             nativeEncodeBitmapToBytes(srcBitmap, pixelFormat)
         } catch (_: UnsatisfiedLinkError) {
             null
+        }
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun encodeBitmapToStream(
+        srcBitmap: Bitmap,
+        outStream: OutputStream,
+        pixelFormat: Int = FMT_AUTO,
+        knownOpaque: Boolean = !srcBitmap.hasAlpha(),
+    ): Boolean {
+        if (srcBitmap.isRecycled) return false
+        return try {
+            NativeTileBridge.ensureLoaded()
+            nativeEncodeBitmapToStream(srcBitmap, outStream, pixelFormat, knownOpaque)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Zero-heap-copy `FileInputStream` probe + validated `mmap` decode.
+     * Uses `pread(..., 0)` so non-`EHIMG1` streams preserve their file offset at `0` untouched.
+     */
+    @JvmStatic
+    fun decodeFileStreamChecked(
+        fis: FileInputStream,
+        validator: (width: Int, height: Int, pixelFormat: Int) -> Boolean,
+    ): StreamDecodeResult {
+        if (!isAvailable()) return StreamDecodeResult.NotEhimg
+        return try {
+            ParcelFileDescriptor.dup(fis.fd).use { dup ->
+                val fd = dup.fd
+                val meta = IntArray(3)
+                if (!nativeProbeFdHeader(fd, meta)) {
+                    return StreamDecodeResult.NotEhimg
+                }
+                val w = meta[0]
+                val h = meta[1]
+                val fmt = meta[2]
+                if (w <= 0 || h <= 0 || !validator(w, h, fmt)) {
+                    return StreamDecodeResult.RejectedOrFailed
+                }
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.setHasAlpha(fmt == FMT_RGBA32)
+                if (!nativeDecodeFdIntoBitmap(fd, bmp)) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    return StreamDecodeResult.RejectedOrFailed
+                }
+                StreamDecodeResult.Decoded(bmp)
+            }
+        } catch (_: OutOfMemoryError) {
+            StreamDecodeResult.RejectedOrFailed
+        } catch (_: Throwable) {
+            StreamDecodeResult.NotEhimg
         }
     }
 
@@ -190,6 +306,14 @@ object NativeEhimgBridge {
 
     @JvmStatic
     external fun nativeEncodeBitmapToFile(srcBitmap: Bitmap, outPath: String, pixelFormat: Int): Long
+
+    @JvmStatic
+    external fun nativeEncodeBitmapToStream(
+        srcBitmap: Bitmap,
+        outStream: OutputStream,
+        pixelFormat: Int,
+        knownOpaque: Boolean,
+    ): Boolean
 
     @JvmStatic
     external fun nativeEncodeBitmapToBytes(srcBitmap: Bitmap, pixelFormat: Int): ByteArray?

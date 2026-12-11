@@ -29,11 +29,12 @@ import java.io.File
 import java.io.FileInputStream
 
 /**
- * Dedicated LRU disk cache for 2x NPU-enhanced page images.
+ * Dedicated LRU disk cache for NPU-enhanced page images.
  *
- * Stores WebP-encoded 2x bitmaps separately from original image caches and gallery downloads so
- * `GalleryProvider2.save` always preserves originals while lookahead and revisited pages decode
- * directly into RAM without re-running NPU inference.
+ * Stores lossless `EHIMG1-LZ4` static bitmaps (with legacy WebP/PNG fallback) and `.mp4` animated
+ * outputs separately from original image caches and gallery downloads so `GalleryProvider2.save`
+ * always preserves originals while lookahead and revisited pages decode directly into RAM via
+ * zero-copy `mmap` without re-running NPU inference.
  */
 class EnhanceDiskCache @JvmOverloads constructor(
     cacheDir: File,
@@ -103,6 +104,16 @@ class EnhanceDiskCache @JvmOverloads constructor(
             return false
         }
 
+        val key = entryKey(galleryKey, index, modelId, scale)
+        if (compressFormatOverride == null &&
+            bitmap.config == Bitmap.Config.ARGB_8888 &&
+            NativeEhimgBridge.isAvailable()
+        ) {
+            if (putEhimgStream(key, bitmap, index, modelId, scale)) {
+                return true
+            }
+        }
+
         if (compressFormatOverride == null &&
             bitmap.config == Bitmap.Config.ARGB_8888 &&
             NativeAnimBridge.isAvailable()
@@ -119,7 +130,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
             }
             if (nativeBytes != null && nativeBytes.isNotEmpty()) {
                 return diskCache.put(
-                    entryKey(galleryKey, index, modelId, scale),
+                    key,
                     ByteArrayInputStream(nativeBytes),
                 )
             }
@@ -137,7 +148,56 @@ class EnhanceDiskCache @JvmOverloads constructor(
         if (!ok || baos.size() <= 0) {
             return false
         }
-        return diskCache.put(entryKey(galleryKey, index, modelId, scale), ByteArrayInputStream(baos.toByteArray()))
+        return diskCache.put(key, ByteArrayInputStream(baos.toByteArray()))
+    }
+
+    private fun putEhimgStream(
+        key: String,
+        bitmap: Bitmap,
+        index: Int,
+        modelId: String,
+        scale: Int,
+    ): Boolean {
+        val t0 = System.nanoTime()
+        val outPipe = diskCache.getOutputStreamPipe(key)
+        var encodedOk = false
+        var pipeOpened = false
+        try {
+            outPipe.obtain()
+            outPipe.open().use { os ->
+                pipeOpened = true
+                encodedOk = NativeEhimgBridge.encodeBitmapToStream(
+                    srcBitmap = bitmap,
+                    outStream = os,
+                    pixelFormat = NativeEhimgBridge.FMT_AUTO,
+                    knownOpaque = !bitmap.hasAlpha(),
+                )
+            }
+        } catch (t: Throwable) {
+            EnhanceLog.w("EnhanceDiskCache ehimg encode failed (index=$index, model=$modelId, scale=${scale}x): ${t.message}")
+            encodedOk = false
+        } finally {
+            if (pipeOpened) {
+                try {
+                    outPipe.close()
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                outPipe.release()
+            } catch (_: Throwable) {
+            }
+        }
+        if (!encodedOk && pipeOpened) {
+            diskCache.remove(key)
+        } else if (encodedOk) {
+            val ms = (System.nanoTime() - t0) / 1_000_000.0
+            EnhanceLog.d(
+                "EnhanceDiskCache put ehimg: index=$index, model=$modelId, scale=${scale}x, " +
+                    "size=${bitmap.width}x${bitmap.height}, encodeMs=${"%.2f".format(java.util.Locale.US, ms)}",
+            )
+        }
+        return encodedOk
     }
 
     @JvmOverloads
@@ -200,6 +260,25 @@ class EnhanceDiskCache @JvmOverloads constructor(
             pipe.obtain()
             pipe.open().use { stream ->
                 if (stream is FileInputStream) {
+                    val t0 = System.nanoTime()
+                    when (val ehimg = decodeEhimgStream(stream, cleanScale, config, maxMemoryCacheBytes)) {
+                        is NativeEhimgBridge.StreamDecodeResult.Decoded -> {
+                            val bmp = ehimg.bitmap
+                            val ms = (System.nanoTime() - t0) / 1_000_000.0
+                            EnhanceLog.d(
+                                "EnhanceDiskCache hit ehimg: index=$index, model=$modelId, scale=${cleanScale}x, " +
+                                    "size=${bmp.width}x${bmp.height}, decodeMs=${"%.2f".format(java.util.Locale.US, ms)}",
+                            )
+                            val img = Image.create(bmp)
+                            if (img == null && !bmp.isRecycled) {
+                                bmp.recycle()
+                            }
+                            return img
+                        }
+                        NativeEhimgBridge.StreamDecodeResult.RejectedOrFailed -> return null
+                        NativeEhimgBridge.StreamDecodeResult.NotEhimg -> Unit
+                    }
+
                     val probe = AnimatedImageDetector.inspectAnimatedStream(stream)
                     if (probe != null && probe.animatedOrVideo) {
                         val outW = probe.width
@@ -284,22 +363,28 @@ class EnhanceDiskCache @JvmOverloads constructor(
         scale: Int = EnhanceConfig.FIXED_SCALE,
     ): Bitmap? {
         val cleanScale = scale.coerceIn(2, 4)
-        val bytes = readEntryBytes(galleryKey, index, modelId, cleanScale) ?: return null
-        return decodeStaticBitmapFromBytes(bytes, index, modelId, cleanScale, config, maxMemoryCacheBytes)
-    }
-
-    private fun readEntryBytes(galleryKey: String, index: Int, modelId: String, scale: Int): ByteArray? {
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return null
         }
-        val key = entryKey(galleryKey, index, modelId, scale)
+        val key = entryKey(galleryKey, index, modelId, cleanScale)
         val pipe = diskCache.getInputStreamPipe(key) ?: return null
-        val bytes = try {
+        try {
             pipe.obtain()
-            pipe.open().use { it.readBytes() }
+            pipe.open().use { stream ->
+                if (stream is FileInputStream) {
+                    when (val ehimg = decodeEhimgStream(stream, cleanScale, config, maxMemoryCacheBytes)) {
+                        is NativeEhimgBridge.StreamDecodeResult.Decoded -> return ehimg.bitmap
+                        NativeEhimgBridge.StreamDecodeResult.RejectedOrFailed -> return null
+                        NativeEhimgBridge.StreamDecodeResult.NotEhimg -> Unit
+                    }
+                }
+                val bytes = stream.readBytes()
+                if (bytes.isEmpty()) return null
+                return decodeStaticBitmapFromBytes(bytes, index, modelId, cleanScale, config, maxMemoryCacheBytes)
+            }
         } catch (t: Throwable) {
-            EnhanceLog.w("EnhanceDiskCache read failed (index=$index, model=$modelId, scale=${scale}x): ${t.message}")
-            null
+            EnhanceLog.w("EnhanceDiskCache decodeBitmap failed (index=$index, model=$modelId, scale=${cleanScale}x): ${t.message}")
+            return null
         } finally {
             try {
                 pipe.close()
@@ -309,8 +394,40 @@ class EnhanceDiskCache @JvmOverloads constructor(
                 pipe.release()
             } catch (_: Throwable) {
             }
-        } ?: return null
-        return bytes.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun isStaticSizeAllowed(
+        outWidth: Int,
+        outHeight: Int,
+        scale: Int,
+        config: EnhanceConfig,
+        maxMemoryCacheBytes: Long,
+    ): Boolean {
+        if (outWidth < scale || outHeight < scale) return false
+        val origW = outWidth / scale
+        val origH = outHeight / scale
+        val decision = ImageSizeGuard.evaluate(
+            config = config,
+            width = origW,
+            height = origH,
+            animated = false,
+            wasDownsampled = false,
+            maxCacheBytes = maxMemoryCacheBytes,
+            requestedScaleOverride = scale,
+        )
+        return decision.allowed && decision.resolvedScale == scale
+    }
+
+    private fun decodeEhimgStream(
+        stream: FileInputStream,
+        scale: Int,
+        config: EnhanceConfig,
+        maxMemoryCacheBytes: Long,
+    ): NativeEhimgBridge.StreamDecodeResult {
+        return NativeEhimgBridge.decodeFileStreamChecked(stream) { outW, outH, _ ->
+            isStaticSizeAllowed(outW, outH, scale, config, maxMemoryCacheBytes)
+        }
     }
 
     private fun decodeStaticBitmapFromBytes(
@@ -321,26 +438,19 @@ class EnhanceDiskCache @JvmOverloads constructor(
         config: EnhanceConfig,
         maxMemoryCacheBytes: Long,
     ): Bitmap? {
+        if (NativeEhimgBridge.hasMagicHeader(bytes)) {
+            val meta = NativeEhimgBridge.parseHeaderMeta(bytes) ?: return null
+            if (!isStaticSizeAllowed(meta[0], meta[1], scale, config, maxMemoryCacheBytes)) {
+                return null
+            }
+            return NativeEhimgBridge.decodeBytes(bytes)
+        }
+
         val bounds = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        if (bounds.outWidth < scale || bounds.outHeight < scale) {
-            return null
-        }
-
-        val origW = bounds.outWidth / scale
-        val origH = bounds.outHeight / scale
-        val decision = ImageSizeGuard.evaluate(
-            config = config,
-            width = origW,
-            height = origH,
-            animated = false,
-            wasDownsampled = false,
-            maxCacheBytes = maxMemoryCacheBytes,
-            requestedScaleOverride = scale,
-        )
-        if (!decision.allowed || decision.resolvedScale != scale) {
+        if (!isStaticSizeAllowed(bounds.outWidth, bounds.outHeight, scale, config, maxMemoryCacheBytes)) {
             return null
         }
 
@@ -400,12 +510,12 @@ class EnhanceDiskCache @JvmOverloads constructor(
 
     companion object {
         const val CACHE_DIR_NAME = "image_enhance"
-        const val DEFAULT_DISK_CACHE_BYTES = 320 * 1024 * 1024
+        const val DEFAULT_DISK_CACHE_BYTES = 512 * 1024 * 1024
         private const val WEBP_QUALITY = 92
 
         @JvmStatic
         fun computeMaxSizeBytes(readCacheMb: Int): Int {
-            val clampedMb = (readCacheMb.coerceIn(40, 640).toLong() * 2L).coerceIn(320L, 1024L)
+            val clampedMb = (readCacheMb.coerceIn(40, 640).toLong() * 3L).coerceIn(512L, 1536L)
             return (clampedMb * 1024L * 1024L).toInt()
         }
 

@@ -53,7 +53,7 @@ WAVE4_SPECS: dict[str, Wave4ArchSpec] = {
         num_blocks=8,
         scale=2,
         in_ch=3,
-        tile_size=256,
+        tile_size=320,
         use_residual_skip=True,
     ),
     "ehsr_v4_rgb_x3": Wave4ArchSpec(
@@ -63,7 +63,7 @@ WAVE4_SPECS: dict[str, Wave4ArchSpec] = {
         num_blocks=10,
         scale=3,
         in_ch=3,
-        tile_size=192,
+        tile_size=256,
         use_residual_skip=True,
     ),
     "ehsr_v4_rgb_x4": Wave4ArchSpec(
@@ -73,7 +73,7 @@ WAVE4_SPECS: dict[str, Wave4ArchSpec] = {
         num_blocks=12,
         scale=4,
         in_ch=3,
-        tile_size=192,
+        tile_size=256,
         use_residual_skip=True,
     ),
     "ehsr_v4_luma_x2": Wave4ArchSpec(
@@ -83,7 +83,7 @@ WAVE4_SPECS: dict[str, Wave4ArchSpec] = {
         num_blocks=8,
         scale=2,
         in_ch=1,
-        tile_size=256,
+        tile_size=320,
         use_residual_skip=True,
     ),
     "ehsr_v4_luma_x3": Wave4ArchSpec(
@@ -93,7 +93,7 @@ WAVE4_SPECS: dict[str, Wave4ArchSpec] = {
         num_blocks=10,
         scale=3,
         in_ch=1,
-        tile_size=192,
+        tile_size=256,
         use_residual_skip=True,
     ),
     "ehsr_v4_luma_x4": Wave4ArchSpec(
@@ -103,7 +103,7 @@ WAVE4_SPECS: dict[str, Wave4ArchSpec] = {
         num_blocks=12,
         scale=4,
         in_ch=1,
-        tile_size=192,
+        tile_size=256,
         use_residual_skip=True,
     ),
 }

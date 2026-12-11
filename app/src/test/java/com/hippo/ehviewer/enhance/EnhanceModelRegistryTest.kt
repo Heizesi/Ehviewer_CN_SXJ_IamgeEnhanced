@@ -88,12 +88,12 @@ class EnhanceModelRegistryTest {
             "animejanai_compact_x2" to (2 to 256),
             "animejanai_hd_v3_ultracompact_x2" to (2 to 256),
             "animejanai_hd_v3_suc_x2" to (2 to 256),
-            "ehsr_v4_rgb_x2" to (2 to 256),
-            "ehsr_v4_rgb_x3" to (3 to 192),
-            "ehsr_v4_rgb_x4" to (4 to 192),
-            "ehsr_v4_luma_x2" to (2 to 256),
-            "ehsr_v4_luma_x3" to (3 to 192),
-            "ehsr_v4_luma_x4" to (4 to 192),
+            "ehsr_v4_rgb_x2" to (2 to 320),
+            "ehsr_v4_rgb_x3" to (3 to 256),
+            "ehsr_v4_rgb_x4" to (4 to 256),
+            "ehsr_v4_luma_x2" to (2 to 320),
+            "ehsr_v4_luma_x3" to (3 to 256),
+            "ehsr_v4_luma_x4" to (4 to 256),
         )
         assertEquals(expectedSpecs.keys, models.map { it.id }.toSet())
 
@@ -101,7 +101,9 @@ class EnhanceModelRegistryTest {
             val (expScale, expTile) = expectedSpecs.getValue(spec.id)
             assertEquals("Unexpected scale for ${spec.id}", expScale, spec.scale)
             assertEquals("Unexpected tileSize for ${spec.id}", expTile, spec.tileSize)
-            if (expScale == 4 && expTile >= 160) {
+            if (spec.id.startsWith("ehsr_v4_")) {
+                assertEquals("Expected VTCM-optimal overlap=10 on EhSR v4.5 model ${spec.id}", 10, spec.overlap)
+            } else if (expScale == 4 && expTile >= 160) {
                 assertEquals("Expected overlap=16 on 4x model ${spec.id}", 16, spec.overlap)
             }
             assertEquals(ModelSource.BUILTIN, spec.source)
@@ -116,6 +118,8 @@ class EnhanceModelRegistryTest {
             val luma = registry.findMonochromeCompanion(rgb!!)
             assertNotNull(luma)
             assertEquals("ehsr_v4_luma_x$sc", luma!!.id)
+            assertEquals(rgb.tileSize, luma.tileSize)
+            assertEquals(rgb.overlap, luma.overlap)
         }
     }
 
