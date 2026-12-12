@@ -55,6 +55,14 @@ data class AnimFrameMeta(
     val hasAlpha: Boolean,
 )
 
+data class FusedAnimFrameMeta(
+    val delayMs: Int,
+    val sameAsPrev: Boolean,
+    val hasAlpha: Boolean,
+    val signature: Long,
+    val isMonochrome: Boolean = false,
+)
+
 data class JvmDecodedFrame(
     val argbPixels: IntArray,
     val delayMs: Int,
@@ -574,6 +582,27 @@ object NativeAnimBridge {
     interface AnimDecoderSession : Closeable {
         val header: AnimHeader
         fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta?
+
+        fun nextFrameFused(prevBitmap: Bitmap?, dstBitmap: Bitmap): FusedAnimFrameMeta? {
+            val meta = nextFrame(dstBitmap) ?: return null
+            if (meta.sameAsPrev) {
+                return FusedAnimFrameMeta(
+                    delayMs = meta.delayMs,
+                    sameAsPrev = true,
+                    hasAlpha = meta.hasAlpha,
+                    signature = 0L,
+                    isMonochrome = false,
+                )
+            }
+            val sig = TemporalFrameAnalyzer.computeSignature(dstBitmap)
+            return FusedAnimFrameMeta(
+                delayMs = meta.delayMs,
+                sameAsPrev = false,
+                hasAlpha = meta.hasAlpha,
+                signature = sig,
+                isMonochrome = false,
+            )
+        }
     }
 
     data class EncoderStats(
@@ -587,6 +616,15 @@ object NativeAnimBridge {
     }
 
     interface AnimEncoderSession : Closeable {
+        val supportsTwoPhaseAsyncStage3: Boolean
+            get() = false
+
+        fun bindWorkerThread() {}
+
+        fun unbindWorkerThread() {}
+
+        fun recordUpstreamWaitNs(waitNs: Long) {}
+
         fun addFrame(
             frameBitmap: Bitmap,
             timestampMs: Int,
@@ -596,6 +634,52 @@ object NativeAnimBridge {
             dirtyW: Int = frameBitmap.width,
             dirtyH: Int = frameBitmap.height,
         ): Boolean
+
+        fun addFrameWithSlotMeta(
+            frameBitmap: Bitmap,
+            timestampMs: Int,
+            quality: Int,
+            dirtyX: Int = 0,
+            dirtyY: Int = 0,
+            dirtyW: Int = frameBitmap.width,
+            dirtyH: Int = frameBitmap.height,
+            slotIdx: Int = -1,
+            slotVersion: Long = 0L,
+            sameBaseAsPrev: Boolean = false,
+        ): Boolean {
+            return addFrame(frameBitmap, timestampMs, quality, dirtyX, dirtyY, dirtyW, dirtyH)
+        }
+
+        /**
+         * Stage 3a (under short-hold `RefSlot` read fence): copies only the dirty sub-rectangle
+         * of [curHighResBitmap] into GPU VRAM (`glTexSubImage2D`), allowing the caller to release
+         * [curHighResBitmap] immediately before Stage 3b (`commitStagedFrame`).
+         */
+        fun stageFrameUploadOnly(
+            curHighResBitmap: Bitmap,
+            forVfiTransition: Boolean,
+            dirtyX: Int,
+            dirtyY: Int,
+            dirtyW: Int,
+            dirtyH: Int,
+            slotIdx: Int,
+            slotVersion: Long,
+            sameBaseAsPrev: Boolean,
+        ): Boolean = false
+
+        /**
+         * Stage 3b (runs after `RefSlot` read fence is released): renders any pre-estimated
+         * VFI optical-flow intermediate frames + the staged anchor frame, swaps EGL buffers, and
+         * drains hardware `MediaCodec` into `MediaMuxer`.
+         *
+         * @return Total number of frames emitted (`>= 1` on success, `-1` on fatal encode failure).
+         */
+        fun commitStagedFrame(
+            prevTimestampMs: Int,
+            curTimestampMs: Int,
+            subdivisions: Int,
+            precomputedFields: List<VfiFlowMaskField?>?,
+        ): Int = -1
 
         /**
          * Emits `subdivisions - 1` flow-warped intermediate frames in `(prevTimestampMs, curTimestampMs)`
@@ -611,8 +695,31 @@ object NativeAnimBridge {
             subdivisions: Int,
             flowEstimator: (timestep: Float) -> VfiFlowMaskField?,
             quality: Int = 90,
+            dirtyX: Int = 0,
+            dirtyY: Int = 0,
+            dirtyW: Int = curHighResBitmap.width,
+            dirtyH: Int = curHighResBitmap.height,
+            slotIdx: Int = -1,
+            slotVersion: Long = 0L,
+            sameBaseAsPrev: Boolean = false,
         ): Int {
-            return if (addFrame(curHighResBitmap, curTimestampMs, quality)) 1 else -1
+            return if (addFrameWithSlotMeta(
+                    frameBitmap = curHighResBitmap,
+                    timestampMs = curTimestampMs,
+                    quality = quality,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                )
+            ) {
+                1
+            } else {
+                -1
+            }
         }
 
         /**
@@ -645,7 +752,8 @@ object NativeAnimBridge {
     ) : AnimDecoderSession {
         @Volatile
         private var nativeHandle: Long = handle
-        private val metaScratch = IntArray(3)
+        private val metaScratch = IntArray(4)
+        private val sigScratch = LongArray(1)
 
         override fun nextFrame(dstBitmap: Bitmap): AnimFrameMeta? {
             val h = nativeHandle
@@ -659,6 +767,23 @@ object NativeAnimBridge {
                 delayMs = metaScratch[0],
                 sameAsPrev = metaScratch[1] != 0,
                 hasAlpha = metaScratch[2] != 0,
+            )
+        }
+
+        override fun nextFrameFused(prevBitmap: Bitmap?, dstBitmap: Bitmap): FusedAnimFrameMeta? {
+            val h = nativeHandle
+            if (h == 0L) {
+                return null
+            }
+            if (!nativeAnimDecoderNextFrameFused(h, prevBitmap, dstBitmap, metaScratch, sigScratch)) {
+                return null
+            }
+            return FusedAnimFrameMeta(
+                delayMs = metaScratch[0],
+                sameAsPrev = metaScratch[1] != 0,
+                hasAlpha = metaScratch[2] != 0,
+                signature = sigScratch[0],
+                isMonochrome = metaScratch[3] != 0,
             )
         }
 
@@ -752,6 +877,26 @@ object NativeAnimBridge {
         handle: Long,
         dstBitmap: Bitmap,
         outFrameMeta: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeAnimDecoderNextFrameFused(
+        handle: Long,
+        prevBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        outFrameMeta: IntArray,
+        outSig: LongArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeUploadBitmapSubRectGl(
+        bitmap: Bitmap,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        isGles3: Boolean,
+        fullInit: Boolean,
     ): Boolean
 
     @JvmStatic
@@ -897,6 +1042,68 @@ object NativeAnimBridge {
     ): Boolean
 
     @JvmStatic
+    external fun nativeEstimateBlockMotionV2(
+        curBitmap: Bitmap,
+        baseRefBitmap: Bitmap,
+        altRefBitmap: Bitmap?,
+        baseSlotIdx: Int,
+        altSlotIdx: Int,
+        scale: Int,
+        format: Int,
+        maxShift: Int,
+        zeroDiffDirtyBlocks: ByteArray,
+        warpChainAges: ByteArray?,
+        prevTmvpHrMvX: ShortArray?,
+        prevTmvpHrMvY: ShortArray?,
+        outMbMvX: ShortArray,
+        outMbMvY: ShortArray,
+        outWarpedMbMask: ByteArray,
+        outHrMvX8: ShortArray,
+        outHrMvY8: ShortArray,
+        outState8: ByteArray,
+        outRefSlot8: ByteArray,
+        outResidualDirty8x8: ByteArray,
+        outNextTmvpHrMvX: ShortArray?,
+        outNextTmvpHrMvY: ShortArray?,
+        outStats: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeApplyBlockMotionWarpV2(
+        baseAnchorBitmap: Bitmap,
+        altAnchorBitmap: Bitmap?,
+        dstAnchorBitmap: Bitmap,
+        baseRefOutBitmap: Bitmap,
+        altRefOutBitmap: Bitmap?,
+        dstRefOutBitmap: Bitmap,
+        bw8: Int,
+        bh8: Int,
+        baseSlotIdx: Int,
+        scale: Int,
+        hrMvX8: ShortArray,
+        hrMvY8: ShortArray,
+        state8: ByteArray,
+        refSlot8: ByteArray,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeSynthesizeBiBFrame(
+        cur1xBitmap: Bitmap,
+        l0AnchorBitmap: Bitmap,
+        l0RefOutBitmap: Bitmap,
+        l1AnchorBitmap: Bitmap,
+        l1RefOutBitmap: Bitmap,
+        dstRefOutBitmap: Bitmap,
+        scale: Int,
+        format: Int,
+        zeroDiffL0Blocks: ByteArray,
+        l1TmvpHrMvX: ShortArray?,
+        l1TmvpHrMvY: ShortArray?,
+        outResidualDirty8x8: ByteArray,
+        outStats: IntArray,
+    ): Boolean
+
+    @JvmStatic
     external fun nativeEncodeStaticWebp(
         bitmap: Bitmap,
         quality: Int,
@@ -945,6 +1152,7 @@ object NativeAnimBridge {
         timestep: Float,
         dstDirectBuf: ByteBuffer,
         dstIsFp16: Boolean,
+        reuseRgbChannels: Boolean,
     ): Boolean
 
     @JvmStatic

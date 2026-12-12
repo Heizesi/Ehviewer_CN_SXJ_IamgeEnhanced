@@ -91,6 +91,7 @@ object VfiGatePolicy {
      * Zero-cost pre-inference gate checking whether `(prevSrc, curSrc)` is a hard scene cut or zero-motion duplicate.
      */
     @JvmStatic
+    @JvmOverloads
     fun shouldInterpolatePair(
         prevSrc: Bitmap,
         prevSignature: Long,
@@ -98,13 +99,14 @@ object VfiGatePolicy {
         curSignature: Long,
         intervalMs: Int,
         format: Int = AnimHeader.FORMAT_WEBP,
+        precomputedDiff: TemporalDiffResult? = null,
     ): Int {
         val subdivs = resolveSubdivisions(intervalMs)
         if (subdivs <= 1) return 1
         if (prevSrc.width != curSrc.width || prevSrc.height != curSrc.height) return 1
 
         val hamming = java.lang.Long.bitCount(prevSignature xor curSignature)
-        val diff = TemporalFrameAnalyzer.analyzeDiff(
+        val diff = precomputedDiff ?: TemporalFrameAnalyzer.analyzeDiff(
             curBitmap = curSrc,
             refBitmap = prevSrc,
             format = format,
@@ -146,6 +148,42 @@ interface FrameInterpolator : Closeable {
         onFirstCompileNotice: (() -> Unit)? = null,
     ): VfiFlowMaskField?
 
+    fun estimateFlowAndMaskInto(
+        prevSrc: Bitmap,
+        curSrc: Bitmap,
+        timestep: Float,
+        dstFlowRgba16f: ByteBuffer?,
+        dstMaskR8: ByteBuffer?,
+        reusePreparedPair: Boolean = false,
+        perfMode: String = EnhanceConfig.PERF_MODE_BURST,
+        isCancelled: () -> Boolean = { false },
+        onFirstCompileNotice: (() -> Unit)? = null,
+    ): VfiFlowMaskField? {
+        val raw = estimateFlowAndMask(prevSrc, curSrc, timestep, perfMode, isCancelled, onFirstCompileNotice)
+            ?: return null
+        val flowBytes = raw.netSize * raw.netSize * 4 * 2
+        val maskBytes = raw.netSize * raw.netSize
+        if (dstFlowRgba16f != null && dstMaskR8 != null &&
+            dstFlowRgba16f.capacity() >= flowBytes && dstMaskR8.capacity() >= maskBytes &&
+            (dstFlowRgba16f !== raw.flowRgba16f || dstMaskR8 !== raw.maskR8)
+        ) {
+            val srcFlow = raw.flowRgba16f.duplicate()
+            srcFlow.position(0).limit(flowBytes)
+            dstFlowRgba16f.clear()
+            dstFlowRgba16f.put(srcFlow)
+            dstFlowRgba16f.position(0).limit(flowBytes)
+
+            val srcMask = raw.maskR8.duplicate()
+            srcMask.position(0).limit(maskBytes)
+            dstMaskR8.clear()
+            dstMaskR8.put(srcMask)
+            dstMaskR8.position(0).limit(maskBytes)
+
+            return raw.copy(flowRgba16f = dstFlowRgba16f, maskR8 = dstMaskR8)
+        }
+        return raw
+    }
+
     fun warpBlendCpuFallback(
         prevHighRes: Bitmap,
         curHighRes: Bitmap,
@@ -169,7 +207,7 @@ class RifeVfiEngine(
 
     private val appContext: Context = context.applicationContext
 
-    private var cachedHolder: VfiOrtHolder? = null
+    private var cachedHolder: VfiSessionHolder? = null
     private var inputDirectBuf: ByteBuffer? = null
     private var rawOutDirectBuf: ByteBuffer? = null
     private var flowRgba16fBuf: ByteBuffer? = null
@@ -185,10 +223,45 @@ class RifeVfiEngine(
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
     ): VfiFlowMaskField? {
+        return estimateFlowAndMaskInto(
+            prevSrc = prevSrc,
+            curSrc = curSrc,
+            timestep = timestep,
+            dstFlowRgba16f = null,
+            dstMaskR8 = null,
+            reusePreparedPair = false,
+            perfMode = perfMode,
+            isCancelled = isCancelled,
+            onFirstCompileNotice = onFirstCompileNotice,
+        )
+    }
+
+    @Synchronized
+    override fun estimateFlowAndMaskInto(
+        prevSrc: Bitmap,
+        curSrc: Bitmap,
+        timestep: Float,
+        dstFlowRgba16f: ByteBuffer?,
+        dstMaskR8: ByteBuffer?,
+        reusePreparedPair: Boolean,
+        perfMode: String,
+        isCancelled: () -> Boolean,
+        onFirstCompileNotice: (() -> Unit)?,
+    ): VfiFlowMaskField? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
         if (prevSrc.isRecycled || curSrc.isRecycled || isCancelled()) return null
         return try {
-            estimateWithApi24(prevSrc, curSrc, timestep.coerceIn(0.05f, 0.95f), perfMode, isCancelled, onFirstCompileNotice)
+            estimateWithApi24(
+                prevSrc = prevSrc,
+                curSrc = curSrc,
+                timestep = timestep.coerceIn(0.05f, 0.95f),
+                dstFlowRgba16f = dstFlowRgba16f,
+                dstMaskR8 = dstMaskR8,
+                reusePreparedPair = reusePreparedPair,
+                perfMode = perfMode,
+                isCancelled = isCancelled,
+                onFirstCompileNotice = onFirstCompileNotice,
+            )
         } catch (t: Throwable) {
             EnhanceLog.w("RifeVfiEngine.estimateFlowAndMask failed: ${t.message}")
             null
@@ -200,6 +273,9 @@ class RifeVfiEngine(
         prevSrc: Bitmap,
         curSrc: Bitmap,
         timestep: Float,
+        dstFlowRgba16f: ByteBuffer?,
+        dstMaskR8: ByteBuffer?,
+        reusePreparedPair: Boolean,
         perfMode: String,
         isCancelled: () -> Boolean,
         onFirstCompileNotice: (() -> Unit)?,
@@ -209,18 +285,64 @@ class RifeVfiEngine(
 
         val netSize = holder.netSize
         val planePixels = netSize * netSize
+        val flowCap = planePixels * 4 * 2
+        val maskCap = planePixels
+
+        val flowBuf = if (dstFlowRgba16f != null && dstFlowRgba16f.isDirect && dstFlowRgba16f.capacity() >= flowCap) {
+            dstFlowRgba16f.clear()
+            dstFlowRgba16f
+        } else {
+            ensureDirectBuffer(flowRgba16fBuf, flowCap).also { flowRgba16fBuf = it }
+        }
+        val maskBuf = if (dstMaskR8 != null && dstMaskR8.isDirect && dstMaskR8.capacity() >= maskCap) {
+            dstMaskR8.clear()
+            dstMaskR8
+        } else {
+            ensureDirectBuffer(maskR8Buf, maskCap).also { maskR8Buf = it }
+        }
+
+        if (holder is VfiDirectQnnHolder) {
+            val ok = holder.runDirectPair(
+                prevSrc = prevSrc,
+                curSrc = curSrc,
+                timestep = timestep,
+                reuseRgbChannels = reusePreparedPair,
+                dstFlowBuf = flowBuf,
+                dstMaskBuf = maskBuf,
+                outStats = flowStatsScratch,
+            )
+            if (!ok) return null
+            flowBuf.position(0).limit(flowCap)
+            maskBuf.position(0).limit(maskCap)
+            return VfiFlowMaskField(
+                netSize = netSize,
+                flowRgba16f = flowBuf,
+                maskR8 = maskBuf,
+                meanAbsFlow = flowStatsScratch[0],
+                maxAbsFlow = flowStatsScratch[1],
+                backend = holder.backend,
+            )
+        }
+
         val inElemBytes = if (holder.inputFp16) 2 else 4
         val outElemBytes = if (holder.outputFp16) 2 else 4
-
+        val canReuseInBuf = reusePreparedPair && inputDirectBuf != null &&
+            inputDirectBuf!!.capacity() >= 7 * planePixels * inElemBytes
         val inBuf = ensureDirectBuffer(inputDirectBuf, 7 * planePixels * inElemBytes).also { inputDirectBuf = it }
         val outBuf = ensureDirectBuffer(rawOutDirectBuf, 5 * planePixels * outElemBytes).also { rawOutDirectBuf = it }
-        val flowBuf = ensureDirectBuffer(flowRgba16fBuf, planePixels * 4 * 2).also { flowRgba16fBuf = it }
-        val maskBuf = ensureDirectBuffer(maskR8Buf, planePixels).also { maskR8Buf = it }
 
         val prepared = if (NativeAnimBridge.isAvailable()) {
-            NativeAnimBridge.nativePrepareRifeInput(prevSrc, curSrc, netSize, timestep, inBuf, holder.inputFp16)
+            NativeAnimBridge.nativePrepareRifeInput(
+                img0Bitmap = prevSrc,
+                img1Bitmap = curSrc,
+                netSize = netSize,
+                timestep = timestep,
+                dstDirectBuf = inBuf,
+                dstIsFp16 = holder.inputFp16,
+                reuseRgbChannels = canReuseInBuf,
+            )
         } else {
-            prepareRifeInputJvm(prevSrc, curSrc, netSize, timestep, inBuf, holder.inputFp16)
+            prepareRifeInputJvm(prevSrc, curSrc, netSize, timestep, inBuf, holder.inputFp16, canReuseInBuf)
         }
         if (!prepared || isCancelled()) return null
 
@@ -242,8 +364,8 @@ class RifeVfiEngine(
         }
         if (!unpacked) return null
 
-        flowBuf.position(0).limit(planePixels * 4 * 2)
-        maskBuf.position(0).limit(planePixels)
+        flowBuf.position(0).limit(flowCap)
+        maskBuf.position(0).limit(maskCap)
         return VfiFlowMaskField(
             netSize = netSize,
             flowRgba16f = flowBuf,
@@ -258,59 +380,99 @@ class RifeVfiEngine(
     private fun getOrCreateHolder(
         perfMode: String,
         onFirstCompileNotice: (() -> Unit)?,
-    ): VfiOrtHolder? {
-        val cleanPerf = if (perfMode == EnhanceConfig.PERF_MODE_BALANCED) {
-            EnhanceConfig.PERF_MODE_BALANCED
-        } else {
-            EnhanceConfig.PERF_MODE_BURST
+    ): VfiSessionHolder? {
+        val cleanPerf = when (perfMode) {
+            EnhanceConfig.PERF_MODE_BALANCED -> EnhanceConfig.PERF_MODE_BALANCED
+            EnhanceConfig.PERF_MODE_SUSTAINED_HIGH -> EnhanceConfig.PERF_MODE_SUSTAINED_HIGH
+            else -> EnhanceConfig.PERF_MODE_BURST
         }
         val existing = cachedHolder
-        if (existing != null && existing.perfMode == cleanPerf) {
-            return existing
+        if (existing != null) {
+            if (existing.perfMode == cleanPerf) {
+                return existing
+            }
+            if (existing is VfiDirectQnnHolder) {
+                existing.updatePerfMode(cleanPerf)
+                return existing
+            }
         }
         existing?.close()
         cachedHolder = null
 
-        val modelFile = ensureAssetExtracted() ?: return null
         val t0 = try {
             SystemClock.elapsedRealtime()
         } catch (_: Throwable) {
             System.currentTimeMillis()
         }
 
-        val env = OrtEnvironment.getEnvironment()
         val socId = QnnRuntimeEnv.resolveSocIdentifier()
+        val canProbeQnn = QnnRuntimeEnv.isArm64Process() && QnnRuntimeEnv.shouldAttemptQnn()
+
+        // Fast warm Direct QNN ION path: if ort_runtime_version.tag & *_o3_ctx.onnx exist, open direct_qnn_ion
+        // without unpacking the 11.9 MiB .onnx asset or instantiating OrtSession!
+        if (canProbeQnn && QnnRuntimeEnv.hasQnnHtpLibrary(appContext)) {
+            val cachedOrtVer = readCachedOrtVersionTag()
+            if (!cachedOrtVer.isNullOrBlank()) {
+                QnnRuntimeEnv.ensureAdspLibraryPath(appContext)
+                val safeSoc = QnnRuntimeEnv.sanitizeToken(socId)
+                val safeOrt = QnnRuntimeEnv.sanitizeToken(cachedOrtVer)
+                val cacheKey = "${VFI_MODEL_ID}_${VFI_MODEL_SHA256.take(12)}_${safeSoc}_${safeOrt}_o3"
+                val ctxFile = modelRegistry.getEpContextFile(cacheKey)
+                if (ctxFile.isFile && ctxFile.length() > 0L) {
+                    val direct = tryCreateDirectQnnVfiHolder(ctxFile, cleanPerf)
+                    if (direct != null) {
+                        modelRegistry.pruneStaleEpCacheForModel(VFI_MODEL_ID, cacheKey)
+                        cachedHolder = direct
+                        val initMs = ((try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }) - t0).coerceAtLeast(0L)
+                        EnhanceLog.i(
+                            "VFI session ready: model=$VFI_MODEL_ID, backend=${direct.backend}, engine=${direct.engineTag}, " +
+                                "size=${direct.netSize}, cacheHit=true, initMs=$initMs",
+                        )
+                        return direct
+                    }
+                }
+            }
+        }
+
+        val modelFile = ensureAssetExtracted() ?: return null
+        val env = OrtEnvironment.getEnvironment()
         val ortVersion = try {
             env.version
         } catch (_: Throwable) {
             "ort"
         }
 
+        var directHolder: VfiSessionHolder? = null
         var session: OrtSession? = null
         var backend = EnhanceBackend.ORT_CPU
         var cacheHit = false
-        val canProbeQnn = QnnRuntimeEnv.isArm64Process() && QnnRuntimeEnv.shouldAttemptQnn()
 
         if (canProbeQnn && QnnRuntimeEnv.hasQnnHtpLibrary(appContext)) {
             QnnRuntimeEnv.ensureAdspLibraryPath(appContext)
             val safeSoc = QnnRuntimeEnv.sanitizeToken(socId)
             val safeOrt = QnnRuntimeEnv.sanitizeToken(ortVersion)
-            val cacheKey = "${VFI_MODEL_ID}_${VFI_MODEL_SHA256.take(12)}_${safeSoc}_${safeOrt}"
+            val cacheKey = "${VFI_MODEL_ID}_${VFI_MODEL_SHA256.take(12)}_${safeSoc}_${safeOrt}_o3"
             modelRegistry.pruneStaleEpCacheForModel(VFI_MODEL_ID, cacheKey)
             val ctxFile = modelRegistry.getEpContextFile(cacheKey)
 
             if (ctxFile.isFile && ctxFile.length() > 0L) {
-                try {
-                    session = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
+                directHolder = tryCreateDirectQnnVfiHolder(ctxFile, cleanPerf)
+                if (directHolder != null) {
                     backend = EnhanceBackend.QNN_HTP
                     cacheHit = true
-                } catch (e: OrtException) {
-                    EnhanceLog.w("Stale VFI QNN EPContext cache for $cacheKey; recompiling", e)
-                    modelRegistry.deleteEpCacheForKey(cacheKey)
+                } else {
+                    try {
+                        session = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
+                        backend = EnhanceBackend.QNN_HTP
+                        cacheHit = true
+                    } catch (e: OrtException) {
+                        EnhanceLog.w("Stale VFI QNN EPContext cache for $cacheKey; recompiling", e)
+                        modelRegistry.deleteEpCacheForKey(cacheKey)
+                    }
                 }
             }
 
-            if (session == null) {
+            if (directHolder == null && session == null) {
                 try {
                     onFirstCompileNotice?.invoke()
                 } catch (_: Throwable) {
@@ -326,11 +488,16 @@ class RifeVfiEngine(
                         throw OrtException("VFI EPContext file not generated")
                     }
                     moveFiles(tmpDir, modelRegistry.getEpCacheDir())
-                    session = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
+                    directHolder = tryCreateDirectQnnVfiHolder(ctxFile, cleanPerf)
+                    if (directHolder == null) {
+                        session = createQnnHtpRuntimeSession(env, ctxFile, cleanPerf)
+                    }
                     backend = EnhanceBackend.QNN_HTP
                 } catch (t: Throwable) {
                     EnhanceLog.w("VFI QNN_HTP unavailable, falling back: ${t.message}")
                     modelRegistry.deleteEpCacheForKey(cacheKey)
+                    directHolder?.close()
+                    directHolder = null
                     try {
                         session?.close()
                     } catch (_: Throwable) {
@@ -342,7 +509,7 @@ class RifeVfiEngine(
             }
         }
 
-        if (session == null && canProbeQnn && QnnRuntimeEnv.hasQnnGpuLibrary(appContext)) {
+        if (directHolder == null && session == null && canProbeQnn && QnnRuntimeEnv.hasQnnGpuLibrary(appContext)) {
             try {
                 session = createQnnGpuSession(env, modelFile)
                 backend = EnhanceBackend.QNN_GPU
@@ -352,16 +519,54 @@ class RifeVfiEngine(
             }
         }
 
-        if (session == null) {
+        if (directHolder == null && session == null) {
             session = createCpuSession(env, modelFile)
             backend = EnhanceBackend.ORT_CPU
         }
 
-        val holder = VfiOrtHolder(env, session, backend, cleanPerf)
+        val holder: VfiSessionHolder = directHolder ?: VfiOrtHolder(env, checkNotNull(session), backend, cleanPerf)
         cachedHolder = holder
         val initMs = ((try { SystemClock.elapsedRealtime() } catch (_: Throwable) { System.currentTimeMillis() }) - t0).coerceAtLeast(0L)
-        EnhanceLog.i("VFI session ready: model=$VFI_MODEL_ID, backend=$backend, size=${holder.netSize}, cacheHit=$cacheHit, initMs=$initMs")
+        EnhanceLog.i(
+            "VFI session ready: model=$VFI_MODEL_ID, backend=$backend, engine=${holder.engineTag}, " +
+                "size=${holder.netSize}, cacheHit=$cacheHit, initMs=$initMs",
+        )
         return holder
+    }
+
+    private fun tryCreateDirectQnnVfiHolder(ctxOnnxFile: File, perfMode: String): VfiDirectQnnHolder? {
+        if (!QnnRuntimeEnv.hasQnnSystemLibrary(appContext) || !NativeQnnBridge.isNativeAvailable()) {
+            return null
+        }
+        val ctxBinFile = NativeQnnBridge.resolvePureSingleEpContextBinary(ctxOnnxFile) ?: return null
+        val htpPath = QnnRuntimeEnv.resolveQnnHtpPath(appContext)
+        val sysPath = QnnRuntimeEnv.resolveQnnSystemPath(appContext)
+        val perfProfileInt = NativeQnnBridge.perfModeToProfileInt(perfMode)
+        return try {
+            val opened = NativeQnnBridge.openRifeSession(
+                htpPath = htpPath,
+                sysPath = sysPath,
+                ctxBinPath = ctxBinFile.absolutePath,
+                perfProfile = perfProfileInt,
+            ) ?: return null
+            VfiDirectQnnHolder(opened, perfMode)
+        } catch (t: Throwable) {
+            EnhanceLog.w("Direct QNN HTP open failed for $VFI_MODEL_ID; falling back to ORT QNN EP", t)
+            null
+        }
+    }
+
+    private fun readCachedOrtVersionTag(): String? {
+        return try {
+            val tagFile = File(modelRegistry.getEpCacheDir(), "ort_runtime_version.tag")
+            if (!tagFile.isFile) return null
+            val text = tagFile.readText(Charsets.UTF_8).trim()
+            val expectedPrefix = "${com.hippo.ehviewer.BuildConfig.VERSION_CODE}|"
+            if (!text.startsWith(expectedPrefix)) return null
+            text.substring(expectedPrefix.length).trim().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun ensureAssetExtracted(): File? {
@@ -408,7 +613,7 @@ class RifeVfiEngine(
                     "backend_path" to htpPath,
                     "htp_performance_mode" to perfMode,
                     "enable_htp_fp16_precision" to "1",
-                    "htp_graph_finalization_optimization_mode" to "2",
+                    "htp_graph_finalization_optimization_mode" to "3",
                 ),
             )
             return env.createSession(rawModelFile.absolutePath, opts)
@@ -490,18 +695,100 @@ class RifeVfiEngine(
         maskR8Buf = null
     }
 
+    private interface VfiSessionHolder : Closeable {
+        val backend: EnhanceBackend
+        val engineTag: String
+        val perfMode: String
+        val netSize: Int
+        val inputFp16: Boolean
+        val outputFp16: Boolean
+        fun runInference(inBuf: ByteBuffer, outBuf: ByteBuffer): Boolean
+    }
+
+    private class VfiDirectQnnHolder(
+        opened: NativeQnnBridge.OpenedRifeSession,
+        initialPerfMode: String,
+    ) : VfiSessionHolder {
+        override val backend: EnhanceBackend = EnhanceBackend.QNN_HTP
+        override val engineTag: String = if (opened.ionZeroCopy) "direct_qnn_ion" else "direct_qnn_raw"
+        override val netSize: Int = opened.netSize
+        override val inputFp16: Boolean = opened.inputFp16
+        override val outputFp16: Boolean = opened.outputFp16
+
+        @Volatile
+        private var curPerfMode: String = initialPerfMode
+        override val perfMode: String get() = curPerfMode
+
+        @Volatile
+        private var perfProfileInt: Int = NativeQnnBridge.perfModeToProfileInt(initialPerfMode)
+
+        @Volatile
+        private var nativeHandle: Long = opened.handle
+        private var hasPreparedRgbPair: Boolean = false
+
+        fun updatePerfMode(newPerfMode: String) {
+            curPerfMode = newPerfMode
+            perfProfileInt = NativeQnnBridge.perfModeToProfileInt(newPerfMode)
+        }
+
+        fun runDirectPair(
+            prevSrc: Bitmap,
+            curSrc: Bitmap,
+            timestep: Float,
+            reuseRgbChannels: Boolean,
+            dstFlowBuf: ByteBuffer,
+            dstMaskBuf: ByteBuffer,
+            outStats: FloatArray,
+        ): Boolean {
+            val h = nativeHandle
+            if (h == 0L) return false
+            val canReuse = reuseRgbChannels && hasPreparedRgbPair
+            val ok = NativeQnnBridge.executeRifePair(
+                handle = h,
+                img0Bitmap = prevSrc,
+                img1Bitmap = curSrc,
+                timestep = timestep,
+                reuseRgbChannels = canReuse,
+                dstFlowRgba16fBuf = dstFlowBuf,
+                dstMaskR8Buf = dstMaskBuf,
+                perfProfile = perfProfileInt,
+                outFlowStats = outStats,
+            )
+            if (ok) {
+                hasPreparedRgbPair = true
+            }
+            return ok
+        }
+
+        override fun runInference(inBuf: ByteBuffer, outBuf: ByteBuffer): Boolean {
+            val h = nativeHandle
+            if (h == 0L) return false
+            return NativeQnnBridge.executeSingleSlotBuffers(h, inBuf, outBuf, 0, perfProfile = perfProfileInt)
+        }
+
+        override fun close() {
+            val h = nativeHandle
+            if (h != 0L) {
+                nativeHandle = 0L
+                hasPreparedRgbPair = false
+                NativeQnnBridge.closeSession(h)
+            }
+        }
+    }
+
     @RequiresApi(Build.VERSION_CODES.N)
     private class VfiOrtHolder(
         private val env: OrtEnvironment,
         private val session: OrtSession,
-        val backend: EnhanceBackend,
-        val perfMode: String,
-    ) : Closeable {
+        override val backend: EnhanceBackend,
+        override val perfMode: String,
+    ) : VfiSessionHolder {
+        override val engineTag: String = "ort_ep"
         val inputName: String
         val outputName: String
-        val netSize: Int
-        val inputFp16: Boolean
-        val outputFp16: Boolean
+        override val netSize: Int
+        override val inputFp16: Boolean
+        override val outputFp16: Boolean
         private val inputShape: LongArray
         private val outputShape: LongArray
 
@@ -526,7 +813,7 @@ class RifeVfiEngine(
         private var boundOutTensor: OnnxTensor? = null
         private var pinnedOutputSupported: Boolean = true
 
-        fun runInference(inBuf: ByteBuffer, outBuf: ByteBuffer): Boolean {
+        override fun runInference(inBuf: ByteBuffer, outBuf: ByteBuffer): Boolean {
             val inBytes = (7 * netSize * netSize * (if (inputFp16) 2 else 4))
             val outBytes = (5 * netSize * netSize * (if (outputFp16) 2 else 4))
             inBuf.position(0).limit(inBytes)
@@ -823,10 +1110,26 @@ class RifeVfiEngine(
             timestep: Float,
             dstBuf: ByteBuffer,
             dstIsFp16: Boolean,
+            reuseRgbChannels: Boolean = false,
         ): Boolean {
+            val plane = netSize * netSize
+            if (reuseRgbChannels) {
+                if (dstIsFp16) {
+                    val sb = dstBuf.duplicate().order(ByteOrder.nativeOrder()).apply { clear() }.asShortBuffer()
+                    val tsBits = float32ToFp16Bits(timestep)
+                    for (i in 0 until plane) {
+                        sb.put(6 * plane + i, tsBits)
+                    }
+                } else {
+                    val fb = dstBuf.duplicate().order(ByteOrder.nativeOrder()).apply { clear() }.asFloatBuffer()
+                    for (i in 0 until plane) {
+                        fb.put(6 * plane + i, timestep)
+                    }
+                }
+                return true
+            }
             val s0 = Bitmap.createScaledBitmap(img0, netSize, netSize, true)
             val s1 = Bitmap.createScaledBitmap(img1, netSize, netSize, true)
-            val plane = netSize * netSize
             val px0 = IntArray(plane)
             val px1 = IntArray(plane)
             s0.getPixels(px0, 0, netSize, 0, 0, netSize, netSize)

@@ -247,6 +247,23 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
 
     @Nullable
     @Override
+    protected File getPageLocalFileForEnhance(int index) {
+        UniFile[] files = mFileList.get();
+        if (files == null || index < 0 || index >= files.length || files[index] == null || isStopped()) {
+            return null;
+        }
+        android.net.Uri uri = files[index].getUri();
+        if (uri != null && "file".equals(uri.getScheme()) && uri.getPath() != null) {
+            File f = new File(uri.getPath());
+            if (f.isFile() && f.canRead()) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    @Override
     protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
         return readPageBytesFromDiskForPreEnhance(index, maxBytes, maxBytes);
     }

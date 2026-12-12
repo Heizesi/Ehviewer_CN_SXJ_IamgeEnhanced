@@ -1009,6 +1009,10 @@ struct NativeQnnSession {
     int rawTileOutSize = 0;
     int inputBufferFormat = 0;
     int outputBufferFormat = 0;
+    int activeSlots = kSlotCount;
+    bool isRifeSession = false;
+    bool inIsFp16 = false;
+    bool outIsFp16 = false;
     size_t inBytes = 0U;
     size_t outBytes = 0U;
 
@@ -1641,7 +1645,10 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteSingleSlotBuffers(
         return JNI_FALSE;
     }
     auto *sess = reinterpret_cast<NativeQnnSession *>(handle);
-    const int s = static_cast<int>(static_cast<unsigned>(slotIndex) % static_cast<unsigned>(NativeQnnSession::kSlotCount));
+    if (sess->isRifeSession) {
+        return JNI_FALSE;
+    }
+    const int s = static_cast<int>(static_cast<unsigned>(slotIndex) % static_cast<unsigned>(sess->activeSlots));
     const void *srcIn = env->GetDirectBufferAddress(inByteBuffer);
     void *dstOut = env->GetDirectBufferAddress(outByteBuffer);
     const jlong inCap = env->GetDirectBufferCapacity(inByteBuffer);
@@ -1714,6 +1721,9 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
     }
 
     auto *sess = reinterpret_cast<NativeQnnSession *>(handle);
+    if (sess->isRifeSession || sess->nativeScale < 2) {
+        return JNI_FALSE;
+    }
     NativeQnnSession *fastSess = nullptr;
     if (fastHandle != 0 && fastHandle != handle && enafEdgePermille > 0) {
         auto *cand = reinterpret_cast<NativeQnnSession *>(fastHandle);
@@ -2151,6 +2161,810 @@ Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteTileGrid(
         LOGE("nativeExecuteTileGrid: bad_alloc");
         return JNI_FALSE;
     }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteRoiAtlas(
+        JNIEnv *env,
+        jclass,
+        jlong handle,
+        jobject extractSrcBitmap,
+        jobject blendAlphaSrcBitmap,
+        jobject dstBitmap,
+        jint mode,
+        jintArray packedRoisArr,
+        jint roiCount,
+        jintArray atlasPatchRectsArr,
+        jint atlasPatchCount,
+        jbyteArray maskBlocksArr,
+        jint maskBw,
+        jint maskBh,
+        jint blockOutSize,
+        jboolean unpremultiplyExtractAlpha,
+        jboolean applyAlphaFromSrc,
+        jint effectiveTileOutSize,
+        jint overlapOut,
+        jint perfProfileInt,
+        jlong fastHandle,
+        jint enafEdgePermille,
+        jboolean enableTier15,
+        jobject cancelCheckObj,
+        jintArray outStatsArr) {
+    constexpr int kRoiPackStride = 9;
+    if (handle == 0 || !extractSrcBitmap || !dstBitmap || !packedRoisArr ||
+        roiCount <= 0 || effectiveTileOutSize <= 0 ||
+        !outStatsArr || env->GetArrayLength(outStatsArr) < 4) {
+        return JNI_FALSE;
+    }
+    if (env->GetArrayLength(packedRoisArr) < roiCount * kRoiPackStride) {
+        return JNI_FALSE;
+    }
+    if (mode == 0 && roiCount > 2) {
+        return JNI_FALSE;
+    }
+    if (mode == 1 && (!atlasPatchRectsArr || atlasPatchCount <= 0 ||
+                      env->GetArrayLength(atlasPatchRectsArr) < atlasPatchCount * 6)) {
+        return JNI_FALSE;
+    }
+
+    auto *sess = reinterpret_cast<NativeQnnSession *>(handle);
+    if (sess->isRifeSession || sess->nativeScale < 2) {
+        return JNI_FALSE;
+    }
+    NativeQnnSession *fastSess = nullptr;
+    if (mode == 0 && fastHandle != 0 && fastHandle != handle && enafEdgePermille > 0) {
+        auto *cand = reinterpret_cast<NativeQnnSession *>(fastHandle);
+        if (!cand->isRifeSession &&
+            cand->tileSize == sess->tileSize &&
+            cand->nativeScale == sess->nativeScale) {
+            fastSess = cand;
+        }
+    }
+    const bool tier15Enabled = (enableTier15 == JNI_TRUE);
+    const int statsLen = env->GetArrayLength(outStatsArr);
+    auto &rt = QnnHtpRuntime::instance();
+    const bool needResample = (sess->rawTileOutSize != effectiveTileOutSize);
+    const int effOutFmt = !needResample
+            ? sess->outputBufferFormat
+            : ((sess->outputBufferFormat == sr_tile::kBufFmtNhwcUint8 ||
+                sess->outputBufferFormat == sr_tile::kBufFmtNhwcUint8Luma)
+                    ? sess->outputBufferFormat
+                    : sr_tile::kBufFmtNchwFp32);
+    const size_t effOutBytes =
+            static_cast<size_t>(effectiveTileOutSize) *
+            static_cast<size_t>(effectiveTileOutSize) *
+            sr_tile::bufferFormatChannels(effOutFmt) *
+            sr_tile::bufferFormatElemBytes(effOutFmt);
+
+    try {
+        for (int s = 0; s < NativeQnnSession::kSlotCount; ++s) {
+            if (needResample && sess->resampleBuf[s].size() < effOutBytes) {
+                sess->resampleBuf[s].resize(effOutBytes);
+            }
+        }
+
+        std::vector<int32_t> rois(static_cast<size_t>(roiCount) * kRoiPackStride);
+        env->GetIntArrayRegion(packedRoisArr, 0, roiCount * kRoiPackStride, rois.data());
+        std::vector<int32_t> atlasRects;
+        if (mode == 1) {
+            atlasRects.resize(static_cast<size_t>(atlasPatchCount) * 6U);
+            env->GetIntArrayRegion(atlasPatchRectsArr, 0, atlasPatchCount * 6, atlasRects.data());
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return JNI_FALSE;
+        }
+
+        std::vector<uint8_t> maskBytes;
+        sr_tile::BlockMaskView maskView{};
+        if (maskBlocksArr != nullptr && maskBw > 0 && maskBh > 0 && blockOutSize > 0) {
+            const int64_t needed = static_cast<int64_t>(maskBw) * static_cast<int64_t>(maskBh);
+            if (needed <= 0 || needed > static_cast<int64_t>(env->GetArrayLength(maskBlocksArr))) {
+                return JNI_FALSE;
+            }
+            maskBytes.resize(static_cast<size_t>(needed));
+            env->GetByteArrayRegion(
+                    maskBlocksArr, 0, static_cast<jsize>(needed),
+                    reinterpret_cast<jbyte *>(maskBytes.data()));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return JNI_FALSE;
+            }
+            maskView = {maskBytes.data(), maskBw, maskBh, blockOutSize};
+        }
+
+        jmethodID midIsCancelled = nullptr;
+        if (cancelCheckObj != nullptr) {
+            jclass cancelCls = env->GetObjectClass(cancelCheckObj);
+            if (cancelCls != nullptr) {
+                midIsCancelled = env->GetMethodID(cancelCls, "isCancelled", "()Z");
+                env->DeleteLocalRef(cancelCls);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    midIsCancelled = nullptr;
+                }
+            }
+        }
+
+        int fastRoutedCount = 0;
+        int mildEdgeCount = 0;
+        auto writeStats = [&](int status, int inferred, int solid, int smooth) {
+            const jint stats6[6] = {status, inferred, solid, smooth, fastRoutedCount, mildEdgeCount};
+            env->SetIntArrayRegion(outStatsArr, 0, (statsLen >= 6) ? 6 : 4, stats6);
+        };
+
+        if (checkCancelled(env, cancelCheckObj, midIsCancelled)) {
+            writeStats(1, 0, 0, 0);
+            return JNI_TRUE;
+        }
+
+        AndroidBitmapInfo srcInfo{}, dstInfo{}, alphaInfo{};
+        void *srcPixels = nullptr, *dstPixels = nullptr, *alphaPixels = nullptr;
+        ScopedBitmapUnlock srcGuard, dstGuard, alphaGuard;
+        if (!srcGuard.lock(env, extractSrcBitmap, &srcInfo, &srcPixels) ||
+            !dstGuard.lock(env, dstBitmap, &dstInfo, &dstPixels)) {
+            return JNI_FALSE;
+        }
+        sr_tile::LockedBitmap alphaLocked{};
+        const sr_tile::LockedBitmap *alphaPtr = nullptr;
+        const bool applyAlpha = (applyAlphaFromSrc == JNI_TRUE);
+        if (applyAlpha) {
+            if (blendAlphaSrcBitmap == nullptr) return JNI_FALSE;
+            if (env->IsSameObject(blendAlphaSrcBitmap, extractSrcBitmap) == JNI_TRUE) {
+                alphaLocked = {static_cast<const uint8_t *>(srcPixels),
+                               static_cast<int>(srcInfo.width),
+                               static_cast<int>(srcInfo.height),
+                               srcInfo.stride};
+                alphaPtr = &alphaLocked;
+            } else {
+                if (!alphaGuard.lock(env, blendAlphaSrcBitmap, &alphaInfo, &alphaPixels)) {
+                    return JNI_FALSE;
+                }
+                alphaLocked = {static_cast<const uint8_t *>(alphaPixels),
+                               static_cast<int>(alphaInfo.width),
+                               static_cast<int>(alphaInfo.height),
+                               alphaInfo.stride};
+                alphaPtr = &alphaLocked;
+            }
+        }
+
+        const sr_tile::LockedBitmap srcLocked{
+                static_cast<const uint8_t *>(srcPixels),
+                static_cast<int>(srcInfo.width),
+                static_cast<int>(srcInfo.height),
+                srcInfo.stride};
+        const sr_tile::LockedMutableBitmap dstLocked{
+                static_cast<uint8_t *>(dstPixels),
+                static_cast<int>(dstInfo.width),
+                static_cast<int>(dstInfo.height),
+                dstInfo.stride};
+        const bool unpremul = (unpremultiplyExtractAlpha == JNI_TRUE);
+
+        auto blendOneRoiFromRaw = [&](int roiIdx, const void *rawOutPtr, int rawOutFmt, int scratchSlot, bool doResample) -> bool {
+            const int s = scratchSlot & 1;
+            const void *tileOutPtr = rawOutPtr;
+            int blendFmt = rawOutFmt;
+            if (doResample && needResample) {
+                const int resampFmt = (rawOutFmt == sr_tile::kBufFmtNhwcUint8 ||
+                                       rawOutFmt == sr_tile::kBufFmtNhwcUint8Luma)
+                        ? rawOutFmt
+                        : sr_tile::kBufFmtNchwFp32;
+                const size_t needBytes = static_cast<size_t>(effectiveTileOutSize) *
+                        static_cast<size_t>(effectiveTileOutSize) *
+                        sr_tile::bufferFormatChannels(resampFmt) *
+                        sr_tile::bufferFormatElemBytes(resampFmt);
+                if (sess->resampleBuf[s].size() < needBytes) {
+                    sess->resampleBuf[s].resize(needBytes);
+                }
+                if (!sr_tile::resampleTileLocked(
+                            rawOutPtr, sess->rawTileOutSize, rawOutFmt,
+                            sess->resampleBuf[s].data(), effectiveTileOutSize, resampFmt)) {
+                    return false;
+                }
+                tileOutPtr = sess->resampleBuf[s].data();
+                blendFmt = resampFmt;
+            }
+            const int32_t *r = rois.data() + roiIdx * kRoiPackStride;
+            const int flags = r[8];
+            return sr_tile::blendRoiLocked(
+                    tileOutPtr, alphaPtr, dstLocked,
+                    effectiveTileOutSize, overlapOut,
+                    r[2], r[3], r[4], r[5], r[6], r[7],
+                    (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0,
+                    applyAlpha, maskView, blendFmt);
+        };
+
+        if (mode == 1) {
+            if (!sr_tile::extractAtlasPatchesLocked(
+                        srcLocked, sess->inPtr[0], sess->tileSize,
+                        atlasRects.data(), atlasPatchCount, unpremul, sess->inputBufferFormat)) {
+                writeStats(-1, 0, 0, 0);
+                return JNI_FALSE;
+            }
+            ScopedHtpPerfExecution perfGuard(rt, decodeJniPerfProfile(perfProfileInt));
+            NpuPipeWorker &worker = rt.npuWorker();
+            NpuPipeWorker::Job job{};
+            job.kind = NpuPipeWorker::Job::Kind::ExecuteGraph;
+            job.qi = rt.qi();
+            job.graph = sess->graph;
+            job.inTensor = &sess->inTensor[0];
+            job.outTensor = &sess->outTensor[0];
+            worker.submit(job);
+            const QnnErrorHandle err = worker.wait();
+            if (err != kQnnSuccess) {
+                LOGE("nativeExecuteRoiAtlas(Atlas): QnnGraph_execute failed err=%llu",
+                     static_cast<unsigned long long>(err));
+                writeStats(-1, 0, 0, 0);
+                return JNI_FALSE;
+            }
+            if (checkCancelled(env, cancelCheckObj, midIsCancelled)) {
+                writeStats(1, 1, 0, 0);
+                return JNI_TRUE;
+            }
+            const void *tileOutPtr = sess->outPtr[0];
+            int blendFmt = sess->outputBufferFormat;
+            if (needResample) {
+                if (!sr_tile::resampleTileLocked(
+                            sess->outPtr[0], sess->rawTileOutSize, sess->outputBufferFormat,
+                            sess->resampleBuf[0].data(), effectiveTileOutSize, effOutFmt)) {
+                    writeStats(-1, 1, 0, 0);
+                    return JNI_FALSE;
+                }
+                tileOutPtr = sess->resampleBuf[0].data();
+                blendFmt = effOutFmt;
+            }
+            for (int i = 0; i < roiCount; ++i) {
+                if (!blendOneRoiFromRaw(i, tileOutPtr, blendFmt, 0, /*doResample=*/false)) {
+                    writeStats(-1, 1, 0, 0);
+                    return JNI_FALSE;
+                }
+            }
+            writeStats(0, 1, 0, 0);
+            return JNI_TRUE;
+        }
+
+        int roiMode[2] = {sr_tile::kTileNeural, sr_tile::kTileNeural};
+        bool roiIsFast[2] = {false, false};
+        float solidRgb[2][3] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
+        int solidCount = 0;
+        int smoothCount = 0;
+        int neuralIndices[2] = {-1, -1};
+        int neuralTotal = 0;
+
+        auto probeRoiIntoSlot = [&](int roiIdx) -> bool {
+            const int32_t *r = rois.data() + roiIdx * kRoiPackStride;
+            const int m = sr_tile::probeAndExtractRoutedLocked(
+                    srcLocked,
+                    sess->inPtr[roiIdx],
+                    fastSess ? fastSess->inPtr[roiIdx] : nullptr,
+                    r[0],
+                    r[1],
+                    sess->tileSize,
+                    unpremul,
+                    sess->inputBufferFormat,
+                    fastSess ? fastSess->inputBufferFormat : sess->inputBufferFormat,
+                    tier15Enabled,
+                    fastSess ? static_cast<int>(enafEdgePermille) : 0,
+                    solidRgb[roiIdx]);
+            if (m == sr_tile::kTileError) return false;
+            roiMode[roiIdx] = m;
+            if (m == sr_tile::kTileSolid) {
+                solidCount++;
+            } else if (m == sr_tile::kTileSmooth) {
+                smoothCount++;
+            } else if (m == sr_tile::kTileMildEdge) {
+                smoothCount++;
+                mildEdgeCount++;
+            } else if (m == sr_tile::kTileFastNeural) {
+                roiIsFast[roiIdx] = true;
+                fastRoutedCount++;
+                neuralIndices[neuralTotal++] = roiIdx;
+            } else {
+                roiIsFast[roiIdx] = false;
+                neuralIndices[neuralTotal++] = roiIdx;
+            }
+            return true;
+        };
+
+        auto blendBypassRoi = [&](int roiIdx) -> bool {
+            const int32_t *r = rois.data() + roiIdx * kRoiPackStride;
+            if (sess->resampleBuf[roiIdx].size() < effOutBytes) {
+                sess->resampleBuf[roiIdx].resize(effOutBytes);
+            }
+            void *scratchOut = needResample
+                    ? static_cast<void *>(sess->resampleBuf[roiIdx].data())
+                    : sess->outPtr[roiIdx];
+            if (!sr_tile::synthesizeBypassLocked(
+                        &srcLocked,
+                        scratchOut,
+                        r[0],
+                        r[1],
+                        sess->tileSize,
+                        effectiveTileOutSize,
+                        unpremul,
+                        effOutFmt,
+                        roiMode[roiIdx],
+                        solidRgb[roiIdx][0],
+                        solidRgb[roiIdx][1],
+                        solidRgb[roiIdx][2])) {
+                return false;
+            }
+            return blendOneRoiFromRaw(roiIdx, scratchOut, effOutFmt, roiIdx, /*doResample=*/false);
+        };
+
+        if (!probeRoiIntoSlot(0)) {
+            writeStats(-1, 0, solidCount, smoothCount);
+            return JNI_FALSE;
+        }
+        if (roiMode[0] == sr_tile::kTileSolid ||
+            roiMode[0] == sr_tile::kTileSmooth ||
+            roiMode[0] == sr_tile::kTileMildEdge) {
+            if (!blendBypassRoi(0)) {
+                writeStats(-1, 0, solidCount, smoothCount);
+                return JNI_FALSE;
+            }
+            if (roiCount == 2 && !probeRoiIntoSlot(1)) {
+                writeStats(-1, 0, solidCount, smoothCount);
+                return JNI_FALSE;
+            }
+            if (roiCount == 2 && (roiMode[1] == sr_tile::kTileSolid ||
+                                  roiMode[1] == sr_tile::kTileSmooth ||
+                                  roiMode[1] == sr_tile::kTileMildEdge)) {
+                if (!blendBypassRoi(1)) {
+                    writeStats(-1, 0, solidCount, smoothCount);
+                    return JNI_FALSE;
+                }
+            }
+        }
+
+        if (neuralTotal == 0) {
+            writeStats(0, 0, solidCount, smoothCount);
+            return JNI_TRUE;
+        }
+
+        ScopedHtpPerfExecution perfGuard(rt, decodeJniPerfProfile(perfProfileInt));
+        NpuPipeWorker &worker = rt.npuWorker();
+
+        const int firstIdx = neuralIndices[0];
+        NativeQnnSession *firstSess = (fastSess && roiIsFast[firstIdx]) ? fastSess : sess;
+        NpuPipeWorker::Job job0{};
+        job0.kind = NpuPipeWorker::Job::Kind::ExecuteGraph;
+        job0.qi = rt.qi();
+        job0.graph = firstSess->graph;
+        job0.inTensor = &firstSess->inTensor[firstIdx];
+        job0.outTensor = &firstSess->outTensor[firstIdx];
+        worker.submit(job0);
+
+        bool probe1Ok = true;
+        if (roiCount == 2 && firstIdx == 0) {
+            probe1Ok = probeRoiIntoSlot(1);
+            if (probe1Ok && (roiMode[1] == sr_tile::kTileSolid ||
+                             roiMode[1] == sr_tile::kTileSmooth ||
+                             roiMode[1] == sr_tile::kTileMildEdge)) {
+                probe1Ok = blendBypassRoi(1);
+            }
+        }
+
+        const QnnErrorHandle err0 = worker.wait();
+        if (err0 != kQnnSuccess || !probe1Ok) {
+            writeStats(-1, err0 == kQnnSuccess ? 1 : 0, solidCount, smoothCount);
+            return JNI_FALSE;
+        }
+        if (checkCancelled(env, cancelCheckObj, midIsCancelled)) {
+            writeStats(1, 1, solidCount, smoothCount);
+            return JNI_TRUE;
+        }
+
+        if (neuralTotal == 2) {
+            const int secIdx = neuralIndices[1];
+            NativeQnnSession *secSess = (fastSess && roiIsFast[secIdx]) ? fastSess : sess;
+            NpuPipeWorker::Job job1{};
+            job1.kind = NpuPipeWorker::Job::Kind::ExecuteGraph;
+            job1.qi = rt.qi();
+            job1.graph = secSess->graph;
+            job1.inTensor = &secSess->inTensor[secIdx];
+            job1.outTensor = &secSess->outTensor[secIdx];
+            worker.submit(job1);
+
+            const bool blend0Ok = blendOneRoiFromRaw(
+                    firstIdx, firstSess->outPtr[firstIdx], firstSess->outputBufferFormat, firstIdx, /*doResample=*/true);
+            const QnnErrorHandle err1 = worker.wait();
+            if (!blend0Ok || err1 != kQnnSuccess) {
+                writeStats(-1, err1 == kQnnSuccess ? 2 : 1, solidCount, smoothCount);
+                return JNI_FALSE;
+            }
+            if (checkCancelled(env, cancelCheckObj, midIsCancelled)) {
+                writeStats(1, 2, solidCount, smoothCount);
+                return JNI_TRUE;
+            }
+            if (!blendOneRoiFromRaw(
+                        secIdx, secSess->outPtr[secIdx], secSess->outputBufferFormat, secIdx, /*doResample=*/true)) {
+                writeStats(-1, 2, solidCount, smoothCount);
+                return JNI_FALSE;
+            }
+            writeStats(0, 2, solidCount, smoothCount);
+            return JNI_TRUE;
+        }
+
+        if (!blendOneRoiFromRaw(
+                    firstIdx, firstSess->outPtr[firstIdx], firstSess->outputBufferFormat, firstIdx, /*doResample=*/true)) {
+            writeStats(-1, 1, solidCount, smoothCount);
+            return JNI_FALSE;
+        }
+        writeStats(0, 1, solidCount, smoothCount);
+        return JNI_TRUE;
+    } catch (const std::bad_alloc &) {
+        LOGE("nativeExecuteRoiAtlas: bad_alloc");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeOpenRifeSession(
+        JNIEnv *env,
+        jclass,
+        jstring htpPathObj,
+        jstring sysPathObj,
+        jstring ctxBinPathObj,
+        jint perfProfileInt,
+        jintArray outMeta) {
+    (void)perfProfileInt;
+    if (!htpPathObj || !sysPathObj || !ctxBinPathObj || !outMeta || env->GetArrayLength(outMeta) < 4) {
+        return 0;
+    }
+    const std::string htpPath = jstringToStdString(env, htpPathObj);
+    const std::string sysPath = jstringToStdString(env, sysPathObj);
+    const std::string ctxBinPath = jstringToStdString(env, ctxBinPathObj);
+    if (htpPath.empty() || sysPath.empty() || ctxBinPath.empty()) {
+        return 0;
+    }
+
+    auto &rt = QnnHtpRuntime::instance();
+    if (!rt.ensureReady(htpPath, sysPath)) {
+        return 0;
+    }
+
+    std::ifstream ifs(ctxBinPath, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return 0;
+    }
+    const std::streamoff fsize = ifs.tellg();
+    if (fsize <= 0 || fsize > 256LL * 1024LL * 1024LL) {
+        return 0;
+    }
+    std::vector<uint8_t> binData;
+    try {
+        binData.resize(static_cast<size_t>(fsize));
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+    ifs.seekg(0);
+    if (!ifs.read(reinterpret_cast<char *>(binData.data()), fsize)) {
+        return 0;
+    }
+    ifs.close();
+
+    const QnnSysInterface *si = rt.si();
+    QnnSystemContextHandle sysCtx = nullptr;
+    if (si->v.systemContextCreate(&sysCtx) != kQnnSuccess || !sysCtx) {
+        return 0;
+    }
+    struct SysCtxGuard {
+        const QnnSysInterface *si;
+        QnnSystemContextHandle h;
+        ~SysCtxGuard() {
+            if (si && h) si->v.systemContextFree(h);
+        }
+    } sysGuard{si, sysCtx};
+
+    const QnnSysBinaryInfo *binInfo = nullptr;
+    QnnContextBinarySize binInfoSize = 0U;
+    if (si->v.systemContextGetBinaryInfo(sysCtx, binData.data(), binData.size(), &binInfo, &binInfoSize) != kQnnSuccess ||
+        !binInfo) {
+        return 0;
+    }
+
+    uint32_t numGraphs = 0U;
+    QnnSysGraphInfo *graphs = nullptr;
+    if (binInfo->version == 1U) {
+        numGraphs = binInfo->v1.numGraphs;
+        graphs = binInfo->v1.graphs;
+    } else if (binInfo->version == 2U) {
+        numGraphs = binInfo->v2.numGraphs;
+        graphs = binInfo->v2.graphs;
+    } else if (binInfo->version == 3U) {
+        numGraphs = binInfo->v3.numGraphs;
+        graphs = binInfo->v3.graphs;
+    } else {
+        return 0;
+    }
+    if (numGraphs != 1U || !graphs) {
+        return 0;
+    }
+
+    const char *graphName = nullptr;
+    uint32_t numIn = 0U, numOut = 0U;
+    QnnTensor *gIns = nullptr, *gOuts = nullptr;
+    if (graphs[0].version == 1U) {
+        graphName = graphs[0].v1.graphName;
+        numIn = graphs[0].v1.numGraphInputs;
+        gIns = graphs[0].v1.graphInputs;
+        numOut = graphs[0].v1.numGraphOutputs;
+        gOuts = graphs[0].v1.graphOutputs;
+    } else if (graphs[0].version == 2U) {
+        graphName = graphs[0].v2.graphName;
+        numIn = graphs[0].v2.numGraphInputs;
+        gIns = graphs[0].v2.graphInputs;
+        numOut = graphs[0].v2.numGraphOutputs;
+        gOuts = graphs[0].v2.graphOutputs;
+    } else if (graphs[0].version == 3U) {
+        graphName = graphs[0].v3.graphName;
+        numIn = graphs[0].v3.numGraphInputs;
+        gIns = graphs[0].v3.graphInputs;
+        numOut = graphs[0].v3.numGraphOutputs;
+        gOuts = graphs[0].v3.graphOutputs;
+    } else {
+        return 0;
+    }
+    if (!graphName || numIn != 1U || numOut != 1U || !gIns || !gOuts) {
+        return 0;
+    }
+
+    const TensorMetaView inMeta = readTensorMeta(gIns[0]);
+    const TensorMetaView outMetaView = readTensorMeta(gOuts[0]);
+    if (inMeta.rank != 4U || outMetaView.rank != 4U ||
+        !inMeta.dims || !outMetaView.dims ||
+        inMeta.dims[0] != 1U || inMeta.dims[1] != 7U ||
+        inMeta.dims[2] != inMeta.dims[3] || inMeta.dims[2] < 32U ||
+        outMetaView.dims[0] != 1U || outMetaView.dims[1] != 5U ||
+        outMetaView.dims[2] != inMeta.dims[2] || outMetaView.dims[3] != inMeta.dims[2]) {
+        LOGW("nativeOpenRifeSession: unexpected tensor dims");
+        return 0;
+    }
+    if ((inMeta.dataType != kQnnDtFloat16 && inMeta.dataType != kQnnDtFloat32) ||
+        (outMetaView.dataType != kQnnDtFloat16 && outMetaView.dataType != kQnnDtFloat32)) {
+        LOGW("nativeOpenRifeSession: unsupported RIFE dataType in=0x%x out=0x%x",
+             inMeta.dataType, outMetaView.dataType);
+        return 0;
+    }
+
+    const int netSize = static_cast<int>(inMeta.dims[2]);
+    const bool inFp16 = (inMeta.dataType == kQnnDtFloat16);
+    const bool outFp16 = (outMetaView.dataType == kQnnDtFloat16);
+    const size_t plane = static_cast<size_t>(netSize) * static_cast<size_t>(netSize);
+
+    auto sess = std::make_unique<NativeQnnSession>();
+    sess->isRifeSession = true;
+    sess->activeSlots = 1;
+    sess->inIsFp16 = inFp16;
+    sess->outIsFp16 = outFp16;
+    sess->graphName = graphName;
+    sess->inName = inMeta.name ? inMeta.name : "input";
+    sess->outName = outMetaView.name ? outMetaView.name : "output";
+    for (int d = 0; d < 4; ++d) {
+        sess->inDims[d] = inMeta.dims[d];
+        sess->outDims[d] = outMetaView.dims[d];
+    }
+    sess->inDataType = inMeta.dataType;
+    sess->outDataType = outMetaView.dataType;
+    sess->tileSize = netSize;
+    sess->nativeScale = 1;
+    sess->rawTileOutSize = netSize;
+    sess->inBytes = 7U * plane * (inFp16 ? sizeof(uint16_t) : sizeof(float));
+    sess->outBytes = 5U * plane * (outFp16 ? sizeof(uint16_t) : sizeof(float));
+    initOwnedTensorCopy(sess->inTensor[0], gIns[0], sess->inName, sess->inDims);
+    initOwnedTensorCopy(sess->outTensor[0], gOuts[0], sess->outName, sess->outDims);
+
+    const QnnInterface *qi = rt.qi();
+    QnnContextConfig cfgPrio{};
+    cfgPrio.option = kQnnCtxCfgPriority;
+    cfgPrio.priority = kQnnPriorityHigh;
+
+    QnnContextConfig cfgPersist{};
+    cfgPersist.option = kQnnCtxCfgPersistentBinary;
+    cfgPersist.isPersistentBinary = 1U;
+
+    QnnHtpContextCustomConfig htpInitAccel{};
+    htpInitAccel.option = kQnnHtpCtxCfgInitAcceleration;
+    htpInitAccel.initAcceleration = true;
+    QnnContextConfig cfgInitAccel{};
+    cfgInitAccel.option = kQnnCtxCfgCustom;
+    cfgInitAccel.customConfig = &htpInitAccel;
+
+    sess->persistentBinData = std::move(binData);
+    const void *binPtr = sess->persistentBinData.data();
+    const size_t binSize = sess->persistentBinData.size();
+
+    QnnErrorHandle err = kQnnErrCommonNotSupported;
+    const QnnContextConfig *cfgsFull[] = {&cfgPrio, &cfgPersist, &cfgInitAccel, nullptr};
+    err = qi->v.contextCreateFromBinary(
+            rt.backend(), rt.device(), cfgsFull, binPtr, binSize, &sess->context, nullptr);
+    if (err == kQnnSuccess && sess->context) {
+        sess->persistentBinaryUsed = true;
+        sess->initAccelUsed = true;
+    } else {
+        const QnnContextConfig *cfgsPersist[] = {&cfgPrio, &cfgPersist, nullptr};
+        err = qi->v.contextCreateFromBinary(
+                rt.backend(), rt.device(), cfgsPersist, binPtr, binSize, &sess->context, nullptr);
+        if (err == kQnnSuccess && sess->context) {
+            sess->persistentBinaryUsed = true;
+        }
+    }
+    if (err != kQnnSuccess || !sess->context) {
+        const QnnContextConfig *cfgsPrioOnly[] = {&cfgPrio, nullptr};
+        err = qi->v.contextCreateFromBinary(
+                rt.backend(), rt.device(), cfgsPrioOnly, binPtr, binSize, &sess->context, nullptr);
+    }
+    if (err != kQnnSuccess || !sess->context) {
+        err = qi->v.contextCreateFromBinary(
+                rt.backend(), rt.device(), nullptr, binPtr, binSize, &sess->context, nullptr);
+    }
+    if (err != kQnnSuccess || !sess->context) {
+        LOGW("nativeOpenRifeSession: contextCreateFromBinary failed err=%llu",
+             static_cast<unsigned long long>(err));
+        return 0;
+    }
+    if (!sess->persistentBinaryUsed) {
+        std::vector<uint8_t>().swap(sess->persistentBinData);
+    }
+    err = qi->v.graphRetrieve(sess->context, sess->graphName.c_str(), &sess->graph);
+    if (err != kQnnSuccess || !sess->graph) {
+        return 0;
+    }
+
+    if (rt.hasRpcmem() && qi->v.memRegister != nullptr) {
+        sess->inPtr[0] = rt.rpcmemAlloc()(kRpcmemHeapIdSystem, kRpcmemFlagCached, static_cast<int>(sess->inBytes));
+        sess->outPtr[0] = rt.rpcmemAlloc()(kRpcmemHeapIdSystem, kRpcmemFlagCached, static_cast<int>(sess->outBytes));
+        if (sess->inPtr[0] && sess->outPtr[0]) {
+            const int fdIn = rt.rpcmemToFd()(sess->inPtr[0]);
+            const int fdOut = rt.rpcmemToFd()(sess->outPtr[0]);
+            if (registerIonBuffer(qi, sess->context, sess->inDims, sess->inDataType, fdIn, sess->inPtr[0], &sess->inMemHandle[0]) &&
+                registerIonBuffer(qi, sess->context, sess->outDims, sess->outDataType, fdOut, sess->outPtr[0], &sess->outMemHandle[0])) {
+                sess->ionZeroCopy = true;
+                bindTensorMemHandle(sess->inTensor[0], sess->inMemHandle[0]);
+                bindTensorMemHandle(sess->outTensor[0], sess->outMemHandle[0]);
+            }
+        }
+        if (!sess->ionZeroCopy) {
+            if (sess->inMemHandle[0] && qi->v.memDeRegister) {
+                qi->v.memDeRegister(&sess->inMemHandle[0], 1U);
+                sess->inMemHandle[0] = nullptr;
+            }
+            if (sess->outMemHandle[0] && qi->v.memDeRegister) {
+                qi->v.memDeRegister(&sess->outMemHandle[0], 1U);
+                sess->outMemHandle[0] = nullptr;
+            }
+            if (sess->inPtr[0]) {
+                rt.rpcmemFree()(sess->inPtr[0]);
+                sess->inPtr[0] = nullptr;
+            }
+            if (sess->outPtr[0]) {
+                rt.rpcmemFree()(sess->outPtr[0]);
+                sess->outPtr[0] = nullptr;
+            }
+        }
+    }
+
+    if (!sess->ionZeroCopy) {
+        try {
+            sess->rawInFallback[0].resize(sess->inBytes);
+            sess->rawOutFallback[0].resize(sess->outBytes);
+            sess->inPtr[0] = sess->rawInFallback[0].data();
+            sess->outPtr[0] = sess->rawOutFallback[0].data();
+            bindTensorRaw(sess->inTensor[0], sess->inPtr[0], sess->inBytes);
+            bindTensorRaw(sess->outTensor[0], sess->outPtr[0], sess->outBytes);
+        } catch (const std::bad_alloc &) {
+            return 0;
+        }
+    }
+
+    const jint meta4[4] = {
+            netSize,
+            inFp16 ? 1 : 0,
+            outFp16 ? 1 : 0,
+            sess->ionZeroCopy ? 1 : 0};
+    env->SetIntArrayRegion(outMeta, 0, 4, meta4);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return 0;
+    }
+    LOGI("Opened direct QNN HTP RIFE session: net=%d inFp16=%d outFp16=%d ionZeroCopy=%d persistBin=%d initAccel=%d",
+         netSize, inFp16 ? 1 : 0, outFp16 ? 1 : 0, sess->ionZeroCopy ? 1 : 0,
+         sess->persistentBinaryUsed ? 1 : 0, sess->initAccelUsed ? 1 : 0);
+    return reinterpret_cast<jlong>(sess.release());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_hippo_ehviewer_enhance_NativeQnnBridge_nativeExecuteRifePair(
+        JNIEnv *env,
+        jclass,
+        jlong handle,
+        jobject img0Bitmap,
+        jobject img1Bitmap,
+        jfloat timestep,
+        jboolean reuseRgbChannels,
+        jobject dstFlowRgba16fBuf,
+        jobject dstMaskR8Buf,
+        jint perfProfileInt,
+        jfloatArray outFlowStats) {
+    if (handle == 0 || !dstFlowRgba16fBuf || !dstMaskR8Buf || !outFlowStats ||
+        env->GetArrayLength(outFlowStats) < 2) {
+        return JNI_FALSE;
+    }
+    auto *sess = reinterpret_cast<NativeQnnSession *>(handle);
+    if (!sess->isRifeSession || sess->tileSize < 32) {
+        return JNI_FALSE;
+    }
+    const int netSize = sess->tileSize;
+    const size_t planePixels = static_cast<size_t>(netSize) * static_cast<size_t>(netSize);
+    auto *dstFlow = static_cast<uint16_t *>(env->GetDirectBufferAddress(dstFlowRgba16fBuf));
+    auto *dstMask = static_cast<uint8_t *>(env->GetDirectBufferAddress(dstMaskR8Buf));
+    if (!dstFlow || !dstMask ||
+        env->GetDirectBufferCapacity(dstFlowRgba16fBuf) < static_cast<jlong>(planePixels * 4U * sizeof(uint16_t)) ||
+        env->GetDirectBufferCapacity(dstMaskR8Buf) < static_cast<jlong>(planePixels)) {
+        return JNI_FALSE;
+    }
+
+    auto &rt = QnnHtpRuntime::instance();
+    ScopedHtpPerfExecution perfGuard(rt, decodeJniPerfProfile(perfProfileInt));
+
+    if (reuseRgbChannels == JNI_TRUE) {
+        if (!sr_tile::prepareRifeInputLocked(
+                    nullptr, nullptr, netSize, static_cast<float>(timestep),
+                    sess->inPtr[0], sess->inIsFp16, true)) {
+            return JNI_FALSE;
+        }
+    } else {
+        if (!img0Bitmap || !img1Bitmap) return JNI_FALSE;
+        AndroidBitmapInfo info0{}, info1{};
+        void *px0 = nullptr, *px1 = nullptr;
+        ScopedBitmapUnlock g0, g1;
+        if (!g0.lock(env, img0Bitmap, &info0, &px0)) {
+            return JNI_FALSE;
+        }
+        const bool sameObj = (env->IsSameObject(img0Bitmap, img1Bitmap) == JNI_TRUE);
+        if (sameObj) {
+            info1 = info0;
+            px1 = px0;
+        } else if (!g1.lock(env, img1Bitmap, &info1, &px1)) {
+            return JNI_FALSE;
+        }
+        const sr_tile::LockedBitmap l0{
+                static_cast<const uint8_t *>(px0), static_cast<int>(info0.width),
+                static_cast<int>(info0.height), info0.stride};
+        const sr_tile::LockedBitmap l1{
+                static_cast<const uint8_t *>(px1), static_cast<int>(info1.width),
+                static_cast<int>(info1.height), info1.stride};
+        const bool prepOk = sr_tile::prepareRifeInputLocked(
+                &l0, &l1, netSize, static_cast<float>(timestep),
+                sess->inPtr[0], sess->inIsFp16, false);
+        g1.unlock();
+        g0.unlock();
+        if (!prepOk) return JNI_FALSE;
+    }
+
+    NpuPipeWorker &worker = rt.npuWorker();
+    NpuPipeWorker::Job job{};
+    job.kind = NpuPipeWorker::Job::Kind::ExecuteGraph;
+    job.qi = rt.qi();
+    job.graph = sess->graph;
+    job.inTensor = &sess->inTensor[0];
+    job.outTensor = &sess->outTensor[0];
+    worker.submit(job);
+    const QnnErrorHandle err = worker.wait();
+    if (err != kQnnSuccess) {
+        LOGE("nativeExecuteRifePair: QnnGraph_execute failed err=%llu",
+             static_cast<unsigned long long>(err));
+        return JNI_FALSE;
+    }
+
+    float stats[2] = {0.0f, 0.0f};
+    if (!sr_tile::unpackRifeOutputLocked(sess->outPtr[0], sess->outIsFp16, netSize, dstFlow, dstMask, stats)) {
+        return JNI_FALSE;
+    }
+    const jfloat jstats[2] = {stats[0], stats[1]};
+    env->SetFloatArrayRegion(outFlowStats, 0, 2, jstats);
+    return JNI_TRUE;
 }
 
 }  // extern "C"

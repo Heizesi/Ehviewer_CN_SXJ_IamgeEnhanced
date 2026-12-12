@@ -28,6 +28,7 @@ import com.hippo.streampipe.InputStreamPipe;
 //import com.hippo.lib.image.Image1;
 import com.hippo.unifile.UniFile;
 import com.hippo.lib.yorozuya.SimpleHandler;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Locale;
@@ -176,6 +177,16 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
     @Override
     protected boolean isPageAvailableOnDisk(int index) {
         return mSpiderQueen != null && mSpiderQueen.isPageOnDiskReadOnly(index);
+    }
+
+    @Nullable
+    @Override
+    protected File getPageLocalFileForEnhance(int index) {
+        SpiderQueen queen = mSpiderQueen;
+        if (queen == null || isStopped()) {
+            return null;
+        }
+        return queen.getPageLocalFileReadOnly(index);
     }
 
     @Nullable

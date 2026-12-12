@@ -491,6 +491,26 @@ public final class SpiderDen {
     }
 
     @Nullable
+    public File getDownloadLocalFileReadOnly(int index) {
+        UniFile dir = getDownloadDir();
+        if (dir == null) {
+            return null;
+        }
+        UniFile file = findImageFile(dir, index);
+        if (file == null) {
+            return null;
+        }
+        android.net.Uri uri = file.getUri();
+        if (uri != null && "file".equals(uri.getScheme()) && uri.getPath() != null) {
+            File raw = new File(uri.getPath());
+            if (raw.isFile() && raw.canRead()) {
+                return raw;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
     public InputStreamPipe openInputStreamPipeReadOnly(int index) {
         if (shouldSyncDownloadWhileReading()) {
             InputStreamPipe pipe = openDownloadInputStreamPipeReadOnly(index);

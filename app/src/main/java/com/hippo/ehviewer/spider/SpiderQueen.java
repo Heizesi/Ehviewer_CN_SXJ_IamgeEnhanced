@@ -588,6 +588,22 @@ public final class SpiderQueen implements Runnable {
         return mSpiderDen.openInputStreamPipeReadOnly(index);
     }
 
+    @Nullable
+    public java.io.File getPageLocalFileReadOnly(int index) {
+        if (mQueenThread == null) {
+            return null;
+        }
+        int[] pageStateArray = mPageStateArray;
+        if (pageStateArray == null || index < 0 || index >= pageStateArray.length) {
+            return null;
+        }
+        int state = getPageState(index);
+        if (state == STATE_DOWNLOADING || state == STATE_FAILED) {
+            return null;
+        }
+        return mSpiderDen.getDownloadLocalFileReadOnly(index);
+    }
+
     private int getPageState(int index) {
         synchronized (mPageStateLock) {
             if (mPageStateArray != null && index >= 0 && index < mPageStateArray.length) {

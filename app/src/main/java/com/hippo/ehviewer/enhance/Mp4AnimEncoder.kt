@@ -645,11 +645,156 @@ private class HardwareMp4EncoderSession(
     private var finished = false
     private var closed = false
     private var statWorkerNs = 0L
+    private var statWaitNs = 0L
+    private var statRectPixels = 0L
+    private var statCanvasPixels = 0L
+    private var stagedForVfi = false
     private var cpuVfiScratchBitmap: Bitmap? = null
+
+    override val supportsTwoPhaseAsyncStage3: Boolean
+        get() = eglSurface != null
+
+    override fun bindWorkerThread() {
+        eglSurface?.bindCurrentPersistent()
+    }
+
+    override fun unbindWorkerThread() {
+        eglSurface?.unbindCurrentPersistent()
+    }
+
+    override fun recordUpstreamWaitNs(waitNs: Long) {
+        if (waitNs > 0L) {
+            statWaitNs += waitNs
+        }
+    }
 
     private fun nextMonotonicPtsUs(timestampMs: Int): Long {
         val rawPtsUs = timestampMs.coerceAtLeast(0).toLong() * 1000L
         return if (lastInputPtsUs < 0L) rawPtsUs else maxOf(rawPtsUs, lastInputPtsUs + 1000L)
+    }
+
+    override fun stageFrameUploadOnly(
+        curHighResBitmap: Bitmap,
+        forVfiTransition: Boolean,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        slotIdx: Int,
+        slotVersion: Long,
+        sameBaseAsPrev: Boolean,
+    ): Boolean {
+        if (closed || finished || curHighResBitmap.isRecycled ||
+            curHighResBitmap.width != logicalWidth || curHighResBitmap.height != logicalHeight
+        ) {
+            return false
+        }
+        val egl = eglSurface ?: return false
+        val t0 = System.nanoTime()
+        return try {
+            val useVfiAlt = forVfiTransition && encodedFrameCount > 0 && egl.supportsGpuVfiWarp
+            val uploadedPx = if (useVfiAlt) {
+                egl.stageNextFrameInAltSlot(
+                    curBitmap = curHighResBitmap,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                )
+            } else {
+                egl.stagePassThroughUpload(
+                    bitmap = curHighResBitmap,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                )
+            }
+            if (uploadedPx < 0L) {
+                return false
+            }
+            stagedForVfi = useVfiAlt
+            statRectPixels += uploadedPx
+            statCanvasPixels += logicalWidth.toLong() * logicalHeight.toLong()
+            statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
+            true
+        } catch (t: Throwable) {
+            EnhanceLog.w("HardwareMp4EncoderSession.stageFrameUploadOnly failed: ${t.message}")
+            false
+        }
+    }
+
+    override fun commitStagedFrame(
+        prevTimestampMs: Int,
+        curTimestampMs: Int,
+        subdivisions: Int,
+        precomputedFields: List<VfiFlowMaskField?>?,
+    ): Int {
+        if (closed || finished) return -1
+        val activeCodec = codec ?: return -1
+        val egl = eglSurface ?: return -1
+        val t0 = System.nanoTime()
+        return try {
+            val dt = curTimestampMs - prevTimestampMs
+            if (stagedForVfi && subdivisions > 1 && dt >= 8 && encodedFrameCount > 0) {
+                var emitted = 0
+                for (step in 1 until subdivisions) {
+                    val interpTsMs = prevTimestampMs + (dt * step) / subdivisions
+                    val field = precomputedFields?.getOrNull(step - 1)
+                    if (field != null && VfiGatePolicy.isFlowFieldSafe(field)) {
+                        val interpPtsUs = nextMonotonicPtsUs(interpTsMs)
+                        if (egl.renderInterpolatedFromStaged(field, interpPtsUs * 1000L)) {
+                            lastInputPtsUs = interpPtsUs
+                            lastFrameTimestampMs = interpTsMs.coerceAtLeast(0)
+                            encodedFrameCount++
+                            emitted++
+                            drainEncoder(activeCodec, endOfStream = false)
+                        }
+                    }
+                }
+                val curPtsUs = nextMonotonicPtsUs(curTimestampMs)
+                if (!egl.renderStagedAndPromote(curPtsUs * 1000L)) {
+                    return -1
+                }
+                stagedForVfi = false
+                lastInputPtsUs = curPtsUs
+                lastFrameTimestampMs = curTimestampMs.coerceAtLeast(0)
+                encodedFrameCount++
+                emitted++
+                drainEncoder(activeCodec, endOfStream = false)
+                statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
+                emitted
+            } else {
+                if (stagedForVfi) {
+                    val curPtsUs = nextMonotonicPtsUs(curTimestampMs)
+                    if (!egl.renderStagedAndPromote(curPtsUs * 1000L)) {
+                        return -1
+                    }
+                    stagedForVfi = false
+                    lastInputPtsUs = curPtsUs
+                } else {
+                    val ptsUs = nextMonotonicPtsUs(curTimestampMs)
+                    if (!egl.drawStagedPassThrough(ptsUs * 1000L)) {
+                        return -1
+                    }
+                    lastInputPtsUs = ptsUs
+                }
+                lastFrameTimestampMs = curTimestampMs.coerceAtLeast(0)
+                encodedFrameCount++
+                drainEncoder(activeCodec, endOfStream = false)
+                statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
+                1
+            }
+        } catch (t: Throwable) {
+            EnhanceLog.w("HardwareMp4EncoderSession.commitStagedFrame failed: ${t.message}")
+            -1
+        }
     }
 
     override fun addFrame(
@@ -661,31 +806,72 @@ private class HardwareMp4EncoderSession(
         dirtyW: Int,
         dirtyH: Int,
     ): Boolean {
+        val inferredSameBase = encodedFrameCount > 0 &&
+            (dirtyX > 0 || dirtyY > 0 || dirtyW < frameBitmap.width || dirtyH < frameBitmap.height)
+        return addFrameWithSlotMeta(
+            frameBitmap = frameBitmap,
+            timestampMs = timestampMs,
+            quality = quality,
+            dirtyX = dirtyX,
+            dirtyY = dirtyY,
+            dirtyW = dirtyW,
+            dirtyH = dirtyH,
+            slotIdx = -1,
+            slotVersion = 0L,
+            sameBaseAsPrev = inferredSameBase,
+        )
+    }
+
+    override fun addFrameWithSlotMeta(
+        frameBitmap: Bitmap,
+        timestampMs: Int,
+        quality: Int,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        slotIdx: Int,
+        slotVersion: Long,
+        sameBaseAsPrev: Boolean,
+    ): Boolean {
         if (closed || finished || frameBitmap.isRecycled ||
             frameBitmap.width != logicalWidth || frameBitmap.height != logicalHeight
         ) {
             return false
         }
         val activeCodec = codec ?: return false
-        val t0 = SystemClock.elapsedRealtimeNanos()
+        if (eglSurface != null) {
+            if (!stageFrameUploadOnly(
+                    curHighResBitmap = frameBitmap,
+                    forVfiTransition = false,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                )
+            ) {
+                return false
+            }
+            return commitStagedFrame(0, timestampMs, 1, null) > 0
+        }
+
+        val t0 = System.nanoTime()
         return try {
             val ptsUs = nextMonotonicPtsUs(timestampMs)
-            val egl = eglSurface
-            if (egl != null) {
-                if (!egl.renderFrame(frameBitmap, ptsUs * 1000L, uploadNewBitmap = true)) {
-                    return false
-                }
-            } else {
-                if (!queueYuv420InputFrame(activeCodec, frameBitmap, ptsUs)) {
-                    return false
-                }
+            if (!queueYuv420InputFrame(activeCodec, frameBitmap, ptsUs)) {
+                return false
             }
-
+            val framePixels = logicalWidth.toLong() * logicalHeight.toLong()
+            statRectPixels += framePixels
+            statCanvasPixels += framePixels
             lastInputPtsUs = ptsUs
             lastFrameTimestampMs = timestampMs.coerceAtLeast(0)
             encodedFrameCount++
             drainEncoder(activeCodec, endOfStream = false)
-            statWorkerNs += (SystemClock.elapsedRealtimeNanos() - t0).coerceAtLeast(0L)
+            statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
             true
         } catch (t: Throwable) {
             EnhanceLog.w("HardwareMp4EncoderSession.addFrame failed ($mime ${encWidth}x$encHeight): ${t.message}")
@@ -701,10 +887,33 @@ private class HardwareMp4EncoderSession(
         subdivisions: Int,
         flowEstimator: (timestep: Float) -> VfiFlowMaskField?,
         quality: Int,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        slotIdx: Int,
+        slotVersion: Long,
+        sameBaseAsPrev: Boolean,
     ): Int {
         val dt = curTimestampMs - prevTimestampMs
         if (subdivisions <= 1 || dt < 8 || encodedFrameCount <= 0) {
-            return if (addFrame(curHighResBitmap, curTimestampMs, quality)) 1 else -1
+            return if (addFrameWithSlotMeta(
+                    frameBitmap = curHighResBitmap,
+                    timestampMs = curTimestampMs,
+                    quality = quality,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                )
+            ) {
+                1
+            } else {
+                -1
+            }
         }
         if (closed || finished || curHighResBitmap.isRecycled ||
             curHighResBitmap.width != logicalWidth || curHighResBitmap.height != logicalHeight
@@ -714,11 +923,39 @@ private class HardwareMp4EncoderSession(
         val activeCodec = codec ?: return -1
         val egl = eglSurface
         if (egl != null && egl.supportsGpuVfiWarp) {
-            val t0 = SystemClock.elapsedRealtimeNanos()
+            val t0 = System.nanoTime()
             return try {
-                if (!egl.stageNextFrameInAltSlot(curHighResBitmap)) {
-                    return if (addFrame(curHighResBitmap, curTimestampMs, quality)) 1 else -1
+                val uploadedPx = egl.stageNextFrameInAltSlot(
+                    curBitmap = curHighResBitmap,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                )
+                if (uploadedPx < 0L) {
+                    return if (addFrameWithSlotMeta(
+                            frameBitmap = curHighResBitmap,
+                            timestampMs = curTimestampMs,
+                            quality = quality,
+                            dirtyX = dirtyX,
+                            dirtyY = dirtyY,
+                            dirtyW = dirtyW,
+                            dirtyH = dirtyH,
+                            slotIdx = slotIdx,
+                            slotVersion = slotVersion,
+                            sameBaseAsPrev = sameBaseAsPrev,
+                        )
+                    ) {
+                        1
+                    } else {
+                        -1
+                    }
                 }
+                statRectPixels += uploadedPx
+                statCanvasPixels += logicalWidth.toLong() * logicalHeight.toLong()
                 var emitted = 0
                 for (step in 1 until subdivisions) {
                     val t = step.toFloat() / subdivisions.toFloat()
@@ -744,11 +981,27 @@ private class HardwareMp4EncoderSession(
                 encodedFrameCount++
                 emitted++
                 drainEncoder(activeCodec, endOfStream = false)
-                statWorkerNs += (SystemClock.elapsedRealtimeNanos() - t0).coerceAtLeast(0L)
+                statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
                 emitted
             } catch (t: Throwable) {
                 EnhanceLog.w("GPU VFI transition failed, emitting current frame directly: ${t.message}")
-                if (addFrame(curHighResBitmap, curTimestampMs, quality)) 1 else -1
+                if (addFrameWithSlotMeta(
+                        frameBitmap = curHighResBitmap,
+                        timestampMs = curTimestampMs,
+                        quality = quality,
+                        dirtyX = dirtyX,
+                        dirtyY = dirtyY,
+                        dirtyW = dirtyW,
+                        dirtyH = dirtyH,
+                        slotIdx = slotIdx,
+                        slotVersion = slotVersion,
+                        sameBaseAsPrev = sameBaseAsPrev,
+                    )
+                ) {
+                    1
+                } else {
+                    -1
+                }
             }
         }
 
@@ -799,9 +1052,19 @@ private class HardwareMp4EncoderSession(
         val activeCodec = codec ?: return 0
         val egl = eglSurface
         if (egl != null && egl.supportsGpuVfiWarp) {
-            val t0 = SystemClock.elapsedRealtimeNanos()
+            val t0 = System.nanoTime()
             return try {
-                if (!egl.stageNextFrameInAltSlot(firstHighResBitmap)) {
+                val uploadedPx = egl.stageNextFrameInAltSlot(
+                    curBitmap = firstHighResBitmap,
+                    slotIdx = -1,
+                    slotVersion = 0L,
+                    sameBaseAsPrev = false,
+                    dirtyX = 0,
+                    dirtyY = 0,
+                    dirtyW = logicalWidth,
+                    dirtyH = logicalHeight,
+                )
+                if (uploadedPx < 0L) {
                     return 0
                 }
                 var emitted = 0
@@ -820,7 +1083,7 @@ private class HardwareMp4EncoderSession(
                         }
                     }
                 }
-                statWorkerNs += (SystemClock.elapsedRealtimeNanos() - t0).coerceAtLeast(0L)
+                statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
                 emitted
             } catch (_: Throwable) {
                 0
@@ -939,12 +1202,14 @@ private class HardwareMp4EncoderSession(
     }
 
     override fun stats(): NativeAnimBridge.EncoderStats {
-        val canvasPixels = logicalWidth.toLong() * logicalHeight.toLong() * encodedFrameCount.toLong()
+        val fallbackCanvas = logicalWidth.toLong() * logicalHeight.toLong() * encodedFrameCount.toLong()
+        val cPx = if (statCanvasPixels > 0L) statCanvasPixels else fallbackCanvas
+        val rPx = if (statCanvasPixels > 0L) statRectPixels else fallbackCanvas
         return NativeAnimBridge.EncoderStats(
             encodeWorkerMs = statWorkerNs / 1_000_000L,
-            encodeWaitMs = 0L,
-            rectPixels = canvasPixels,
-            canvasPixels = canvasPixels,
+            encodeWaitMs = statWaitNs / 1_000_000L,
+            rectPixels = rPx,
+            canvasPixels = cPx,
         )
     }
 
@@ -1217,6 +1482,26 @@ private class EglEncoderSurface(
     private var prevSlot = 0
     private var hasPrevFrame = false
     private var stagedSlot = -1
+    private var prevRefSlotIdx = -1
+    private var prevRefSlotVersion = -1L
+
+    // Tracks the bounding box of in-place dirty updates applied to prevSlot that altSlot (1-prevSlot) has not yet received.
+    private var readFboId = 0
+    private var altNeedsFullCopy = true
+    private var altDirtyX0 = logicalWidth
+    private var altDirtyY0 = logicalHeight
+    private var altDirtyX1 = 0
+    private var altDirtyY1 = 0
+
+    private var pendingPromoteSlotIdx = -1
+    private var pendingPromoteSlotVersion = -1L
+    private var pendingPromoteFull = true
+    private var pendingPromoteX0 = 0
+    private var pendingPromoteY0 = 0
+    private var pendingPromoteX1 = logicalWidth
+    private var pendingPromoteY1 = logicalHeight
+
+    private var persistentBoundThread: Thread? = null
 
     private var flowTexId = 0
     private var maskTexId = 0
@@ -1329,6 +1614,9 @@ private class EglEncoderSurface(
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
                 GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             }
+            val fbos = IntArray(1)
+            GLES20.glGenFramebuffers(1, fbos, 0)
+            readFboId = fbos[0]
 
             if (isGles3) {
                 try {
@@ -1363,15 +1651,99 @@ private class EglEncoderSurface(
         }
     }
 
-    private fun uploadBitmapToSlotLocked(slot: Int, bitmap: Bitmap) {
+    fun bindCurrentPersistent() {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE || eglContext == EGL14.EGL_NO_CONTEXT) {
+            return
+        }
+        val curThread = Thread.currentThread()
+        if (persistentBoundThread === curThread) {
+            return
+        }
+        if (EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+            persistentBoundThread = curThread
+        }
+    }
+
+    fun unbindCurrentPersistent() {
+        val curThread = Thread.currentThread()
+        if (persistentBoundThread !== curThread) {
+            return
+        }
+        persistentBoundThread = null
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            try {
+                EGL14.eglMakeCurrent(
+                    eglDisplay,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_CONTEXT,
+                )
+            } catch (_: Throwable) {
+            }
+            try {
+                EGL14.eglReleaseThread()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun uploadBitmapRegionLocked(
+        slot: Int,
+        bitmap: Bitmap,
+        x0: Int,
+        y0: Int,
+        rw: Int,
+        rh: Int,
+        fullFrame: Boolean,
+    ): Long {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, frameTexIds[slot])
-        if (!frameTexAllocated[slot]) {
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        val needInit = !frameTexAllocated[slot]
+        if (needInit || fullFrame) {
+            if (NativeAnimBridge.isAvailable()) {
+                val ok = NativeAnimBridge.nativeUploadBitmapSubRectGl(
+                    bitmap = bitmap,
+                    dirtyX = 0,
+                    dirtyY = 0,
+                    dirtyW = logicalWidth,
+                    dirtyH = logicalHeight,
+                    isGles3 = isGles3,
+                    fullInit = needInit,
+                )
+                check(ok) { "nativeUploadBitmapSubRectGl full upload failed" }
+            } else if (needInit) {
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+            } else {
+                GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+            }
             frameTexAllocated[slot] = true
-        } else {
-            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+            return logicalWidth.toLong() * logicalHeight.toLong()
         }
+
+        val cx0 = x0.coerceIn(0, logicalWidth)
+        val cy0 = y0.coerceIn(0, logicalHeight)
+        val cx1 = (x0 + rw.coerceAtLeast(0)).coerceIn(cx0, logicalWidth)
+        val cy1 = (y0 + rh.coerceAtLeast(0)).coerceIn(cy0, logicalHeight)
+        val cw = cx1 - cx0
+        val ch = cy1 - cy0
+        if (cw <= 0 || ch <= 0) {
+            return 0L
+        }
+        if (NativeAnimBridge.isAvailable()) {
+            val ok = NativeAnimBridge.nativeUploadBitmapSubRectGl(
+                bitmap = bitmap,
+                dirtyX = cx0,
+                dirtyY = cy0,
+                dirtyW = cw,
+                dirtyH = ch,
+                isGles3 = isGles3,
+                fullInit = false,
+            )
+            check(ok) { "nativeUploadBitmapSubRectGl sub-rect upload failed" }
+            return cw.toLong() * ch.toLong()
+        }
+        GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        return logicalWidth.toLong() * logicalHeight.toLong()
     }
 
     private fun drawPassThroughSlotLocked(slot: Int, presentationTimeNs: Long) {
@@ -1398,22 +1770,84 @@ private class EglEncoderSurface(
         check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) { "eglSwapBuffers failed" }
     }
 
-    fun renderFrame(bitmap: Bitmap?, presentationTimeNs: Long, uploadNewBitmap: Boolean): Boolean {
-        if (uploadNewBitmap && bitmap == null) return false
-        if (!uploadNewBitmap && !hasPrevFrame) return false
+    fun stagePassThroughUpload(
+        bitmap: Bitmap,
+        slotIdx: Int,
+        slotVersion: Long,
+        sameBaseAsPrev: Boolean,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+    ): Long {
         return try {
             withEglCurrent {
-                val drawSlot = if (uploadNewBitmap && bitmap != null) {
-                    val slot = if (hasPrevFrame) (1 - prevSlot) else 0
-                    uploadBitmapToSlotLocked(slot, bitmap)
-                    prevSlot = slot
+                stagedSlot = -1
+                if (!hasPrevFrame) {
+                    val px = uploadBitmapRegionLocked(0, bitmap, 0, 0, logicalWidth, logicalHeight, fullFrame = true)
+                    prevSlot = 0
                     hasPrevFrame = true
-                    stagedSlot = -1
-                    slot
-                } else {
-                    prevSlot
+                    prevRefSlotIdx = slotIdx
+                    prevRefSlotVersion = slotVersion
+                    altNeedsFullCopy = true
+                    altDirtyX0 = logicalWidth
+                    altDirtyY0 = logicalHeight
+                    altDirtyX1 = 0
+                    altDirtyY1 = 0
+                    return@withEglCurrent px
                 }
-                drawPassThroughSlotLocked(drawSlot, presentationTimeNs)
+
+                // Exact same ReferenceFrameRing slot & generation re-emitted (e.g. ReferenceSlotHit to last slot): 0 B upload.
+                if (slotIdx >= 0 && slotIdx == prevRefSlotIdx && slotVersion == prevRefSlotVersion) {
+                    return@withEglCurrent 0L
+                }
+                // Hold-frame sentinel (dirtyW == 0, dirtyH == 0) reuses current GPU texture with 0 B upload.
+                if (dirtyW <= 0 || dirtyH <= 0) {
+                    return@withEglCurrent 0L
+                }
+
+                val cx0 = dirtyX.coerceIn(0, logicalWidth)
+                val cy0 = dirtyY.coerceIn(0, logicalHeight)
+                val cx1 = (dirtyX + dirtyW).coerceIn(cx0, logicalWidth)
+                val cy1 = (dirtyY + dirtyH).coerceIn(cy0, logicalHeight)
+                val cw = cx1 - cx0
+                val ch = cy1 - cy0
+                val canvasArea = logicalWidth.toLong() * logicalHeight.toLong()
+                val subArea = cw.toLong() * ch.toLong()
+
+                if (sameBaseAsPrev && cw > 0 && ch > 0 && subArea * 100L < canvasArea * 85L && frameTexAllocated[prevSlot]) {
+                    val px = uploadBitmapRegionLocked(prevSlot, bitmap, cx0, cy0, cw, ch, fullFrame = false)
+                    prevRefSlotIdx = slotIdx
+                    prevRefSlotVersion = slotVersion
+                    if (!altNeedsFullCopy) {
+                        altDirtyX0 = minOf(altDirtyX0, cx0)
+                        altDirtyY0 = minOf(altDirtyY0, cy0)
+                        altDirtyX1 = maxOf(altDirtyX1, cx1)
+                        altDirtyY1 = maxOf(altDirtyY1, cy1)
+                    }
+                    px
+                } else {
+                    val px = uploadBitmapRegionLocked(prevSlot, bitmap, 0, 0, logicalWidth, logicalHeight, fullFrame = true)
+                    prevRefSlotIdx = slotIdx
+                    prevRefSlotVersion = slotVersion
+                    altNeedsFullCopy = true
+                    altDirtyX0 = logicalWidth
+                    altDirtyY0 = logicalHeight
+                    altDirtyX1 = 0
+                    altDirtyY1 = 0
+                    px
+                }
+            }
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    fun drawStagedPassThrough(presentationTimeNs: Long): Boolean {
+        if (!hasPrevFrame) return false
+        return try {
+            withEglCurrent {
+                drawPassThroughSlotLocked(prevSlot, presentationTimeNs)
             }
             true
         } catch (_: Throwable) {
@@ -1421,18 +1855,133 @@ private class EglEncoderSurface(
         }
     }
 
-    fun stageNextFrameInAltSlot(curBitmap: Bitmap): Boolean {
-        if (!hasPrevFrame || !supportsGpuVfiWarp) return false
+    fun renderFrame(bitmap: Bitmap?, presentationTimeNs: Long, uploadNewBitmap: Boolean): Boolean {
+        if (uploadNewBitmap && bitmap == null) return false
+        if (!uploadNewBitmap && !hasPrevFrame) return false
         return try {
             withEglCurrent {
-                val alt = 1 - prevSlot
-                uploadBitmapToSlotLocked(alt, curBitmap)
-                stagedSlot = alt
+                if (uploadNewBitmap && bitmap != null) {
+                    val px = stagePassThroughUpload(
+                        bitmap = bitmap,
+                        slotIdx = -1,
+                        slotVersion = 0L,
+                        sameBaseAsPrev = false,
+                        dirtyX = 0,
+                        dirtyY = 0,
+                        dirtyW = logicalWidth,
+                        dirtyH = logicalHeight,
+                    )
+                    check(px >= 0L) { "stagePassThroughUpload failed" }
+                }
+                drawPassThroughSlotLocked(prevSlot, presentationTimeNs)
             }
             true
         } catch (_: Throwable) {
-            stagedSlot = -1
             false
+        }
+    }
+
+    fun stageNextFrameInAltSlot(
+        curBitmap: Bitmap,
+        slotIdx: Int = -1,
+        slotVersion: Long = 0L,
+        sameBaseAsPrev: Boolean = false,
+        dirtyX: Int = 0,
+        dirtyY: Int = 0,
+        dirtyW: Int = logicalWidth,
+        dirtyH: Int = logicalHeight,
+    ): Long {
+        if (!hasPrevFrame || !supportsGpuVfiWarp) return -1L
+        return try {
+            withEglCurrent {
+                val alt = 1 - prevSlot
+                val cx0 = dirtyX.coerceIn(0, logicalWidth)
+                val cy0 = dirtyY.coerceIn(0, logicalHeight)
+                val cx1 = (dirtyX + dirtyW.coerceAtLeast(0)).coerceIn(cx0, logicalWidth)
+                val cy1 = (dirtyY + dirtyH.coerceAtLeast(0)).coerceIn(cy0, logicalHeight)
+                val cw = cx1 - cx0
+                val ch = cy1 - cy0
+                val canvasArea = logicalWidth.toLong() * logicalHeight.toLong()
+                val curArea = cw.toLong() * ch.toLong()
+                val prevMissingArea = when {
+                    altNeedsFullCopy -> canvasArea
+                    altDirtyX0 < altDirtyX1 && altDirtyY0 < altDirtyY1 ->
+                        (altDirtyX1 - altDirtyX0).toLong() * (altDirtyY1 - altDirtyY0).toLong()
+                    else -> 0L
+                }
+
+                val canGpuDeltaSync = frameTexAllocated[alt] &&
+                    !altNeedsFullCopy &&
+                    readFboId != 0 &&
+                    sameBaseAsPrev &&
+                    cw > 0 &&
+                    ch > 0 &&
+                    (prevMissingArea + curArea) * 100L < canvasArea * 65L
+
+                var usedDelta = false
+                var uploadedPx = 0L
+                if (canGpuDeltaSync) {
+                    var fboSynced = true
+                    if (altDirtyX0 < altDirtyX1 && altDirtyY0 < altDirtyY1) {
+                        fboSynced = false
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, readFboId)
+                        GLES20.glFramebufferTexture2D(
+                            GLES20.GL_FRAMEBUFFER,
+                            GLES20.GL_COLOR_ATTACHMENT0,
+                            GLES20.GL_TEXTURE_2D,
+                            frameTexIds[prevSlot],
+                            0,
+                        )
+                        if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, frameTexIds[alt])
+                            GLES20.glCopyTexSubImage2D(
+                                GLES20.GL_TEXTURE_2D,
+                                0,
+                                altDirtyX0,
+                                altDirtyY0,
+                                altDirtyX0,
+                                altDirtyY0,
+                                altDirtyX1 - altDirtyX0,
+                                altDirtyY1 - altDirtyY0,
+                            )
+                            fboSynced = true
+                        }
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                    }
+                    if (fboSynced) {
+                        uploadedPx = uploadBitmapRegionLocked(alt, curBitmap, cx0, cy0, cw, ch, fullFrame = false)
+                        usedDelta = true
+                    }
+                }
+
+                if (!usedDelta) {
+                    uploadedPx = uploadBitmapRegionLocked(alt, curBitmap, 0, 0, logicalWidth, logicalHeight, fullFrame = true)
+                }
+
+                // Mark alt diverged until renderStagedAndPromote commits the swap (protects non-promoting loop bridge).
+                altNeedsFullCopy = true
+                pendingPromoteSlotIdx = slotIdx
+                pendingPromoteSlotVersion = slotVersion
+                if (sameBaseAsPrev && cw > 0 && ch > 0 && curArea * 100L < canvasArea * 85L) {
+                    pendingPromoteFull = false
+                    pendingPromoteX0 = cx0
+                    pendingPromoteY0 = cy0
+                    pendingPromoteX1 = cx1
+                    pendingPromoteY1 = cy1
+                } else {
+                    pendingPromoteFull = true
+                    pendingPromoteX0 = 0
+                    pendingPromoteY0 = 0
+                    pendingPromoteX1 = logicalWidth
+                    pendingPromoteY1 = logicalHeight
+                }
+                stagedSlot = alt
+                uploadedPx
+            }
+        } catch (_: Throwable) {
+            stagedSlot = -1
+            -1L
         }
     }
 
@@ -1548,6 +2097,21 @@ private class EglEncoderSurface(
                 drawPassThroughSlotLocked(alt, presentationTimeNs)
                 prevSlot = alt
                 hasPrevFrame = true
+                prevRefSlotIdx = pendingPromoteSlotIdx
+                prevRefSlotVersion = pendingPromoteSlotVersion
+                if (pendingPromoteFull) {
+                    altNeedsFullCopy = true
+                    altDirtyX0 = logicalWidth
+                    altDirtyY0 = logicalHeight
+                    altDirtyX1 = 0
+                    altDirtyY1 = 0
+                } else {
+                    altNeedsFullCopy = false
+                    altDirtyX0 = pendingPromoteX0
+                    altDirtyY0 = pendingPromoteY0
+                    altDirtyX1 = pendingPromoteX1
+                    altDirtyY1 = pendingPromoteY1
+                }
                 stagedSlot = -1
             }
             true
@@ -1557,10 +2121,15 @@ private class EglEncoderSurface(
     }
 
     override fun close() {
+        unbindCurrentPersistent()
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             try {
                 if (eglSurface != EGL14.EGL_NO_SURFACE && eglContext != EGL14.EGL_NO_CONTEXT) {
                     withEglCurrent {
+                        if (readFboId != 0) {
+                            GLES20.glDeleteFramebuffers(1, intArrayOf(readFboId), 0)
+                            readFboId = 0
+                        }
                         if (frameTexIds[0] != 0 || frameTexIds[1] != 0) {
                             GLES20.glDeleteTextures(2, frameTexIds, 0)
                             frameTexIds[0] = 0
@@ -1607,6 +2176,9 @@ private class EglEncoderSurface(
     }
 
     private inline fun <T> withEglCurrent(block: () -> T): T {
+        if (persistentBoundThread === Thread.currentThread()) {
+            return block()
+        }
         val prevDisplay = EGL14.eglGetCurrentDisplay()
         val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
         val prevRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
@@ -1720,6 +2292,18 @@ private class JvmMp4EncoderSession(
     private var whiteScratchCanvas: Canvas? = null
     private var lastFrameSnapshot: Bitmap? = null
     private var vfiScratchBitmap: Bitmap? = null
+    private var prevSlotIdx = -1
+    private var prevSlotVersion = -1L
+    private var statWorkerNs = 0L
+    private var statWaitNs = 0L
+    private var statRectPixels = 0L
+    private var statCanvasPixels = 0L
+
+    override fun recordUpstreamWaitNs(waitNs: Long) {
+        if (waitNs > 0L) {
+            statWaitNs += waitNs
+        }
+    }
 
     override fun addFrame(
         frameBitmap: Bitmap,
@@ -1730,9 +2314,58 @@ private class JvmMp4EncoderSession(
         dirtyW: Int,
         dirtyH: Int,
     ): Boolean {
+        val inferredSameBase = frames.isNotEmpty() &&
+            (dirtyX > 0 || dirtyY > 0 || dirtyW < frameBitmap.width || dirtyH < frameBitmap.height)
+        return addFrameWithSlotMeta(
+            frameBitmap = frameBitmap,
+            timestampMs = timestampMs,
+            quality = quality,
+            dirtyX = dirtyX,
+            dirtyY = dirtyY,
+            dirtyW = dirtyW,
+            dirtyH = dirtyH,
+            slotIdx = -1,
+            slotVersion = 0L,
+            sameBaseAsPrev = inferredSameBase,
+        )
+    }
+
+    override fun addFrameWithSlotMeta(
+        frameBitmap: Bitmap,
+        timestampMs: Int,
+        quality: Int,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        slotIdx: Int,
+        slotVersion: Long,
+        sameBaseAsPrev: Boolean,
+    ): Boolean {
         if (frameBitmap.isRecycled || frameBitmap.width != width || frameBitmap.height != height) {
             return false
         }
+        val t0 = System.nanoTime()
+        val canvasArea = width.toLong() * height.toLong()
+        val uploadedPx: Long = when {
+            frames.isEmpty() -> canvasArea
+            slotIdx >= 0 && slotIdx == prevSlotIdx && slotVersion == prevSlotVersion -> 0L
+            dirtyW <= 0 || dirtyH <= 0 -> 0L
+            sameBaseAsPrev -> {
+                val cx0 = dirtyX.coerceIn(0, width)
+                val cy0 = dirtyY.coerceIn(0, height)
+                val cx1 = (dirtyX + dirtyW).coerceIn(cx0, width)
+                val cy1 = (dirtyY + dirtyH).coerceIn(cy0, height)
+                val sub = (cx1 - cx0).toLong() * (cy1 - cy0).toLong()
+                if (sub * 100L < canvasArea * 85L) sub else canvasArea
+            }
+            else -> canvasArea
+        }
+        prevSlotIdx = slotIdx
+        prevSlotVersion = slotVersion
+        statRectPixels += uploadedPx
+        statCanvasPixels += canvasArea
+
         val toCompress = flattenOverWhiteIfTransparent(frameBitmap)
         val out = ByteArrayOutputStream(8192)
         if (!toCompress.compress(Bitmap.CompressFormat.PNG, 100, out)) {
@@ -1745,6 +2378,7 @@ private class JvmMp4EncoderSession(
         }
         TemporalFrameAnalyzer.copyOrShiftBitmap(toCompress, snap, 0, 0)
         frames.add(EncodedFrame(timestampMs, out.toByteArray()))
+        statWorkerNs += (System.nanoTime() - t0).coerceAtLeast(0L)
         return true
     }
 
@@ -1756,11 +2390,34 @@ private class JvmMp4EncoderSession(
         subdivisions: Int,
         flowEstimator: (timestep: Float) -> VfiFlowMaskField?,
         quality: Int,
+        dirtyX: Int,
+        dirtyY: Int,
+        dirtyW: Int,
+        dirtyH: Int,
+        slotIdx: Int,
+        slotVersion: Long,
+        sameBaseAsPrev: Boolean,
     ): Int {
         val dt = curTimestampMs - prevTimestampMs
         val prevBmp = lastFrameSnapshot ?: prevHighResFallback
         if (subdivisions <= 1 || dt < 8 || frames.isEmpty() || prevBmp == null || prevBmp.isRecycled) {
-            return if (addFrame(curHighResBitmap, curTimestampMs, quality)) 1 else -1
+            return if (addFrameWithSlotMeta(
+                    frameBitmap = curHighResBitmap,
+                    timestampMs = curTimestampMs,
+                    quality = quality,
+                    dirtyX = dirtyX,
+                    dirtyY = dirtyY,
+                    dirtyW = dirtyW,
+                    dirtyH = dirtyH,
+                    slotIdx = slotIdx,
+                    slotVersion = slotVersion,
+                    sameBaseAsPrev = sameBaseAsPrev,
+                )
+            ) {
+                1
+            } else {
+                -1
+            }
         }
         // Snapshot prevBmp before addFrame mutates lastFrameSnapshot!
         val prevCopy = createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -1779,6 +2436,10 @@ private class JvmMp4EncoderSession(
                 if (field != null && VfiGatePolicy.isFlowFieldSafe(field)) {
                     if (RifeVfiEngine.warpBlendBitmaps(prevCopy, curHighResBitmap, field, scratch)) {
                         if (addFrame(scratch, interpTsMs, quality)) {
+                            // Do not double-count intermediate VFI synthetic frames in anchor canvas stats
+                            val canvasArea = width.toLong() * height.toLong()
+                            statRectPixels = (statRectPixels - canvasArea).coerceAtLeast(0L)
+                            statCanvasPixels = (statCanvasPixels - canvasArea).coerceAtLeast(0L)
                             emitted++
                         }
                     }
@@ -1787,7 +2448,19 @@ private class JvmMp4EncoderSession(
         } finally {
             if (!prevCopy.isRecycled) prevCopy.recycle()
         }
-        if (!addFrame(curHighResBitmap, curTimestampMs, quality)) {
+        if (!addFrameWithSlotMeta(
+                frameBitmap = curHighResBitmap,
+                timestampMs = curTimestampMs,
+                quality = quality,
+                dirtyX = dirtyX,
+                dirtyY = dirtyY,
+                dirtyW = dirtyW,
+                dirtyH = dirtyH,
+                slotIdx = slotIdx,
+                slotVersion = slotVersion,
+                sameBaseAsPrev = sameBaseAsPrev,
+            )
+        ) {
             return -1
         }
         return emitted + 1
@@ -1925,6 +2598,15 @@ private class JvmMp4EncoderSession(
         } catch (_: Throwable) {
             -1L
         }
+    }
+
+    override fun stats(): NativeAnimBridge.EncoderStats {
+        return NativeAnimBridge.EncoderStats(
+            encodeWorkerMs = statWorkerNs / 1_000_000L,
+            encodeWaitMs = statWaitNs / 1_000_000L,
+            rectPixels = statRectPixels,
+            canvasPixels = statCanvasPixels,
+        )
     }
 
     override fun close() {

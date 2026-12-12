@@ -2011,6 +2011,55 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeExtractAtlasPatchesToNchw
 
 namespace sr_tile {
 
+bool extractAtlasPatchesLocked(
+        const LockedBitmap &src,
+        void *dstRaw,
+        int tileSize,
+        const int32_t *patchRects,
+        int patchCount,
+        bool unpremultiplyAlpha,
+        int dstBufferFormat) {
+    if (src.pixels == nullptr || src.width <= 0 || src.height <= 0 ||
+        dstRaw == nullptr || patchRects == nullptr || tileSize <= 0 || patchCount <= 0 ||
+        !isValidBufferFormat(dstBufferFormat)) {
+        return false;
+    }
+    const size_t requiredBytes =
+            static_cast<size_t>(tileSize) * static_cast<size_t>(tileSize) *
+            bufferFormatChannels(dstBufferFormat) * bufferFormatElemBytes(dstBufferFormat);
+    std::memset(dstRaw, 0, requiredBytes);
+
+    for (int i = 0; i < patchCount; ++i) {
+        const size_t base = static_cast<size_t>(i) * 6U;
+        const int slotX = patchRects[base + 0U];
+        const int slotY = patchRects[base + 1U];
+        const int slotW = patchRects[base + 2U];
+        const int slotH = patchRects[base + 3U];
+        const int cropSrcX = patchRects[base + 4U];
+        const int cropSrcY = patchRects[base + 5U];
+        if (slotX < 0 || slotY < 0 || slotW <= 0 || slotH <= 0 ||
+            slotX + slotW > tileSize || slotY + slotH > tileSize) {
+            return false;
+        }
+        extractLockedRectToSlot(
+                src.pixels,
+                src.stride,
+                src.width,
+                src.height,
+                cropSrcX,
+                cropSrcY,
+                dstRaw,
+                tileSize,
+                slotX,
+                slotY,
+                slotW,
+                slotH,
+                unpremultiplyAlpha,
+                dstBufferFormat);
+    }
+    return true;
+}
+
 bool blendTileRowStripLocked(
         const void *srcRaw,
         const LockedBitmap *alphaSrc,
@@ -2531,100 +2580,45 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
     }
     ScopedBitmapUnlock dstGuard(env, dstBitmap);
 
-    const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
-    std::vector<float> rowScratch;
-    if (srcBufferFormat != kBufFmtNchwFp32) {
-        rowScratch.resize(static_cast<size_t>(validW) * 3U);
-    }
+    const sr_tile::LockedBitmap alphaLocked{
+            static_cast<const uint8_t *>(srcPixels),
+            static_cast<int>(srcInfo.width),
+            static_cast<int>(srcInfo.height),
+            srcInfo.stride};
+    const sr_tile::LockedMutableBitmap dstLocked{
+            static_cast<uint8_t *>(dstPixels),
+            dstW,
+            dstH,
+            dstInfo.stride};
+    const sr_tile::BlockMaskView maskView{
+            mask.enabled ? mask.ptr : nullptr,
+            mask.bw,
+            mask.bh,
+            mask.blockOutSize};
 
-    const auto *srcBase = static_cast<const uint8_t *>(srcPixels);
-    auto *dstBase = static_cast<uint8_t *>(dstPixels);
-    const int srcImgW = static_cast<int>(srcInfo.width);
-    const int srcImgH = static_cast<int>(srcInfo.height);
-    const uint32_t srcStride = srcInfo.stride;
-    const uint32_t dstStride = dstInfo.stride;
-    const float invScaleX = (applyAlphaFromSrc == JNI_TRUE && dstW > 0)
-            ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
-            : 0.5f;
-    const float invScaleY = (applyAlphaFromSrc == JNI_TRUE && dstH > 0)
-            ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
-            : 0.5f;
-    const float invOverlap = overlapOut > 0 ? (1.0f / static_cast<float>(overlapOut)) : 0.0f;
-
-    for (int r = 0; r < validH; ++r) {
-        const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
-        float wy = 1.0f;
-        if (overlapOut > 0) {
-            if (featherTop == JNI_TRUE && r < overlapOut) {
-                wy = std::min(wy, (static_cast<float>(r) + 0.5f) * invOverlap);
-            }
-            if (featherBottom == JNI_TRUE && r >= validH - overlapOut) {
-                const int d = (validH - 1) - r;
-                wy = std::min(wy, (static_cast<float>(d) + 0.5f) * invOverlap);
-            }
-        }
-
-        const float *rowR = nullptr;
-        const float *rowG = nullptr;
-        const float *rowB = nullptr;
-        loadTileRowFp32(
-                srcRaw,
-                tileOutSize,
-                planePixels,
-                validY0 + r,
-                validX0,
-                validW,
-                srcBufferFormat,
-                rowScratch.empty() ? nullptr : rowScratch.data(),
-                rowScratch.empty() ? nullptr : (rowScratch.data() + validW),
-                rowScratch.empty() ? nullptr : (rowScratch.data() + static_cast<size_t>(validW) * 2U),
-                &rowR,
-                &rowG,
-                &rowB);
-        uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
-
-        for (int x = 0; x < validW; ++x) {
-            float wx = 1.0f;
-            if (overlapOut > 0) {
-                if (featherLeft == JNI_TRUE && x < overlapOut) {
-                    wx = std::min(wx, (static_cast<float>(x) + 0.5f) * invOverlap);
-                }
-                if (featherRight == JNI_TRUE && x >= validW - overlapOut) {
-                    const int d = (validW - 1) - x;
-                    wx = std::min(wx, (static_cast<float>(d) + 0.5f) * invOverlap);
-                }
-            }
-
-            const float w = wx * wy * (mask.enabled ? mask.sample(maskRow, dstX + x) : 1.0f);
-            if (w <= 0.0f) {
-                continue;
-            }
-            const size_t sIdx = static_cast<size_t>(x);
-            const float cR = clamp01(rowR[sIdx]);
-            const float cG = clamp01(rowG[sIdx]);
-            const float cB = clamp01(rowB[sIdx]);
-
-            blendWeightedPixelToDst(
-                    dstRow + static_cast<size_t>(x) * 4U,
-                    w * cR,
-                    w * cG,
-                    w * cB,
-                    w,
-                    applyAlphaFromSrc == JNI_TRUE,
-                    srcBase,
-                    srcStride,
-                    srcImgW,
-                    srcImgH,
-                    dstX + x,
-                    dstY + r,
-                    invScaleX,
-                    invScaleY);
-        }
-    }
+    const bool ok = sr_tile::blendRoiLocked(
+            srcRaw,
+            applyAlphaFromSrc == JNI_TRUE ? &alphaLocked : nullptr,
+            dstLocked,
+            tileOutSize,
+            overlapOut,
+            dstX,
+            dstY,
+            validX0,
+            validY0,
+            validW,
+            validH,
+            featherLeft == JNI_TRUE,
+            featherTop == JNI_TRUE,
+            featherRight == JNI_TRUE,
+            featherBottom == JNI_TRUE,
+            applyAlphaFromSrc == JNI_TRUE,
+            maskView,
+            srcBufferFormat);
 
     dstGuard.unlock();
     srcGuard.unlock();
-    return JNI_TRUE;
+    return ok ? JNI_TRUE : JNI_FALSE;
     } catch (const std::bad_alloc &) {
         LOGE("nativeBlendRoiToBitmap: bad_alloc");
         return JNI_FALSE;
@@ -2634,6 +2628,280 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeBlendRoiToBitmap(
 }  // extern "C"
 
 namespace sr_tile {
+
+bool blendRoiLocked(
+        const void *srcRaw,
+        const LockedBitmap *alphaSrc,
+        const LockedMutableBitmap &dst,
+        int tileOutSize,
+        int overlapOut,
+        int dstX,
+        int dstY,
+        int validX0,
+        int validY0,
+        int validW,
+        int validH,
+        bool featherLeft,
+        bool featherTop,
+        bool featherRight,
+        bool featherBottom,
+        bool applyAlphaFromSrc,
+        const BlockMaskView &maskView,
+        int srcBufferFormat) {
+    if (srcRaw == nullptr || dst.pixels == nullptr || dst.width <= 0 || dst.height <= 0 ||
+        tileOutSize <= 0 || overlapOut < 0 || validW <= 0 || validH <= 0 ||
+        validX0 < 0 || validY0 < 0 ||
+        validX0 + validW > tileOutSize || validY0 + validH > tileOutSize ||
+        !isValidBufferFormat(srcBufferFormat)) {
+        return false;
+    }
+    const int dstW = dst.width;
+    const int dstH = dst.height;
+    if (dstX < 0 || dstY < 0 || dstX + validW > dstW || dstY + validH > dstH) {
+        return false;
+    }
+    if (applyAlphaFromSrc && (alphaSrc == nullptr || alphaSrc->pixels == nullptr ||
+                              alphaSrc->width <= 0 || alphaSrc->height <= 0)) {
+        return false;
+    }
+
+    try {
+        BlockMaskSampler mask{};
+        mask.initFromView(maskView);
+
+        const uint8_t *srcBase = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->pixels : nullptr;
+        uint8_t *dstBase = dst.pixels;
+        const int srcImgW = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->width : 0;
+        const int srcImgH = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->height : 0;
+        const uint32_t srcStride = (applyAlphaFromSrc && alphaSrc != nullptr) ? alphaSrc->stride : 0U;
+        const uint32_t dstStride = dst.stride;
+        const float invScaleX = (applyAlphaFromSrc && dstW > 0)
+                ? (static_cast<float>(srcImgW) / static_cast<float>(dstW))
+                : 0.5f;
+        const float invScaleY = (applyAlphaFromSrc && dstH > 0)
+                ? (static_cast<float>(srcImgH) / static_cast<float>(dstH))
+                : 0.5f;
+        const float invOverlap = overlapOut > 0 ? (1.0f / static_cast<float>(overlapOut)) : 0.0f;
+
+        // Fast integer/NEON NHWC_UINT8 & NHWC_UINT8_LUMA path for opaque streams (zero float scratch!).
+        if (!applyAlphaFromSrc &&
+            (srcBufferFormat == kBufFmtNhwcUint8 || srcBufferFormat == kBufFmtNhwcUint8Luma)) {
+            const bool isLuma = (srcBufferFormat == kBufFmtNhwcUint8Luma);
+            const int xCore0 = (overlapOut > 0 && featherLeft) ? std::min(validW, overlapOut) : 0;
+            const int xCore1 = (overlapOut > 0 && featherRight) ? std::max(xCore0, validW - overlapOut) : validW;
+
+            auto blendOneU8Pixel = [&](uint8_t *dp, uint8_t sr, uint8_t sg, uint8_t sb, float w) {
+                if (w >= 0.9999f) {
+                    dp[0] = sr;
+                    dp[1] = sg;
+                    dp[2] = sb;
+                    dp[3] = 255U;
+                } else if (dp[3] == 255U) {
+                    const int wQ8 = clampInt(static_cast<int>(w * 256.0f + 0.5f), 0, 256);
+                    const int invQ8 = 256 - wQ8;
+                    dp[0] = static_cast<uint8_t>((static_cast<int>(sr) * wQ8 + static_cast<int>(dp[0]) * invQ8 + 128) >> 8);
+                    dp[1] = static_cast<uint8_t>((static_cast<int>(sg) * wQ8 + static_cast<int>(dp[1]) * invQ8 + 128) >> 8);
+                    dp[2] = static_cast<uint8_t>((static_cast<int>(sb) * wQ8 + static_cast<int>(dp[2]) * invQ8 + 128) >> 8);
+                } else {
+                    blendWeightedPixelToDst(
+                            dp,
+                            w * (static_cast<float>(sr) * kInv255),
+                            w * (static_cast<float>(sg) * kInv255),
+                            w * (static_cast<float>(sb) * kInv255),
+                            w,
+                            false, nullptr, 0U, 0, 0, dstX, dstY, 0.5f, 0.5f);
+                }
+            };
+
+            for (int r = 0; r < validH; ++r) {
+                const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
+                float wy = 1.0f;
+                if (overlapOut > 0) {
+                    if (featherTop && r < overlapOut) {
+                        wy = std::min(wy, (static_cast<float>(r) + 0.5f) * invOverlap);
+                    }
+                    if (featherBottom && r >= validH - overlapOut) {
+                        const int d = (validH - 1) - r;
+                        wy = std::min(wy, (static_cast<float>(d) + 0.5f) * invOverlap);
+                    }
+                }
+                const size_t srcRowOffset =
+                        static_cast<size_t>(validY0 + r) * static_cast<size_t>(tileOutSize) +
+                        static_cast<size_t>(validX0);
+                uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
+
+                if (!mask.enabled && wy >= 0.9999f) {
+                    // Left feather band [0 .. xCore0)
+                    if (!isLuma) {
+                        const auto *srcRgb = static_cast<const uint8_t *>(srcRaw) + srcRowOffset * 3U;
+                        for (int x = 0; x < xCore0; ++x) {
+                            const float wx = (static_cast<float>(x) + 0.5f) * invOverlap;
+                            const uint8_t *sp = srcRgb + static_cast<size_t>(x) * 3U;
+                            blendOneU8Pixel(dstRow + static_cast<size_t>(x) * 4U, sp[0], sp[1], sp[2], wx);
+                        }
+                        if (xCore0 < xCore1) {
+                            writeOpaqueRgbaFromNhwcUint8Row(
+                                    dstRow + static_cast<size_t>(xCore0) * 4U,
+                                    srcRgb + static_cast<size_t>(xCore0) * 3U,
+                                    xCore1 - xCore0);
+                        }
+                        for (int x = xCore1; x < validW; ++x) {
+                            const int d = (validW - 1) - x;
+                            const float wx = (static_cast<float>(d) + 0.5f) * invOverlap;
+                            const uint8_t *sp = srcRgb + static_cast<size_t>(x) * 3U;
+                            blendOneU8Pixel(dstRow + static_cast<size_t>(x) * 4U, sp[0], sp[1], sp[2], wx);
+                        }
+                    } else {
+                        const auto *srcLum = static_cast<const uint8_t *>(srcRaw) + srcRowOffset;
+                        for (int x = 0; x < xCore0; ++x) {
+                            const float wx = (static_cast<float>(x) + 0.5f) * invOverlap;
+                            const uint8_t yv = srcLum[x];
+                            blendOneU8Pixel(dstRow + static_cast<size_t>(x) * 4U, yv, yv, yv, wx);
+                        }
+                        if (xCore0 < xCore1) {
+                            writeOpaqueRgbaFromNhwcUint8LumaRow(
+                                    dstRow + static_cast<size_t>(xCore0) * 4U,
+                                    srcLum + xCore0,
+                                    xCore1 - xCore0);
+                        }
+                        for (int x = xCore1; x < validW; ++x) {
+                            const int d = (validW - 1) - x;
+                            const float wx = (static_cast<float>(d) + 0.5f) * invOverlap;
+                            const uint8_t yv = srcLum[x];
+                            blendOneU8Pixel(dstRow + static_cast<size_t>(x) * 4U, yv, yv, yv, wx);
+                        }
+                    }
+                    continue;
+                }
+
+                // Masked or vertically feathered row
+                if (!isLuma) {
+                    const auto *srcRgb = static_cast<const uint8_t *>(srcRaw) + srcRowOffset * 3U;
+                    for (int x = 0; x < validW; ++x) {
+                        const float m = mask.enabled ? mask.sample(maskRow, dstX + x) : 1.0f;
+                        if (m <= 0.0f) continue;
+                        float wx = 1.0f;
+                        if (overlapOut > 0) {
+                            if (featherLeft && x < overlapOut) {
+                                wx = std::min(wx, (static_cast<float>(x) + 0.5f) * invOverlap);
+                            }
+                            if (featherRight && x >= validW - overlapOut) {
+                                const int d = (validW - 1) - x;
+                                wx = std::min(wx, (static_cast<float>(d) + 0.5f) * invOverlap);
+                            }
+                        }
+                        const float w = wx * wy * m;
+                        if (w <= 0.0f) continue;
+                        const uint8_t *sp = srcRgb + static_cast<size_t>(x) * 3U;
+                        blendOneU8Pixel(dstRow + static_cast<size_t>(x) * 4U, sp[0], sp[1], sp[2], w);
+                    }
+                } else {
+                    const auto *srcLum = static_cast<const uint8_t *>(srcRaw) + srcRowOffset;
+                    for (int x = 0; x < validW; ++x) {
+                        const float m = mask.enabled ? mask.sample(maskRow, dstX + x) : 1.0f;
+                        if (m <= 0.0f) continue;
+                        float wx = 1.0f;
+                        if (overlapOut > 0) {
+                            if (featherLeft && x < overlapOut) {
+                                wx = std::min(wx, (static_cast<float>(x) + 0.5f) * invOverlap);
+                            }
+                            if (featherRight && x >= validW - overlapOut) {
+                                const int d = (validW - 1) - x;
+                                wx = std::min(wx, (static_cast<float>(d) + 0.5f) * invOverlap);
+                            }
+                        }
+                        const float w = wx * wy * m;
+                        if (w <= 0.0f) continue;
+                        const uint8_t yv = srcLum[x];
+                        blendOneU8Pixel(dstRow + static_cast<size_t>(x) * 4U, yv, yv, yv, w);
+                    }
+                }
+            }
+            return true;
+        }
+
+        const size_t planePixels = static_cast<size_t>(tileOutSize) * static_cast<size_t>(tileOutSize);
+        thread_local std::vector<float> rowScratch;
+        if (srcBufferFormat != kBufFmtNchwFp32) {
+            const size_t need = static_cast<size_t>(validW) * 3U;
+            if (rowScratch.size() < need) rowScratch.resize(need);
+        }
+
+        for (int r = 0; r < validH; ++r) {
+            const BlockMaskSampler::RowState maskRow = mask.prepareRow(dstY + r);
+            float wy = 1.0f;
+            if (overlapOut > 0) {
+                if (featherTop && r < overlapOut) {
+                    wy = std::min(wy, (static_cast<float>(r) + 0.5f) * invOverlap);
+                }
+                if (featherBottom && r >= validH - overlapOut) {
+                    const int d = (validH - 1) - r;
+                    wy = std::min(wy, (static_cast<float>(d) + 0.5f) * invOverlap);
+                }
+            }
+
+            const float *rowR = nullptr;
+            const float *rowG = nullptr;
+            const float *rowB = nullptr;
+            loadTileRowFp32(
+                    srcRaw,
+                    tileOutSize,
+                    planePixels,
+                    validY0 + r,
+                    validX0,
+                    validW,
+                    srcBufferFormat,
+                    (srcBufferFormat == kBufFmtNchwFp32) ? nullptr : rowScratch.data(),
+                    (srcBufferFormat == kBufFmtNchwFp32) ? nullptr : (rowScratch.data() + validW),
+                    (srcBufferFormat == kBufFmtNchwFp32) ? nullptr : (rowScratch.data() + static_cast<size_t>(validW) * 2U),
+                    &rowR,
+                    &rowG,
+                    &rowB);
+            uint8_t *dstRow = dstBase + static_cast<size_t>(dstY + r) * dstStride + static_cast<size_t>(dstX) * 4U;
+
+            for (int x = 0; x < validW; ++x) {
+                const float m = mask.enabled ? mask.sample(maskRow, dstX + x) : 1.0f;
+                if (m <= 0.0f) continue;
+                float wx = 1.0f;
+                if (overlapOut > 0) {
+                    if (featherLeft && x < overlapOut) {
+                        wx = std::min(wx, (static_cast<float>(x) + 0.5f) * invOverlap);
+                    }
+                    if (featherRight && x >= validW - overlapOut) {
+                        const int d = (validW - 1) - x;
+                        wx = std::min(wx, (static_cast<float>(d) + 0.5f) * invOverlap);
+                    }
+                }
+                const float w = wx * wy * m;
+                if (w <= 0.0f) continue;
+                const size_t sIdx = static_cast<size_t>(x);
+                const float cR = clamp01(rowR[sIdx]);
+                const float cG = clamp01(rowG[sIdx]);
+                const float cB = clamp01(rowB[sIdx]);
+
+                blendWeightedPixelToDst(
+                        dstRow + static_cast<size_t>(x) * 4U,
+                        w * cR,
+                        w * cG,
+                        w * cB,
+                        w,
+                        applyAlphaFromSrc,
+                        srcBase,
+                        srcStride,
+                        srcImgW,
+                        srcImgH,
+                        dstX + x,
+                        dstY + r,
+                        invScaleX,
+                        invScaleY);
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc &) {
+        LOGE("blendRoiLocked: bad_alloc");
+        return false;
+    }
+}
 
 bool resetPartialStripPass(int64_t stripHandle, int dstWidth, int tileOutSize, int overlapOut) {
     if (stripHandle == 0) {
@@ -3704,13 +3972,93 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
     const int sw = sx1 - sx0;
     const int sh = sy1 - sy0;
 
-    std::vector<float> srcRgb(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 3U, 0.0f);
-    std::vector<float> srcLuma(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0.0f);
-    std::vector<uint8_t> srcOpaque(static_cast<size_t>(sw) * static_cast<size_t>(sh), 1U);
+    struct TwoPassPostScratch {
+        std::vector<float> srcRgb;
+        std::vector<float> srcLuma;
+        std::vector<uint8_t> srcOpaque;
+        std::vector<float> edgeRaw;
+        std::vector<float> edgeHoriz;
+        std::vector<float> edgeDil;
+        std::vector<int> extDstX;
+        std::vector<int> extEdgeIx;
+        std::vector<int> extEdgeIx1;
+        std::vector<float> extEdgeWx;
+        std::vector<int> extNearSx;
+        std::vector<int> bicOff0;
+        std::vector<int> bicOff1;
+        std::vector<int> bicOff2;
+        std::vector<int> bicOff3;
+        std::vector<float> bicWx;
+        std::vector<int> maskBx0;
+        std::vector<int> maskBx1;
+        std::vector<float> maskWx;
+        std::vector<float> vBicRow;
+        std::vector<float> edgeRow1D;
+        std::vector<float> fusedRing;
+        std::vector<float> fLumaRow;
+        std::vector<float> hBlurRing;
+        std::vector<float> hMinRing;
+        std::vector<float> hMaxRing;
+        std::vector<float> vBlur;
+        std::vector<float> vMin;
+        std::vector<float> vMax;
+    };
+    thread_local TwoPassPostScratch tpScratch;
+
+    const size_t swSh = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+    if (tpScratch.srcRgb.size() < swSh * 3U) tpScratch.srcRgb.resize(swSh * 3U);
+    if (tpScratch.srcLuma.size() < swSh) tpScratch.srcLuma.resize(swSh);
+    if (alphaGuard && tpScratch.srcOpaque.size() < swSh) tpScratch.srcOpaque.resize(swSh);
+    if (tpScratch.edgeRaw.size() < swSh) tpScratch.edgeRaw.resize(swSh);
+    if (tpScratch.edgeHoriz.size() < swSh) tpScratch.edgeHoriz.resize(swSh);
+    if (tpScratch.edgeDil.size() < swSh) tpScratch.edgeDil.resize(swSh);
+
+    auto &srcRgb = tpScratch.srcRgb;
+    auto &srcLuma = tpScratch.srcLuma;
+    auto &srcOpaque = tpScratch.srcOpaque;
+    auto &edgeRaw = tpScratch.edgeRaw;
+    auto &edgeHoriz = tpScratch.edgeHoriz;
+    auto &edgeDil = tpScratch.edgeDil;
+
     for (int j = 0; j < sh; ++j) {
         const uint8_t *row = srcBase + static_cast<size_t>(sy0 + j) * srcStride;
         float *rgbOut = srcRgb.data() + static_cast<size_t>(j) * static_cast<size_t>(sw) * 3U;
-        for (int i = 0; i < sw; ++i) {
+        float *lumOut = srcLuma.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+        int i = 0;
+#if SR_USE_NEON
+        if (!alphaGuard) {
+            const float32x4_t v0299 = vdupq_n_f32(0.299f);
+            const float32x4_t v0587 = vdupq_n_f32(0.587f);
+            const float32x4_t v0114 = vdupq_n_f32(0.114f);
+            for (; i + 8 <= sw; i += 8) {
+                const uint8x8x4_t p8 = vld4_u8(row + static_cast<size_t>(sx0 + i) * 4U);
+                const uint16x8_t r16 = vmovl_u8(p8.val[0]);
+                const uint16x8_t g16 = vmovl_u8(p8.val[1]);
+                const uint16x8_t b16 = vmovl_u8(p8.val[2]);
+                const float32x4_t rLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(r16)));
+                const float32x4_t gLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+                const float32x4_t bLo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(b16)));
+                const float32x4_t rHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(r16)));
+                const float32x4_t gHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+                const float32x4_t bHi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(b16)));
+
+                const float32x4x3_t rgbLo = {{rLo, gLo, bLo}};
+                const float32x4x3_t rgbHi = {{rHi, gHi, bHi}};
+                vst3q_f32(rgbOut + static_cast<size_t>(i) * 3U, rgbLo);
+                vst3q_f32(rgbOut + static_cast<size_t>(i + 4) * 3U, rgbHi);
+
+                float32x4_t yLo = vmulq_f32(rLo, v0299);
+                yLo = vfmaq_f32(yLo, gLo, v0587);
+                yLo = vfmaq_f32(yLo, bLo, v0114);
+                float32x4_t yHi = vmulq_f32(rHi, v0299);
+                yHi = vfmaq_f32(yHi, gHi, v0587);
+                yHi = vfmaq_f32(yHi, bHi, v0114);
+                vst1q_f32(lumOut + i, yLo);
+                vst1q_f32(lumOut + i + 4, yHi);
+            }
+        }
+#endif
+        for (; i < sw; ++i) {
             const uint8_t *p = row + static_cast<size_t>(sx0 + i) * 4U;
             float r = static_cast<float>(p[0]);
             float g = static_cast<float>(p[1]);
@@ -3733,16 +4081,56 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
             rgbOut[static_cast<size_t>(i) * 3U + 0U] = r;
             rgbOut[static_cast<size_t>(i) * 3U + 1U] = g;
             rgbOut[static_cast<size_t>(i) * 3U + 2U] = b;
-            srcLuma[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] =
-                    0.299f * r + 0.587f * g + 0.114f * b;
+            lumOut[static_cast<size_t>(i)] = 0.299f * r + 0.587f * g + 0.114f * b;
         }
     }
 
-    std::vector<float> edgeRaw(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0.0f);
     for (int j = 0; j < sh; ++j) {
         const int jm1 = std::max(0, j - 1);
         const int jp1 = std::min(sh - 1, j + 1);
-        for (int i = 0; i < sw; ++i) {
+        const float *rTop = srcLuma.data() + static_cast<size_t>(jm1) * static_cast<size_t>(sw);
+        const float *rMid = srcLuma.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+        const float *rBot = srcLuma.data() + static_cast<size_t>(jp1) * static_cast<size_t>(sw);
+        float *eOut = edgeRaw.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+
+        int i = 0;
+#if SR_USE_NEON
+        if (!alphaGuard && sw >= 6) {
+            // Left border i = 0
+            {
+                const int ip1 = std::min(sw - 1, 1);
+                const float gx0 = (-rTop[0] + rTop[ip1]) + 2.0f * (-rMid[0] + rMid[ip1]) + (-rBot[0] + rBot[ip1]);
+                const float gy0 = (-rTop[0] - 2.0f * rTop[0] - rTop[ip1]) + (rBot[0] + 2.0f * rBot[0] + rBot[ip1]);
+                eOut[0] = clamp01((0.25f * std::sqrt(gx0 * gx0 + gy0 * gy0) - 6.0f) * (1.0f / 18.0f));
+            }
+            i = 1;
+            const float32x4_t v025 = vdupq_n_f32(0.25f);
+            const float32x4_t v6 = vdupq_n_f32(6.0f);
+            const float32x4_t vInv18 = vdupq_n_f32(1.0f / 18.0f);
+            const float32x4_t vZero = vdupq_n_f32(0.0f);
+            const float32x4_t vOne = vdupq_n_f32(1.0f);
+            for (; i + 4 <= sw - 1; i += 4) {
+                const float32x4_t p00 = vld1q_f32(rTop + i - 1);
+                const float32x4_t p10 = vld1q_f32(rTop + i);
+                const float32x4_t p20 = vld1q_f32(rTop + i + 1);
+                const float32x4_t p01 = vld1q_f32(rMid + i - 1);
+                const float32x4_t p21 = vld1q_f32(rMid + i + 1);
+                const float32x4_t p02 = vld1q_f32(rBot + i - 1);
+                const float32x4_t p12 = vld1q_f32(rBot + i);
+                const float32x4_t p22 = vld1q_f32(rBot + i + 1);
+
+                float32x4_t gx = vaddq_f32(vsubq_f32(p20, p00), vsubq_f32(p22, p02));
+                gx = vfmaq_n_f32(gx, vsubq_f32(p21, p01), 2.0f);
+                float32x4_t gy = vaddq_f32(vsubq_f32(p02, p00), vsubq_f32(p22, p20));
+                gy = vfmaq_n_f32(gy, vsubq_f32(p12, p10), 2.0f);
+
+                const float32x4_t grad = vmulq_f32(vsqrtq_f32(vfmaq_f32(vmulq_f32(gx, gx), gy, gy)), v025);
+                const float32x4_t e = vminq_f32(vOne, vmaxq_f32(vZero, vmulq_f32(vsubq_f32(grad, v6), vInv18)));
+                vst1q_f32(eOut + i, e);
+            }
+        }
+#endif
+        for (; i < sw; ++i) {
             const int im1 = std::max(0, i - 1);
             const int ip1 = std::min(sw - 1, i + 1);
             if (alphaGuard) {
@@ -3751,54 +4139,88 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
                         srcOpaque[j * sw + im1] & srcOpaque[j * sw + i] & srcOpaque[j * sw + ip1] &
                         srcOpaque[jp1 * sw + im1] & srcOpaque[jp1 * sw + i] & srcOpaque[jp1 * sw + ip1];
                 if (allOpaque == 0U) {
-                    edgeRaw[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] = 0.0f;
+                    eOut[i] = 0.0f;
                     continue;
                 }
             }
-            const float p00 = srcLuma[jm1 * sw + im1];
-            const float p10 = srcLuma[jm1 * sw + i];
-            const float p20 = srcLuma[jm1 * sw + ip1];
-            const float p01 = srcLuma[j * sw + im1];
-            const float p21 = srcLuma[j * sw + ip1];
-            const float p02 = srcLuma[jp1 * sw + im1];
-            const float p12 = srcLuma[jp1 * sw + i];
-            const float p22 = srcLuma[jp1 * sw + ip1];
+            const float p00 = rTop[im1];
+            const float p10 = rTop[i];
+            const float p20 = rTop[ip1];
+            const float p01 = rMid[im1];
+            const float p21 = rMid[ip1];
+            const float p02 = rBot[im1];
+            const float p12 = rBot[i];
+            const float p22 = rBot[ip1];
             const float gx = (-p00 + p20) + 2.0f * (-p01 + p21) + (-p02 + p22);
             const float gy = (-p00 - 2.0f * p10 - p20) + (p02 + 2.0f * p12 + p22);
             const float grad = 0.25f * std::sqrt(gx * gx + gy * gy);
-            edgeRaw[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] =
-                    clamp01((grad - 6.0f) * (1.0f / 18.0f));
+            eOut[i] = clamp01((grad - 6.0f) * (1.0f / 18.0f));
         }
     }
 
-    std::vector<float> edgeDil(static_cast<size_t>(sw) * static_cast<size_t>(sh), 0.0f);
+    // Separable 3x3 max dilation: horizontal 1x3 max -> vertical 3x1 max (bit-exact to 3x3 max).
+    for (int j = 0; j < sh; ++j) {
+        const float *eIn = edgeRaw.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+        float *hOut = edgeHoriz.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+        int i = 0;
+#if SR_USE_NEON
+        if (sw >= 6) {
+            hOut[0] = std::max(eIn[0], eIn[std::min(sw - 1, 1)]);
+            i = 1;
+            for (; i + 4 <= sw - 1; i += 4) {
+                const float32x4_t m = vmaxq_f32(vld1q_f32(eIn + i - 1),
+                                                vmaxq_f32(vld1q_f32(eIn + i), vld1q_f32(eIn + i + 1)));
+                vst1q_f32(hOut + i, m);
+            }
+        }
+#endif
+        for (; i < sw; ++i) {
+            const int im1 = std::max(0, i - 1);
+            const int ip1 = std::min(sw - 1, i + 1);
+            hOut[i] = std::max(eIn[im1], std::max(eIn[i], eIn[ip1]));
+        }
+    }
     for (int j = 0; j < sh; ++j) {
         const int jm1 = std::max(0, j - 1);
         const int jp1 = std::min(sh - 1, j + 1);
-        for (int i = 0; i < sw; ++i) {
-            const int im1 = std::max(0, i - 1);
-            const int ip1 = std::min(sw - 1, i + 1);
-            float mx = 0.0f;
-            for (int yy = jm1; yy <= jp1; ++yy) {
-                for (int xx = im1; xx <= ip1; ++xx) {
-                    mx = std::max(mx, edgeRaw[static_cast<size_t>(yy) * static_cast<size_t>(sw) + static_cast<size_t>(xx)]);
-                }
-            }
-            edgeDil[static_cast<size_t>(j) * static_cast<size_t>(sw) + static_cast<size_t>(i)] = mx;
+        const float *h0 = edgeHoriz.data() + static_cast<size_t>(jm1) * static_cast<size_t>(sw);
+        const float *h1 = edgeHoriz.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+        const float *h2 = edgeHoriz.data() + static_cast<size_t>(jp1) * static_cast<size_t>(sw);
+        float *dOut = edgeDil.data() + static_cast<size_t>(j) * static_cast<size_t>(sw);
+        int i = 0;
+#if SR_USE_NEON
+        for (; i + 4 <= sw; i += 4) {
+            vst1q_f32(dOut + i, vmaxq_f32(vld1q_f32(h0 + i), vmaxq_f32(vld1q_f32(h1 + i), vld1q_f32(h2 + i))));
+        }
+#endif
+        for (; i < sw; ++i) {
+            dOut[i] = std::max(h0[i], std::max(h1[i], h2[i]));
         }
     }
 
-    // 2) Precompute horizontal lookup tables once for extW and rw (eliminates per-pixel std::floor / cubic / sdiv).
-    std::vector<int> extDstX(static_cast<size_t>(extW));
-    std::vector<int> extEdgeIx(static_cast<size_t>(extW));
-    std::vector<int> extEdgeIx1(static_cast<size_t>(extW));
-    std::vector<float> extEdgeWx(static_cast<size_t>(extW));
-    std::vector<int> extNearSx(static_cast<size_t>(extW));
-    std::vector<int> bicOff0(static_cast<size_t>(extW));
-    std::vector<int> bicOff1(static_cast<size_t>(extW));
-    std::vector<int> bicOff2(static_cast<size_t>(extW));
-    std::vector<int> bicOff3(static_cast<size_t>(extW));
-    std::vector<float> bicWx(static_cast<size_t>(extW) * 4U);
+    // 2) Precompute horizontal lookup tables once for extW and rw (pooled in thread_local scratch).
+    const size_t extWSz = static_cast<size_t>(extW);
+    if (tpScratch.extDstX.size() < extWSz) tpScratch.extDstX.resize(extWSz);
+    if (tpScratch.extEdgeIx.size() < extWSz) tpScratch.extEdgeIx.resize(extWSz);
+    if (tpScratch.extEdgeIx1.size() < extWSz) tpScratch.extEdgeIx1.resize(extWSz);
+    if (tpScratch.extEdgeWx.size() < extWSz) tpScratch.extEdgeWx.resize(extWSz);
+    if (tpScratch.extNearSx.size() < extWSz) tpScratch.extNearSx.resize(extWSz);
+    if (tpScratch.bicOff0.size() < extWSz) tpScratch.bicOff0.resize(extWSz);
+    if (tpScratch.bicOff1.size() < extWSz) tpScratch.bicOff1.resize(extWSz);
+    if (tpScratch.bicOff2.size() < extWSz) tpScratch.bicOff2.resize(extWSz);
+    if (tpScratch.bicOff3.size() < extWSz) tpScratch.bicOff3.resize(extWSz);
+    if (tpScratch.bicWx.size() < extWSz * 4U) tpScratch.bicWx.resize(extWSz * 4U);
+
+    auto &extDstX = tpScratch.extDstX;
+    auto &extEdgeIx = tpScratch.extEdgeIx;
+    auto &extEdgeIx1 = tpScratch.extEdgeIx1;
+    auto &extEdgeWx = tpScratch.extEdgeWx;
+    auto &extNearSx = tpScratch.extNearSx;
+    auto &bicOff0 = tpScratch.bicOff0;
+    auto &bicOff1 = tpScratch.bicOff1;
+    auto &bicOff2 = tpScratch.bicOff2;
+    auto &bicOff3 = tpScratch.bicOff3;
+    auto &bicWx = tpScratch.bicWx;
 
     for (int i = 0; i < extW; ++i) {
         const int gx = clampInt(x0 - padR + i, 0, dstW - 1);
@@ -3826,9 +4248,13 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
         bicOff3[static_cast<size_t>(i)] = clampInt(bix + 2 - sx0, 0, sw - 1) * 3;
     }
 
-    std::vector<int> maskBx0(mask.enabled ? static_cast<size_t>(rw) : 1U, 0);
-    std::vector<int> maskBx1(mask.enabled ? static_cast<size_t>(rw) : 1U, 0);
-    std::vector<float> maskWx(mask.enabled ? static_cast<size_t>(rw) : 1U, 0.0f);
+    const size_t maskSz = mask.enabled ? static_cast<size_t>(rw) : 1U;
+    if (tpScratch.maskBx0.size() < maskSz) tpScratch.maskBx0.resize(maskSz);
+    if (tpScratch.maskBx1.size() < maskSz) tpScratch.maskBx1.resize(maskSz);
+    if (tpScratch.maskWx.size() < maskSz) tpScratch.maskWx.resize(maskSz);
+    auto &maskBx0 = tpScratch.maskBx0;
+    auto &maskBx1 = tpScratch.maskBx1;
+    auto &maskWx = tpScratch.maskWx;
     int maskMinBx = 0;
     int maskMaxBx = -1;
     if (mask.enabled) {
@@ -3848,16 +4274,29 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
     }
 
     const int srcRowFloats = sw * 3;
-    std::vector<float> vBicRow(static_cast<size_t>(srcRowFloats), 0.0f);
-    std::vector<float> edgeRow1D(static_cast<size_t>(sw), 0.0f);
-    std::vector<float> fusedRing(static_cast<size_t>(ringRows) * static_cast<size_t>(extW) * 3U, 0.0f);
-    std::vector<float> fLumaRow(doUsm ? static_cast<size_t>(extW) : 1U, 0.0f);
-    std::vector<float> hBlurRing(doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U, 0.0f);
-    std::vector<float> hMinRing(doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U, 0.0f);
-    std::vector<float> hMaxRing(doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U, 0.0f);
-    std::vector<float> vBlur(doUsm ? static_cast<size_t>(rw) : 1U, 0.0f);
-    std::vector<float> vMin(doUsm ? static_cast<size_t>(rw) : 1U, 0.0f);
-    std::vector<float> vMax(doUsm ? static_cast<size_t>(rw) : 1U, 0.0f);
+    if (tpScratch.vBicRow.size() < static_cast<size_t>(srcRowFloats)) tpScratch.vBicRow.resize(static_cast<size_t>(srcRowFloats));
+    if (tpScratch.edgeRow1D.size() < static_cast<size_t>(sw)) tpScratch.edgeRow1D.resize(static_cast<size_t>(sw));
+    if (tpScratch.fusedRing.size() < static_cast<size_t>(ringRows) * extWSz * 3U) tpScratch.fusedRing.resize(static_cast<size_t>(ringRows) * extWSz * 3U);
+    const size_t usmRowSz = doUsm ? static_cast<size_t>(rw) : 1U;
+    const size_t usmRingSz = doUsm ? static_cast<size_t>(ringRows) * static_cast<size_t>(rw) : 1U;
+    if (tpScratch.fLumaRow.size() < (doUsm ? extWSz : 1U)) tpScratch.fLumaRow.resize(doUsm ? extWSz : 1U);
+    if (tpScratch.hBlurRing.size() < usmRingSz) tpScratch.hBlurRing.resize(usmRingSz);
+    if (tpScratch.hMinRing.size() < usmRingSz) tpScratch.hMinRing.resize(usmRingSz);
+    if (tpScratch.hMaxRing.size() < usmRingSz) tpScratch.hMaxRing.resize(usmRingSz);
+    if (tpScratch.vBlur.size() < usmRowSz) tpScratch.vBlur.resize(usmRowSz);
+    if (tpScratch.vMin.size() < usmRowSz) tpScratch.vMin.resize(usmRowSz);
+    if (tpScratch.vMax.size() < usmRowSz) tpScratch.vMax.resize(usmRowSz);
+
+    auto &vBicRow = tpScratch.vBicRow;
+    auto &edgeRow1D = tpScratch.edgeRow1D;
+    auto &fusedRing = tpScratch.fusedRing;
+    auto &fLumaRow = tpScratch.fLumaRow;
+    auto &hBlurRing = tpScratch.hBlurRing;
+    auto &hMinRing = tpScratch.hMinRing;
+    auto &hMaxRing = tpScratch.hMaxRing;
+    auto &vBlur = tpScratch.vBlur;
+    auto &vMin = tpScratch.vMin;
+    auto &vMax = tpScratch.vMax;
     std::vector<const float *> blurPtrs(static_cast<size_t>(2 * blurR + 1), nullptr);
     std::vector<const float *> minPtrs(static_cast<size_t>(2 * clampR + 1), nullptr);
     std::vector<const float *> maxPtrs(static_cast<size_t>(2 * clampR + 1), nullptr);
@@ -3874,7 +4313,14 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
         const float oneMinusEwy = 1.0f - ewy;
         const float *eRow0 = edgeDil.data() + static_cast<size_t>(eiy) * static_cast<size_t>(sw);
         const float *eRow1 = edgeDil.data() + static_cast<size_t>(eiy1) * static_cast<size_t>(sw);
-        for (int s = 0; s < sw; ++s) {
+        int s = 0;
+#if SR_USE_NEON
+        for (; s + 4 <= sw; s += 4) {
+            vst1q_f32(edgeRow1D.data() + s,
+                      vfmaq_n_f32(vmulq_n_f32(vld1q_f32(eRow0 + s), oneMinusEwy), vld1q_f32(eRow1 + s), ewy));
+        }
+#endif
+        for (; s < sw; ++s) {
             edgeRow1D[static_cast<size_t>(s)] = oneMinusEwy * eRow0[s] + ewy * eRow1[s];
         }
 
@@ -3892,7 +4338,17 @@ Java_com_hippo_ehviewer_enhance_NativeTileBridge_nativeApplyTwoPassPostRegion(
             const float * __restrict sr2 = srcRgb.data() + static_cast<size_t>(clampInt(biy + 1 - sy0, 0, sh - 1)) * static_cast<size_t>(srcRowFloats);
             const float * __restrict sr3 = srcRgb.data() + static_cast<size_t>(clampInt(biy + 2 - sy0, 0, sh - 1)) * static_cast<size_t>(srcRowFloats);
             float * __restrict vb = vBicRow.data();
-            for (int j = 0; j < srcRowFloats; ++j) {
+            int j = 0;
+#if SR_USE_NEON
+            for (; j + 4 <= srcRowFloats; j += 4) {
+                float32x4_t acc = vmulq_n_f32(vld1q_f32(sr0 + j), wy0);
+                acc = vfmaq_n_f32(acc, vld1q_f32(sr1 + j), wy1);
+                acc = vfmaq_n_f32(acc, vld1q_f32(sr2 + j), wy2);
+                acc = vfmaq_n_f32(acc, vld1q_f32(sr3 + j), wy3);
+                vst1q_f32(vb + j, acc);
+            }
+#endif
+            for (; j < srcRowFloats; ++j) {
                 vb[j] = wy0 * sr0[j] + wy1 * sr1[j] + wy2 * sr2[j] + wy3 * sr3[j];
             }
         }

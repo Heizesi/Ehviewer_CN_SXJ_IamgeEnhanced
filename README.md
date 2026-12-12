@@ -21,8 +21,8 @@
   - 按 `preloadCount` 对磁盘已缓存页面执行向后预超分，并通过无损极速 `.ehimg`（`EHIMG1-LZ4`）异步流式落盘至 `EnhanceDiskCache`（`mmap` 零拷贝回读），NPU 连续推理零阻塞。
 - **静态图 / 动图模型独立选择 + 视频编码级动图时序超分、60fps 智能补帧与硬件 MP4 / OES 零拷贝播放**：
   - 设置与阅读器快捷菜单支持分别配置 **静态图模型** 与 **动图模型**，搭配 **2-Slot LRU 会话缓存**（离线批处理自动扩至 **3-Slot**，配合 3-Slot Workspace LRU 与 60s 温控迟滞）减少切换与内存开销；全管线内置零边缘守卫的 **纯色/平滑分块复杂度自适应旁路**。
-  - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 `O(1)` `mmap` 逐帧流式解码（不限总帧数，透明像素合成至纯白底 `#FFFFFF`），通过 `TemporalFrameAnalyzer` + 原生 `sr_anim.cpp` / `sr_tile.cpp` 执行 `8×8` 抗抖动块差分、`16×16` 菱形搜索宏块运动估计与切换式 OBMC Warp、膨胀块双线性写回掩膜（`WriteMask`）、`K≤4` 参考环零重算复用、全局平移补偿（GME）、跨缝单 Tile ROI 与 2–4 小脏簇静态图集拼装（`MultiTileRoiAtlas`）及 `TwoPass2x` 虚拟分块级联精修。
-  - 默认开启 **双尺度 NPU 光流智能补帧（`Practical-RIFE v4.25-lite`，最高 60fps，极简单开关）**：在 `1×` 源图对上经 `QNN_HTP` 推理双向光流与遮挡掩膜（内置四重防伪影门控，自动跳过高帧率、刻意停顿与硬切镜并支持首尾循环桥接），由 OpenGL ES 3.0 双槽高分纹理着色器直接在 GPU 反向 Warp 合成 `2×–4×` 中间帧（**0 额外超分推理、0 额外 4K Bitmap**），在线与离线统一经硬件 **H.265 / HEVC**（自动降级 **H.264 / AVC**）流式封装为 `.mp4`，并由 `Mp4AnimPlayer` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝无撕裂播放。
+  - 动图（GIF / Animated WebP，支持 `≤ 64 MiB` 容器与归档流）采用 **`AnimTurbo V2` 三级 `O(1)` 异步流水线**（4 槽 `1×` `mmap` 原地 NEON 白底融合预取 ∥ 全链路 **Direct QNN ION 零拷贝推理** ∥ 独立 EGL/HEVC 异步编码线程 + GLES 3.0 `dirtyRect` 局部纹理上传与双槽 FBO 显存增量同步），通过视频编码帧间引擎 V2 执行 `8×8` 抗抖动差分、逐块黄金背景反遮挡恢复、`TMVP` 速度投影、`1/s`-pel 高分亚像素运动补偿、`16×16→8×8` 轮廓四叉树分裂、跨缝单/双滑窗 ROI（`SingleTileRoi` / `DualSlidingRoi`）、多脏簇图集（`MultiTileRoiAtlas`）及 **`>= 30 fps` 自动启用的真值门控分层 B 帧微 GOP**。
+  - 默认开启 **双尺度 NPU 光流智能补帧（`Practical-RIFE v4.25-lite`，最高 60fps，极简单开关）**：升级 **Direct QNN ION + `O3` 图优化 + 6 通道缓存零拷贝复用**（SM8750 热加载 `49–58 ms`），在 `1×` 源图对上推理双向光流与遮挡掩膜（内置四重防伪影门控与首尾循环桥接），由 OpenGL ES 3.0 双槽高分纹理着色器直接在 GPU 反向 Warp 合成 `2×–4×` 中间帧（**0 额外超分推理、0 额外 4K Bitmap**），在线与离线统一经硬件 **H.265 / HEVC**（自动降级 **H.264 / AVC**）流式封装为 `.mp4`，并由 `Mp4AnimPlayer` + `GL_TEXTURE_EXTERNAL_OES` 零拷贝无撕裂播放。
 - **智能自适应倍率（`2× / 3× / 4×`）**：
   - 默认 **智能自适应（Auto 2×–4×）** 根据原图尺寸、防 OOM 像素预算与模型能力自动匹配倍率（小图最高 4×、中高分辨率 2×–3×），亦可在设置或阅读菜单手动锁定 `2×`、`3×`、`4×`。
 - **手动离线批量超分（`OfflineTurboPipeline V2`）与「超分区」**：
@@ -74,6 +74,12 @@ APK 已内置 8 大用户可选超分家族共 **18 款静态 Shape `.onnx` 超�
 # Changelog
 
 完整更新记录请参阅 [CHANGELOG.md](CHANGELOG.md)。近期版本摘要：
+
+## 2026/12/12
+### EhViewer Enhanced v2.0.2.10-enhance.18
+- **`AnimTurbo V2` 三级零膨胀动图流水线 & GLES 3.0 局部脏区上传**：4 槽 `1×` 原地 NEON 白底融合预取线程 + 独立 EGL/HEVC 异步编码线程 + `RefSlot` 短时上传栅栏（`0` 额外 4K `Bitmap`）+ `dirtyRect` 局部纹理上传与双槽 FBO 显存增量同步，解码与编码等待压至 `1–4 ms`，在线本地动图走 `mmap` 零拷贝直读并支持视口即时热替换与异步 `EnhanceDiskCache` 落盘
+- **视频编码级帧间引擎 V2（高帧率局部运动自动启用分层 B 帧）**：新增逐块黄金背景反遮挡恢复、`TMVP` 速度投影、`1/s`-pel 亚像素运动补偿、`16×16→8×8` 轮廓分裂、`DualSlidingRoi` 双滑窗及 `>=30fps` 自动启用的真值门控分层 B 帧微 GOP
+- **全链路 Direct QNN ION 统一与骁龙 8 Elite (`SM8750`) 实测**：单/双滑窗与多簇 ROI 单次锁图直通 ION，`RifeVfiEngine` 升级 `O3` + Direct QNN ION（热启动 **`49–58 ms`**、6 通道复用 **`29.5 ms/次`**）；33fps 25 帧局部运动动图自动命中 `biB=12`、NPU 分块 **`30/150`（`-80%`）**、`inferMs = 51 ms`（`2.04 ms/帧`）、`rectArea = 15.6%`，输出 50 帧 `66.7fps` HEVC 总耗时 **`1,048 ms`**（纯超分+编码仅 `~234 ms`）
 
 ## 2026/12/11
 ### EhViewer Enhanced v2.0.2.10-enhance.17

@@ -110,6 +110,7 @@ class BlockMotionCompensationTest {
             val plannedTiles = when (plan) {
                 is FrameExecutionPlan.BlockMotionWarpOnly -> 0
                 is FrameExecutionPlan.SingleTileRoi -> 1
+                is FrameExecutionPlan.DualSlidingRoi -> 2
                 is FrameExecutionPlan.MultiTileRoiAtlas -> 1
                 is FrameExecutionPlan.PartialGridTiles -> plan.dirtyTileCount
                 else -> 9
@@ -123,6 +124,7 @@ class BlockMotionCompensationTest {
             val encW = when (plan) {
                 is FrameExecutionPlan.BlockMotionWarpOnly -> plan.encoderDirtyW
                 is FrameExecutionPlan.SingleTileRoi -> plan.roi.encoderDirtyW
+                is FrameExecutionPlan.DualSlidingRoi -> plan.encoderDirtyW
                 is FrameExecutionPlan.MultiTileRoiAtlas -> plan.encoderDirtyW
                 is FrameExecutionPlan.PartialGridTiles -> plan.encoderDirtyW
                 else -> 0
@@ -201,6 +203,7 @@ class BlockMotionCompensationTest {
                     // Simulate NPU refresh on residual / full dirty blocks
                     val d = when (plan) {
                         is FrameExecutionPlan.SingleTileRoi -> plan.diff
+                        is FrameExecutionPlan.DualSlidingRoi -> plan.diff
                         is FrameExecutionPlan.MultiTileRoiAtlas -> plan.diff
                         is FrameExecutionPlan.PartialGridTiles -> plan.diff
                         is FrameExecutionPlan.FullKeyframe -> plan.diff

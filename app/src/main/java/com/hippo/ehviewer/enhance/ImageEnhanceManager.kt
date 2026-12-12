@@ -301,6 +301,53 @@ class ImageEnhanceManager internal constructor(
     }
 
     /**
+     * Registers [stagingFile] immediately in [diskCache] so `contain()` / `decodeImage()` are
+     * consistent without delay, then copies it into persistent [EnhanceDiskCache] and unlinks
+     * [stagingFile] asynchronously on [diskIoExecutor] off the active reader worker thread.
+     */
+    fun commitAnimatedCacheFileAsync(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        stagingFile: File,
+        scale: Int,
+        frameInterpolation: Boolean,
+    ): Boolean {
+        if (!diskCache.registerPendingFile(galleryKey, index, modelId, stagingFile, scale, frameInterpolation)) {
+            if (stagingFile.exists() && !stagingFile.delete()) {
+                stagingFile.deleteOnExit()
+            }
+            return false
+        }
+        val commitTask = Runnable {
+            try {
+                val cached = diskCache.commitPendingFile(
+                    galleryKey = galleryKey,
+                    index = index,
+                    modelId = modelId,
+                    file = stagingFile,
+                    scale = scale,
+                    frameInterpolation = frameInterpolation,
+                )
+                if (cached) {
+                    diagnostics.updateImageCacheBytes(diskCache.sizeBytes())
+                }
+            } finally {
+                diskCache.discardPendingFile(galleryKey, index, modelId, stagingFile, scale, frameInterpolation)
+                if (stagingFile.exists() && !stagingFile.delete()) {
+                    stagingFile.deleteOnExit()
+                }
+            }
+        }
+        try {
+            diskIoExecutor.execute(commitTask)
+        } catch (_: RejectedExecutionException) {
+            commitTask.run()
+        }
+        return true
+    }
+
+    /**
      * Submits a generic enhancement job (used by `GalleryProvider` in Phase 2 so it can read
      * pixels safely inside `Image.withSoftwareBitmap` and release `ImageWrapper` in `onFinally`).
      */

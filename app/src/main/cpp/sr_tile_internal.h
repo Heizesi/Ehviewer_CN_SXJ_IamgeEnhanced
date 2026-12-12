@@ -166,6 +166,35 @@ bool blendPartialGridTileLocked(
         const BlockMaskView &maskView,
         int srcBufferFormat);
 
+bool extractAtlasPatchesLocked(
+        const LockedBitmap &src,
+        void *dstRaw,
+        int tileSize,
+        const int32_t *patchRects,
+        int patchCount,
+        bool unpremultiplyAlpha,
+        int dstBufferFormat);
+
+bool blendRoiLocked(
+        const void *srcRaw,
+        const LockedBitmap *alphaSrc,
+        const LockedMutableBitmap &dst,
+        int tileOutSize,
+        int overlapOut,
+        int dstX,
+        int dstY,
+        int validX0,
+        int validY0,
+        int validW,
+        int validH,
+        bool featherLeft,
+        bool featherTop,
+        bool featherRight,
+        bool featherBottom,
+        bool applyAlphaFromSrc,
+        const BlockMaskView &maskView,
+        int srcBufferFormat);
+
 // Tight content ROI margin detector for bordered manga/illustration pages.
 // Returns: 0 = no trimmable solid margin, 1 = partial ROI [x0,y0,x1,y1] in outRect,
 //          2 = entire image is solid color (outBgRgba holds fill RGBA).
@@ -184,5 +213,22 @@ bool fillSolidMarginsLocked(
         int roiOutX1,
         int roiOutY1,
         const uint8_t bgRgba[4]);
+
+bool prepareRifeInputLocked(
+        const LockedBitmap *img0,
+        const LockedBitmap *img1,
+        int netSize,
+        float timestep,
+        void *dstRaw,
+        bool dstIsFp16,
+        bool reuseRgbChannels);
+
+bool unpackRifeOutputLocked(
+        const void *srcRaw,
+        bool srcIsFp16,
+        int netSize,
+        uint16_t *dstFlowRgba16f,
+        uint8_t *dstMaskR8,
+        float outStats[2]);
 
 }  // namespace sr_tile

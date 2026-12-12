@@ -21,6 +21,8 @@
 - 项目交接与开发发版手册：[`.agents/docs/HANDOFF.md`](.agents/docs/HANDOFF.md)
 - 动图超分画质 / 时序一致性 / 速度优化实施方案（M1–M3）：[`.agents/docs/DESIGN_ANIM_4X_QUALITY_PERF.md`](.agents/docs/DESIGN_ANIM_4X_QUALITY_PERF.md)
 - M4 稀疏分块 · 宏块运动补偿 · 拓扑混合 QDQ · 纯离线特化流水线设计：[`.agents/docs/DESIGN_M4_SPARSE_MOTION_QDQ.md`](.agents/docs/DESIGN_M4_SPARSE_MOTION_QDQ.md)
+- 离线极速超分 V2 / `.ehimg` 无损格式 / `EhSR` 感知蒸馏演进记录（Wave 1–6A）：[`.agents/docs/DESIGN_OFFLINE_TURBO_V2.md`](.agents/docs/DESIGN_OFFLINE_TURBO_V2.md)
+- `AnimTurbo V2` 动图极速超分架构设计（三级异步流水线 · 视频编码帧间引擎 V2 · 全链路 Direct QNN ION + NEON）：[`.agents/docs/DESIGN_ANIM_TURBO_V2.md`](.agents/docs/DESIGN_ANIM_TURBO_V2.md)
 
 ---
 

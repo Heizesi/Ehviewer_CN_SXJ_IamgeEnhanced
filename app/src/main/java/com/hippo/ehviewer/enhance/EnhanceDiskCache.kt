@@ -27,6 +27,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Dedicated LRU disk cache for NPU-enhanced page images.
@@ -47,6 +48,7 @@ class EnhanceDiskCache @JvmOverloads constructor(
     )
 
     private val diskCache = SimpleDiskCache(cacheDir, maxSizeBytes.coerceAtLeast(1024 * 1024))
+    private val stagingFiles = ConcurrentHashMap<String, File>()
 
     @JvmOverloads
     fun contain(
@@ -59,7 +61,11 @@ class EnhanceDiskCache @JvmOverloads constructor(
         if (!diskCache.isValid() || galleryKey.isBlank() || index < 0) {
             return false
         }
-        return diskCache.contain(entryKey(galleryKey, index, modelId, scale, frameInterpolation))
+        val key = entryKey(galleryKey, index, modelId, scale, frameInterpolation)
+        if (stagingFiles[key]?.isFile == true) {
+            return true
+        }
+        return diskCache.contain(key)
     }
 
     @JvmOverloads
@@ -240,6 +246,64 @@ class EnhanceDiskCache @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Registers [file] as an immediately visible in-flight cache entry before asynchronous
+     * background copy into [SimpleDiskCache], eliminating post-upscale disk-copy stall on the
+     * active reader worker while keeping [contain] and [decodeImage] linearizable.
+     */
+    @JvmOverloads
+    fun registerPendingFile(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        file: File,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
+    ): Boolean {
+        if (!diskCache.isValid() || galleryKey.isBlank() || index < 0 || !file.isFile || file.length() <= 0L) {
+            return false
+        }
+        val key = entryKey(galleryKey, index, modelId, scale, frameInterpolation)
+        stagingFiles[key] = file
+        return true
+    }
+
+    @JvmOverloads
+    fun commitPendingFile(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        file: File,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
+    ): Boolean {
+        val key = entryKey(galleryKey, index, modelId, scale, frameInterpolation)
+        if (stagingFiles[key] !== file) {
+            return false
+        }
+        val saved = putFile(galleryKey, index, modelId, file, scale, frameInterpolation)
+        val stillRegistered = stagingFiles.remove(key, file)
+        if (!stillRegistered && saved) {
+            // Entry was invalidated or replaced concurrently while copying.
+            diskCache.remove(key)
+            return false
+        }
+        return saved
+    }
+
+    @JvmOverloads
+    fun discardPendingFile(
+        galleryKey: String,
+        index: Int,
+        modelId: String,
+        file: File,
+        scale: Int = EnhanceConfig.FIXED_SCALE,
+        frameInterpolation: Boolean = false,
+    ) {
+        val key = entryKey(galleryKey, index, modelId, scale, frameInterpolation)
+        stagingFiles.remove(key, file)
+    }
+
     @JvmOverloads
     fun decodeImage(
         galleryKey: String,
@@ -255,10 +319,42 @@ class EnhanceDiskCache @JvmOverloads constructor(
             return null
         }
         val key = entryKey(galleryKey, index, modelId, cleanScale, frameInterpolation)
-        val pipe = diskCache.getInputStreamPipe(key) ?: return null
+        val pipe = diskCache.getInputStreamPipe(key)
+        if (pipe == null) {
+            val pendingFile = stagingFiles[key]
+            if (pendingFile != null && pendingFile.isFile) {
+                try {
+                    FileInputStream(pendingFile).use { pendingStream ->
+                        val probe = AnimatedImageDetector.inspectAnimatedStream(pendingStream)
+                        if (probe != null && probe.animatedOrVideo) {
+                            val outW = probe.width
+                            val outH = probe.height
+                            if (outW >= cleanScale && outH >= cleanScale) {
+                                val decision = ImageSizeGuard.evaluate(
+                                    config = config,
+                                    width = outW / cleanScale,
+                                    height = outH / cleanScale,
+                                    animated = true,
+                                    wasDownsampled = false,
+                                    maxCacheBytes = maxMemoryCacheBytes,
+                                    requestedScaleOverride = cleanScale,
+                                )
+                                if (decision.allowed && decision.resolvedScale == cleanScale) {
+                                    return Image.decodeAnimatedPreScaled(pendingStream)
+                                }
+                            }
+                            return null
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Fall through to re-check diskCache in case commit completed concurrently.
+                }
+            }
+        }
+        val effectivePipe = pipe ?: diskCache.getInputStreamPipe(key) ?: return null
         try {
-            pipe.obtain()
-            pipe.open().use { stream ->
+            effectivePipe.obtain()
+            effectivePipe.open().use { stream ->
                 if (stream is FileInputStream) {
                     val t0 = System.nanoTime()
                     when (val ehimg = decodeEhimgStream(stream, cleanScale, config, maxMemoryCacheBytes)) {
@@ -343,11 +439,11 @@ class EnhanceDiskCache @JvmOverloads constructor(
             return null
         } finally {
             try {
-                pipe.close()
+                effectivePipe.close()
             } catch (_: Throwable) {
             }
             try {
-                pipe.release()
+                effectivePipe.release()
             } catch (_: Throwable) {
             }
         }
@@ -488,16 +584,24 @@ class EnhanceDiskCache @JvmOverloads constructor(
             return false
         }
         if (scale in 2..4) {
-            val r0 = diskCache.remove(entryKey(galleryKey, index, modelId, scale, false))
-            val r1 = diskCache.remove(entryKey(galleryKey, index, modelId, scale, true))
-            return r0 || r1
+            val k0 = entryKey(galleryKey, index, modelId, scale, false)
+            val k1 = entryKey(galleryKey, index, modelId, scale, true)
+            val p0 = stagingFiles.remove(k0) != null
+            val p1 = stagingFiles.remove(k1) != null
+            val r0 = diskCache.remove(k0)
+            val r1 = diskCache.remove(k1)
+            return p0 || p1 || r0 || r1
         }
         var removedAny = false
         for (s in EnhanceConfig.SUPPORTED_SCALES) {
-            if (diskCache.remove(entryKey(galleryKey, index, modelId, s, false))) {
+            val k0 = entryKey(galleryKey, index, modelId, s, false)
+            val k1 = entryKey(galleryKey, index, modelId, s, true)
+            if (stagingFiles.remove(k0) != null) removedAny = true
+            if (stagingFiles.remove(k1) != null) removedAny = true
+            if (diskCache.remove(k0)) {
                 removedAny = true
             }
-            if (diskCache.remove(entryKey(galleryKey, index, modelId, s, true))) {
+            if (diskCache.remove(k1)) {
                 removedAny = true
             }
         }
@@ -506,7 +610,10 @@ class EnhanceDiskCache @JvmOverloads constructor(
 
     fun sizeBytes(): Long = diskCache.size().coerceAtLeast(0L)
 
-    fun clear(): Boolean = diskCache.clear()
+    fun clear(): Boolean {
+        stagingFiles.clear()
+        return diskCache.clear()
+    }
 
     companion object {
         const val CACHE_DIR_NAME = "image_enhance"

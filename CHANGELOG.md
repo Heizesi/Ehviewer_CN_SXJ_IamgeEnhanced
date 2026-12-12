@@ -6,6 +6,33 @@
 
 ---
 
+## [v2.0.2.10-enhance.18] - 2026-12-12
+
+> `versionCode: 129` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.18)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.17` 覆盖升级）
+
+### `AnimTurbo V2`：三级零膨胀动图超分流水线、视频编码帧间引擎 V2 与全链路 Direct QNN ION 统一
+- **三级 `O(1)` 异步帧流水线 & GLES 3.0 `dirtyRect` 显存增量同步（`AnimatedPageUpscaler.kt` + `Mp4AnimEncoder.kt` + `sr_anim.cpp`）**：
+  - 源侧升级为 4 槽 `1×` 引用计数环 + `EhAnimDecodePipe` 预取线程，新增 `nativeAnimDecoderNextFrameFused` 原地 NEON 纯白底（`#FFFFFF`）融合解码，省去 `27 MiB` 冗余拷贝缓冲。
+  - 编码侧引入 `EhAnimEncodePipe` 异步 EGL/HEVC 线程与 `RefSlot` 短时上传栅栏（**0 额外 4K CPU `Bitmap`**），配合 OpenGL ES 3.0 `GL_UNPACK_ROW_LENGTH` 局部脏区 `glTexSubImage2D` 上传、同槽 `0 B` 跳过及双槽 FBO `glCopyTexSubImage2D` 显存增量镜像同步。
+- **视频编码级帧间运动引擎 V2（自动启用高帧率分层 B 帧微 GOP，`TemporalFrameAnalyzer.kt` + `sr_anim.cpp`）**：
+  - 新增逐块多参考 `Slot 0` 黄金背景反遮挡恢复、`TMVP` 时序速度投影、`1/s`-pel 高分晶格亚像素运动补偿（`refOut` 整数精确平移 + `1×` 锚点 Q8 4-tap Catmull-Rom 锁步校验）、`16×16 → 8×8` 轮廓边界四叉树分裂与 `FrameExecutionPlan.DualSlidingRoi` 双滑窗路径。
+  - 对 `>= 30 fps`（`delayMs <= 34 ms`）高帧率局部运动动图**自动无缝启用**带 `1×` 源帧真值门控的分层 B 帧微 GOP `(L0, B=F_{2m+1}, L1=F_{2m+2})`：奇数帧双向运动补偿合成，遇到眨眼/闪光等新增局部细节自动触发残差 ROI 修补，严格不污染 `ReferenceFrameRing`。
+- **全链路 Direct QNN ION 零拷贝统一与 NEON 核加速（`sr_qnn.cpp` + `sr_tile.cpp` + `RifeVfiEngine.kt` + `OrtQnnUpscaler.kt`）**：
+  - 新增 `nativeExecuteRoiAtlas`，单次锁图完成 `SingleTileRoi`、`DualSlidingRoi`（双缓冲 CPU/HTP 流水）与 `MultiTileRoiAtlas` 的 ION 共享内存直通推理与 `NHWC_UINT8 / LUMA8` NEON 写回。
+  - `RifeVfiEngine` 光流补帧升级为 `htp_graph_finalization_optimization_mode=3` + **Direct QNN ION（`nativeOpenRifeSession` / `nativeExecuteRifePair`）**，免解包 `11.9 MiB` `.onnx` 热缓存秒开，并支持 `3×` 补帧第 2 时间步前 6 通道 RGB 零拷贝复用。
+  - `TwoPass2x` 后处理缓冲 `thread_local` 池化并完成 Sobel/膨胀/双三次插值、帧差分与 GME 的 ARM64 NEON 向量化，补齐 `TwoPass2x` 单色 `Luma` 路由、紧致内容区裁剪与在线动图重模型 `Tier 1.5 / ENAF` 旁路（严格保留 2-Slot 在线会话上限）。
+- **在线阅读器本地源文件 `mmap` 直读与视口先行交付（`GalleryProvider.java` + `DirGalleryProvider.java` + `EhGalleryProvider.java` + `EnhanceDiskCache.kt`）**：
+  - 本地目录与已落盘画廊动图直传 `File` 走 `MappedAnimSource` `mmap` 零拷贝解码（免除最高 `64 MiB` Java `byte[]` 与 C++ 缓冲重复分配）；超分 `.mp4` 生成后即刻热替换当前阅读视口，并通过 `stagingFiles` 线性一致注册在后台线程异步落盘 `EnhanceDiskCache`。
+
+### 验证结果
+- **骁龙 8 Elite（`HONOR PTP-AN70 / SM8750`，`direct_qnn_ion`）真机热缓存实测**：
+  - **`RifeVfiEngine` Direct QNN ION**：热缓存会话加载仅 **`49–58 ms`**，`3×` VFI 6 通道复用下平均 **`29.5 ms/次`**。
+  - **`33.3 fps` 25 帧局部人物运动动图（`480×704 → 960×1408`，含 `2×` VFI 输出 `50` 帧 `66.7 fps` HEVC `.mp4`）**：自动命中 **`biB=12`** 分层 B 帧，NPU 分块由 `150` 降至 **`30`（`-80.0%`）**，`decodeWait = 4 ms`、**`inferMs = 51 ms`（均摊 `2.04 ms/帧`）**、**`encodeWait = 1 ms`**、局部脏区上传占比 **`rectArea = 15.6%`**，总耗时 **`1,048 ms`**（纯超分+编码部分仅 `~234 ms`）。
+  - **`16.7 fps` 12 帧局部运动 + `3×` 50fps 补帧（`480×640 → 960×1280`，输出 `36` 帧）**：分块 **`17/72`（`-76.4%`）**，`inferMs = 30 ms`、`encodeWait = 2 ms`、`rectArea = 23.5%`，总耗时 **`878 ms`**。
+  - **`20.0 fps` 16 帧双局部动态簇（`640×640 → 1280×1280`，输出 `32` 帧）**：分块 **`22/144`（`-84.7%`）**，`inferMs = 37 ms`、`encodeWait = 3 ms`，总耗时 **`808 ms`**。
+  - **`33.3 fps` 17 帧 `4×` `TwoPass2x`（`240×320 → 960×1280`，输出 `34` 帧）**：自动命中 **`biB=8`**，分块 **`50/136`（`-63.2%`）**，`decodeWait = 1 ms`、`encodeWait = 1 ms`、`rectArea = 23.6%`，总耗时 **`970 ms`**；前台 `Mp4AnimPlayer` OES 硬件循环播放零崩溃、零 GL 错误。
+  - 全套 `19` 个测试套件 / `111` 个增强、阅读器与版本 JVM 单测全部通过（新增 `AnimTurboV2Test`）；签名 Release APK 全部 AArch64 `.so` 通过 `0x4000`（16KB）页对齐与签名校验。
+
 ## [v2.0.2.10-enhance.17] - 2026-12-11
 
 > `versionCode: 128` · [GitHub Release](https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/tag/v2.0.2.10-enhance.17)（`applicationId: com.xjs.ehviewer.enhanced`，保持同一签名可从 `v2.0.2.10-enhance.1`–`enhance.16` 覆盖升级）

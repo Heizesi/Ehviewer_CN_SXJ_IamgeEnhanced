@@ -32,6 +32,9 @@ import java.nio.charset.StandardCharsets
 object NativeQnnBridge {
 
     const val TILE_PACK_STRIDE = 11
+    const val ROI_PACK_STRIDE = 9
+    const val ROI_MODE_SLIDING = 0
+    const val ROI_MODE_ATLAS = 1
 
     const val PERF_PROFILE_BALANCED = 0
     const val PERF_PROFILE_BURST = 1
@@ -55,6 +58,14 @@ object NativeQnnBridge {
         val outputBufferFormat: Int,
         val ionZeroCopy: Boolean,
         val asyncQueueEnabled: Boolean = false,
+    )
+
+    data class OpenedRifeSession(
+        val handle: Long,
+        val netSize: Int,
+        val inputFp16: Boolean,
+        val outputFp16: Boolean,
+        val ionZeroCopy: Boolean,
     )
 
     data class TileGridStats(
@@ -315,6 +326,30 @@ object NativeQnnBridge {
     }
 
     @JvmStatic
+    fun packRoiPlans(rois: List<RoiPlan>): IntArray {
+        val packed = IntArray(rois.size * ROI_PACK_STRIDE)
+        var offset = 0
+        for (roi in rois) {
+            packed[offset + 0] = roi.roiSrcX
+            packed[offset + 1] = roi.roiSrcY
+            packed[offset + 2] = roi.dstX
+            packed[offset + 3] = roi.dstY
+            packed[offset + 4] = roi.validX0
+            packed[offset + 5] = roi.validY0
+            packed[offset + 6] = roi.validW
+            packed[offset + 7] = roi.validH
+            var flags = 0
+            if (roi.featherLeft) flags = flags or 1
+            if (roi.featherTop) flags = flags or 2
+            if (roi.featherRight) flags = flags or 4
+            if (roi.featherBottom) flags = flags or 8
+            packed[offset + 8] = flags
+            offset += ROI_PACK_STRIDE
+        }
+        return packed
+    }
+
+    @JvmStatic
     @JvmOverloads
     fun openSession(
         htpPath: String,
@@ -439,6 +474,120 @@ object NativeQnnBridge {
     }
 
     @JvmStatic
+    @JvmOverloads
+    fun executeRoiAtlas(
+        handle: Long,
+        extractSrcBitmap: Bitmap,
+        blendAlphaSrcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        mode: Int,
+        rois: List<RoiPlan>,
+        atlasPatchRects: IntArray? = null,
+        atlasPatchCount: Int = 0,
+        maskBlocks: ByteArray?,
+        maskBw: Int,
+        maskBh: Int,
+        blockOutSize: Int,
+        unpremultiplyExtractAlpha: Boolean,
+        applyAlphaFromSrc: Boolean,
+        effectiveTileOutSize: Int,
+        overlapOut: Int,
+        cancelCheck: CancelCheck? = null,
+        perfProfile: Int = PERF_PROFILE_BURST,
+        fastHandle: Long = 0L,
+        enafEdgePermille: Int = 0,
+        enableTier15: Boolean = false,
+    ): TileGridStats {
+        if (handle == 0L || !nativeLoaded || rois.isEmpty()) {
+            return TileGridStats(GRID_STATUS_FAILED, 0, 0, 0)
+        }
+        val packedRois = packRoiPlans(rois)
+        val outStats = IntArray(6)
+        val ok = nativeExecuteRoiAtlas(
+            handle = handle,
+            extractSrcBitmap = extractSrcBitmap,
+            blendAlphaSrcBitmap = blendAlphaSrcBitmap,
+            dstBitmap = dstBitmap,
+            mode = mode,
+            packedRois = packedRois,
+            roiCount = rois.size,
+            atlasPatchRects = atlasPatchRects,
+            atlasPatchCount = atlasPatchCount,
+            maskBlocks = maskBlocks,
+            maskBw = maskBw,
+            maskBh = maskBh,
+            blockOutSize = blockOutSize,
+            unpremultiplyExtractAlpha = unpremultiplyExtractAlpha,
+            applyAlphaFromSrc = applyAlphaFromSrc,
+            effectiveTileOutSize = effectiveTileOutSize,
+            overlapOut = overlapOut,
+            perfProfile = perfProfile,
+            fastHandle = fastHandle,
+            enafEdgePermille = enafEdgePermille,
+            enableTier15 = enableTier15,
+            cancelCheck = cancelCheck,
+            outStats = outStats,
+        )
+        if (!ok) {
+            return TileGridStats(GRID_STATUS_FAILED, outStats[1], outStats[2], outStats[3], outStats[4], outStats[5])
+        }
+        return TileGridStats(
+            status = outStats[0],
+            inferredTiles = outStats[1],
+            solidTiles = outStats[2],
+            smoothTiles = outStats[3],
+            fastRoutedTiles = outStats[4],
+            mildEdgeTiles = outStats[5],
+        )
+    }
+
+    @JvmStatic
+    fun openRifeSession(
+        htpPath: String,
+        sysPath: String,
+        ctxBinPath: String,
+        perfProfile: Int = PERF_PROFILE_BURST,
+    ): OpenedRifeSession? {
+        if (!isNativeAvailable()) return null
+        val outMeta = IntArray(4)
+        val handle = nativeOpenRifeSession(htpPath, sysPath, ctxBinPath, perfProfile, outMeta)
+        if (handle == 0L) return null
+        return OpenedRifeSession(
+            handle = handle,
+            netSize = outMeta[0],
+            inputFp16 = outMeta[1] != 0,
+            outputFp16 = outMeta[2] != 0,
+            ionZeroCopy = outMeta[3] != 0,
+        )
+    }
+
+    @JvmStatic
+    fun executeRifePair(
+        handle: Long,
+        img0Bitmap: Bitmap,
+        img1Bitmap: Bitmap,
+        timestep: Float,
+        reuseRgbChannels: Boolean,
+        dstFlowRgba16fBuf: ByteBuffer,
+        dstMaskR8Buf: ByteBuffer,
+        perfProfile: Int,
+        outFlowStats: FloatArray,
+    ): Boolean {
+        if (handle == 0L || !nativeLoaded) return false
+        return nativeExecuteRifePair(
+            handle = handle,
+            img0Bitmap = img0Bitmap,
+            img1Bitmap = img1Bitmap,
+            timestep = timestep,
+            reuseRgbChannels = reuseRgbChannels,
+            dstFlowRgba16fBuf = dstFlowRgba16fBuf,
+            dstMaskR8Buf = dstMaskR8Buf,
+            perfProfile = perfProfile,
+            outFlowStats = outFlowStats,
+        )
+    }
+
+    @JvmStatic
     private external fun nativeOpenSession(
         htpPath: String,
         sysPath: String,
@@ -488,5 +637,54 @@ object NativeQnnBridge {
         enableTier15: Boolean,
         cancelCheck: CancelCheck?,
         outStats: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeExecuteRoiAtlas(
+        handle: Long,
+        extractSrcBitmap: Bitmap,
+        blendAlphaSrcBitmap: Bitmap?,
+        dstBitmap: Bitmap,
+        mode: Int,
+        packedRois: IntArray,
+        roiCount: Int,
+        atlasPatchRects: IntArray?,
+        atlasPatchCount: Int,
+        maskBlocks: ByteArray?,
+        maskBw: Int,
+        maskBh: Int,
+        blockOutSize: Int,
+        unpremultiplyExtractAlpha: Boolean,
+        applyAlphaFromSrc: Boolean,
+        effectiveTileOutSize: Int,
+        overlapOut: Int,
+        perfProfile: Int,
+        fastHandle: Long,
+        enafEdgePermille: Int,
+        enableTier15: Boolean,
+        cancelCheck: CancelCheck?,
+        outStats: IntArray,
+    ): Boolean
+
+    @JvmStatic
+    private external fun nativeOpenRifeSession(
+        htpPath: String,
+        sysPath: String,
+        ctxBinPath: String,
+        perfProfile: Int,
+        outMeta: IntArray,
+    ): Long
+
+    @JvmStatic
+    private external fun nativeExecuteRifePair(
+        handle: Long,
+        img0Bitmap: Bitmap,
+        img1Bitmap: Bitmap,
+        timestep: Float,
+        reuseRgbChannels: Boolean,
+        dstFlowRgba16fBuf: ByteBuffer,
+        dstMaskR8Buf: ByteBuffer,
+        perfProfile: Int,
+        outFlowStats: FloatArray,
     ): Boolean
 }

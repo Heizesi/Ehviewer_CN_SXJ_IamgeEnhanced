@@ -1,14 +1,14 @@
 {
-  "version": "2.0.2.10-enhance.17",
-  "versionCode": 128,
+  "version": "2.0.2.10-enhance.18",
+  "versionCode": 129,
   "mustUpdate": false,
   "updateContent": {
-    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.17/EhViewer-Enhanced-v2.0.2.10-enhance.17-arm64-v8a.apk",
-    "title": "EhViewer Enhanced 2.0.2.10-enhance.17",
+    "fileDownloadUrl": "https://github.com/Heizesi/Ehviewer_CN_SXJ_IamgeEnhanced/releases/download/v2.0.2.10-enhance.18/EhViewer-Enhanced-v2.0.2.10-enhance.18-arm64-v8a.apk",
+    "title": "EhViewer Enhanced 2.0.2.10-enhance.18",
     "content": [
-      "EhSR Turbo v4.5 Hexagon v79 VTCM 分块几何寻优提速（0 画质损失）：2× 升级 Tile 320 + overlap 10（1200×1700 分块由 48 减半至 24），3× / 4× 升级 Tile 256 + overlap 10（480×704 分块由 15 骤降至 6），重设静态形状 0 比特漂移、全图 PSNR 差距 ≤ 0.03 dB",
-      "在线阅读缓存 EnhanceDiskCache 全面升级为 100% 数学无损极速 .ehimg（EHIMG1-LZ4）：新增 FMT_AUTO 单遍 NEON 早退无损探测（黑白漫自动 Luma8、彩图 RGB24、透明图 RGBA32）+ 256 KiB 定长流式落盘（零大 ByteArray 堆分配）+ pread/mmap 零拷贝大核直解，消除在线预超分 WebP 二次有损压缩并兼容既有缓存",
-      "骁龙 8 Elite (SM8750) 真机实测：ehsr_v4_rgb_x4 / luma_x4 最快双双突破个位数至 9 ms（较 Anime 6B 提速 40.8×、较 AnimeVideo v3 提速 4.67×），luma_x3 降至 5 ms，rgb_x2 1200×1700 降至 24 ms（提速 ~23%）；在线 8.16 MP 黑白页无损落盘低至 9.7–15.5 ms、并发 mmap 回读 18–23 ms"
+      "AnimTurbo V2 三级零膨胀动图异步流水线：4 槽 1× 融合白底预取器 + 独立 EGL/HEVC 异步编码线程 + GLES 3.0 dirtyRect 局部纹理上传与双槽 FBO 显存增量同步，解码与编码主工作线程等待压至 1–4 ms",
+      "视频编码级帧间运动引擎 V2：新增逐块黄金背景反遮挡恢复、TMVP 速度投影、1/s-pel 高分亚像素运动补偿、16×16→8×8 轮廓分裂、DualSlidingRoi 双滑窗，以及 ≥30fps 高帧率动图自动启用的真值门控分层 B 帧微 GOP（局部运动 NPU 分块削减 63%–85%）",
+      "全链路 Direct QNN ION 统一与在线阅读器 mmap 零拷贝加速：RifeVfiEngine 光流补帧升级 O3 + Direct QNN ION（热启动 49–58 ms、6 通道复用 29.5 ms/次），单/双滑窗及多簇 ROI 单次锁图零拷贝直通 HTP，本地动图 mmap 直读 + 视口即时热替换与 EnhanceDiskCache 异步落盘"
     ]
   }
 }

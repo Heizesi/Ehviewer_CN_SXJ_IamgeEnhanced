@@ -232,6 +232,11 @@ public abstract class GalleryProvider {
     }
 
     @Nullable
+    protected File getPageLocalFileForEnhance(int index) {
+        return null;
+    }
+
+    @Nullable
     protected byte[] readPageBytesFromDiskForPreEnhance(int index, int maxBytes) {
         return null;
     }
@@ -1149,25 +1154,41 @@ public abstract class GalleryProvider {
                         }
                     }
 
-                    byte[] raw = readPageBytesFromDiskForPreEnhance(
-                            index,
-                            ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES,
-                            ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES
-                    );
-                    if (raw == null || isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, targetFrameInterpolation, null, cancelToken)) {
-                        return kotlin.Unit.INSTANCE;
+                    File localSourceFile = getPageLocalFileForEnhance(index);
+                    byte[] raw = null;
+                    if (localSourceFile != null) {
+                        long fileLen = localSourceFile.length();
+                        if (fileLen <= 0L) {
+                            localSourceFile = null;
+                        } else if (fileLen > ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES) {
+                            manager.evaluatePageGuard(1, 1, true, true, mImageCache.maxSize(), 1);
+                            return kotlin.Unit.INSTANCE;
+                        }
                     }
-                    if (raw == EXCEEDED_MAX_SOURCE_BYTES) {
-                        manager.evaluatePageGuard(1, 1, true, true, mImageCache.maxSize(), 1);
+                    if (localSourceFile == null) {
+                        raw = readPageBytesFromDiskForPreEnhance(
+                                index,
+                                ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES,
+                                ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES
+                        );
+                        if (raw == null || isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, targetFrameInterpolation, null, cancelToken)) {
+                            return kotlin.Unit.INSTANCE;
+                        }
+                        if (raw == EXCEEDED_MAX_SOURCE_BYTES) {
+                            manager.evaluatePageGuard(1, 1, true, true, mImageCache.maxSize(), 1);
+                            return kotlin.Unit.INSTANCE;
+                        }
+                    } else if (isEnhanceJobStale(manager, submitGen, targetModelId, true, targetScaleMode, targetFrameInterpolation, null, cancelToken)) {
                         return kotlin.Unit.INSTANCE;
                     }
 
                     File tempAnimFile = manager.createTempAnimatedOutputFile("eh_online_anim_" + index + "_");
+                    boolean tempFileHandedOff = false;
                     try {
                         AnimatedUpscaleOutcome outcome = manager.upscaleAnimatedToFileSync(
                                 tempAnimFile,
                                 raw,
-                                null,
+                                localSourceFile,
                                 targetModelId,
                                 null,
                                 true,
@@ -1192,35 +1213,22 @@ public abstract class GalleryProvider {
                             return kotlin.Unit.INSTANCE;
                         }
 
-                        boolean cachedToDisk = false;
-                        if (galleryKey != null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
-                            cachedToDisk = manager.getDiskCache().putFile(
-                                    galleryKey, index, success.getModelId(), tempAnimFile, success.getScale(), targetFrameInterpolation);
-                            if (cachedToDisk) {
-                                manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
-                            }
-                        }
-
                         Image enhancedAnim = null;
-                        if (cachedToDisk && galleryKey != null) {
-                            enhancedAnim = manager.getDiskCache().decodeImage(
-                                    galleryKey,
-                                    index,
-                                    success.getModelId(),
-                                    manager.getConfig(),
-                                    mImageCache.maxSize(),
-                                    success.getScale(),
-                                    targetFrameInterpolation
-                            );
-                        }
-                        if (enhancedAnim == null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
-                            try (FileInputStream fis = new FileInputStream(tempAnimFile)) {
-                                enhancedAnim = Image.decodeAnimatedPreScaled(fis);
-                            } catch (IOException ignored) {
-                            }
+                        if (tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                            enhancedAnim = Image.decodeAnimatedPreScaled(tempAnimFile);
                         }
                         if (enhancedAnim == null && success.getEncodedBytes().length > 0) {
                             enhancedAnim = Image.decodeAnimatedPreScaled(success.getEncodedBytes());
+                        }
+                        if (galleryKey != null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                            tempFileHandedOff = manager.commitAnimatedCacheFileAsync(
+                                    galleryKey,
+                                    index,
+                                    success.getModelId(),
+                                    tempAnimFile,
+                                    success.getScale(),
+                                    targetFrameInterpolation
+                            );
                         }
                         if (enhancedAnim != null) {
                             deliverEnhancedImage(
@@ -1238,7 +1246,7 @@ public abstract class GalleryProvider {
                             );
                         }
                     } finally {
-                        if (tempAnimFile.exists()) {
+                        if (!tempFileHandedOff && tempAnimFile.exists()) {
                             //noinspection ResultOfMethodCallIgnored
                             tempAnimFile.delete();
                         }
@@ -1495,6 +1503,41 @@ public abstract class GalleryProvider {
             return;
         }
 
+        File localSourceFile = getPageLocalFileForEnhance(pageIndex);
+        if (localSourceFile != null && localSourceFile.isFile()) {
+            long fileLen = localSourceFile.length();
+            if (fileLen > 0L) {
+                com.hippo.ehviewer.enhance.AnimatedStreamProbe probe =
+                        AnimatedImageDetector.inspectAnimatedFile(localSourceFile);
+                if (probe != null && (probe.getAnimatedGifOrWebp() || probe.isJvmPayload())) {
+                    if (fileLen > ImageSizeGuard.MAX_ANIMATED_SOURCE_BYTES) {
+                        mImageCache.updateMaxSize(true);
+                        manager.evaluatePageGuard(1, 1, true, true, mImageCache.maxSize(), 1);
+                        return;
+                    }
+                    if (isEnhanceJobStale(manager, submitGen, animModelId, true, scaleMode, animFrameInterpolation, null, cancelToken)) {
+                        return;
+                    }
+                    if (manager.getDiskCache().findBestCachedScale(galleryKey, pageIndex, animModelId, scaleMode, 0, animFrameInterpolation) > 0) {
+                        return;
+                    }
+                    executePreloadAnimatedEnhanceJob(
+                            null,
+                            localSourceFile,
+                            cancelToken,
+                            manager,
+                            submitGen,
+                            galleryKey,
+                            animModelId,
+                            scaleMode,
+                            animFrameInterpolation,
+                            pageIndex
+                    );
+                    return;
+                }
+            }
+        }
+
         byte[] raw = readPageBytesFromDiskForPreEnhance(
                 pageIndex,
                 ImageSizeGuard.MAX_UNSCALED_SOURCE_BYTES,
@@ -1517,6 +1560,7 @@ public abstract class GalleryProvider {
             }
             executePreloadAnimatedEnhanceJob(
                     raw,
+                    null,
                     cancelToken,
                     manager,
                     submitGen,
@@ -1677,7 +1721,8 @@ public abstract class GalleryProvider {
     }
 
     private void executePreloadAnimatedEnhanceJob(
-            @NonNull byte[] raw,
+            @Nullable byte[] raw,
+            @Nullable File localSourceFile,
             @NonNull com.hippo.ehviewer.enhance.CancelToken cancelToken,
             @NonNull ImageEnhanceManager manager,
             long submitGen,
@@ -1688,11 +1733,12 @@ public abstract class GalleryProvider {
             int pageIndex) {
         mImageCache.updateMaxSize(true);
         File tempAnimFile = manager.createTempAnimatedOutputFile("eh_preload_anim_" + pageIndex + "_");
+        boolean tempFileHandedOff = false;
         try {
             AnimatedUpscaleOutcome outcome = manager.upscaleAnimatedToFileSync(
                     tempAnimFile,
                     raw,
-                    null,
+                    localSourceFile,
                     targetModelId,
                     null,
                     true,
@@ -1716,60 +1762,51 @@ public abstract class GalleryProvider {
                 return;
             }
 
-            boolean cachedToDisk = false;
-            if (tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
-                cachedToDisk = manager.getDiskCache().putFile(
-                        galleryKey, pageIndex, success.getModelId(), tempAnimFile, success.getScale(), targetFrameInterpolation);
-                if (cachedToDisk) {
-                    manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
+            // Keep off-screen animated RAM usage at 0; only decode into Image if currently bound at 1x.
+            DisplayedPageState displayed = mDisplayedPages.get(pageIndex);
+            Image animImg = null;
+            if (displayed != null && MODEL_ORIGINAL.equals(displayed.modelId)) {
+                if (tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                    animImg = Image.decodeAnimatedPreScaled(tempAnimFile);
                 }
+                if (animImg == null && success.getEncodedBytes().length > 0) {
+                    animImg = Image.decodeAnimatedPreScaled(success.getEncodedBytes());
+                }
+            }
+
+            if (tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
+                tempFileHandedOff = manager.commitAnimatedCacheFileAsync(
+                        galleryKey,
+                        pageIndex,
+                        success.getModelId(),
+                        tempAnimFile,
+                        success.getScale(),
+                        targetFrameInterpolation
+                );
             } else if (success.getEncodedBytes().length > 0) {
-                cachedToDisk = manager.getDiskCache().putRawBytes(
-                        galleryKey, pageIndex, success.getModelId(), success.getEncodedBytes(), success.getScale(), targetFrameInterpolation);
-                if (cachedToDisk) {
+                if (manager.getDiskCache().putRawBytes(
+                        galleryKey, pageIndex, success.getModelId(), success.getEncodedBytes(), success.getScale(), targetFrameInterpolation)) {
                     manager.getDiagnostics().updateImageCacheBytes(manager.getDiskCache().sizeBytes());
                 }
             }
 
-            // Keep off-screen animated RAM usage at 0; only decode into Image if currently bound at 1x.
-            DisplayedPageState displayed = mDisplayedPages.get(pageIndex);
-            if (displayed != null && MODEL_ORIGINAL.equals(displayed.modelId)) {
-                Image animImg = null;
-                if (cachedToDisk) {
-                    animImg = manager.getDiskCache().decodeImage(
-                            galleryKey,
-                            pageIndex,
-                            success.getModelId(),
-                            manager.getConfig(),
-                            mImageCache.maxSize(),
-                            success.getScale(),
-                            targetFrameInterpolation
-                    );
-                }
-                if (animImg == null && tempAnimFile.isFile() && tempAnimFile.length() > 0L) {
-                    try (FileInputStream fis = new FileInputStream(tempAnimFile)) {
-                        animImg = Image.decodeAnimatedPreScaled(fis);
-                    } catch (IOException ignored) {
-                    }
-                }
-                if (animImg != null) {
-                    deliverEnhancedImage(
-                            pageIndex,
-                            animImg,
-                            success.getModelId(),
-                            success.getScale(),
-                            scaleMode,
-                            targetFrameInterpolation,
-                            true,
-                            manager,
-                            submitGen,
-                            null,
-                            cancelToken
-                    );
-                }
+            if (animImg != null) {
+                deliverEnhancedImage(
+                        pageIndex,
+                        animImg,
+                        success.getModelId(),
+                        success.getScale(),
+                        scaleMode,
+                        targetFrameInterpolation,
+                        true,
+                        manager,
+                        submitGen,
+                        null,
+                        cancelToken
+                );
             }
         } finally {
-            if (tempAnimFile.exists()) {
+            if (!tempFileHandedOff && tempAnimFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 tempAnimFile.delete();
             }
